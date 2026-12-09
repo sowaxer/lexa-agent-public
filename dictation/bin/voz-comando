@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# Modo comando: instrucción de voz sobre el texto seleccionado. Una llamada a Anthropic (Haiku). Pega el resultado.
+# Atajo: SUPER+SHIFT+C. Tests: VOZ_COMANDO_SELECCION / VOZ_COMANDO_INSTRUCCION / VOZ_COMANDO_FAKE.
+# Audio propio (raw s16le 16 kHz): no importa módulos de Lexa.
+import math
+import os
+import pathlib
+import subprocess
+import sys
+import time
+import wave
+from array import array
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import voz_aviso
+import voz_portapapeles
+import voz_gasto
+import voz_key
+
+TIMEOUT_IA = 10
+MAX_TEXTO = 100000
+MAX_GRABAR_S = 45
+SILENCIO_S = "2.5"
+SILENCIO_RMS = "300"
+RATE = 16000
+TERMINALES = {"kitty", "alacritty", "foot", "footclient", "konsole", "wezterm", "ghostty", "xterm", "urxvt", "st",
+              "tilix", "terminator", "yakuake", "ptyxis", "rio", "contour", "warp"}
+PISTAS_TERMINAL = ("term", "konsole", "kitty", "wezterm", "ghostty", "alacritty")
+EDITORES = {"cursor", "code", "code-oss", "codium", "vscodium"}
+REGLAS = """Sos un editor de texto. La persona dictó una instrucción sobre el texto seleccionado (por ejemplo: hacelo más formal, traducilo al inglés, resumilo, corregí la ortografía).
+Aplicá SOLO esa instrucción. Devolvé únicamente el texto resultante, listo para pegar. Sin comillas, sin explicaciones, sin preámbulo.
+Respetá el idioma pedido en la instrucción; si no pide traducir, mantené el idioma del texto."""
+
+
+def avisar(msg):
+    voz_aviso.aviso("Modo comando", msg)
+
+
+def esperar_hyprwhspr():
+    path = os.environ.get("VOZ_RECORDING_STATUS") or os.path.expanduser(
+        "~/.config/hyprwhspr/recording_status")
+    t0 = time.time()
+    while time.time() - t0 < 3:
+        try:
+            if open(path, encoding="utf-8").read().strip() != "true":
+                return True
+        except OSError:
+            return True
+        time.sleep(0.5)
+    try:
+        if open(path, encoding="utf-8").read().strip() == "true":
+            avisar("Estoy dictando: esperá a que termine Copilot y después reintentá.")
+            return False
+    except OSError:
+        return True
+    return True
+
+
+def _pegar(primaria):
+    datos = voz_portapapeles.leer(primaria)
+    return datos.decode("utf-8", "replace") if datos else ""
+
+
+def _ventana_activa():
+    try:
+        r = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2, check=False)
+        import json
+        return str(json.loads(r.stdout).get("class") or "").lower()
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _es_terminal(clase):
+    return clase in TERMINALES or clase in EDITORES or any(p in clase for p in PISTAS_TERMINAL)
+
+
+def _guardar_portapapeles():
+    tipos = voz_portapapeles.tipos()
+    if not tipos:
+        return None, b""
+    tipo = next((t for t in ("text/plain;charset=utf-8", "text/plain") if t in tipos), tipos[0])
+    datos = voz_portapapeles.leer(False, tipo)
+    return (tipo, datos) if datos is not None else (None, b"")
+
+
+def _poner_portapapeles(tipo, datos):
+    if tipo is None:
+        voz_portapapeles.vaciar()
+    else:
+        voz_portapapeles.escribir(datos, tipo)
+
+
+def _copiar_seleccion():
+    tipo, datos = _guardar_portapapeles()
+    nuevo = ""
+    try:
+        _poner_portapapeles(None, b"")
+        if not voz_portapapeles.teclear(["-M", "ctrl", "c", "-m", "ctrl"]):
+            return ""
+        time.sleep(0.15)
+        for _ in range(8):
+            nuevo = _pegar(False)
+            if nuevo.strip():
+                break
+            time.sleep(0.05)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        _poner_portapapeles(tipo, datos)
+    return nuevo
+
+
+def seleccion():
+    if "VOZ_COMANDO_SELECCION" in os.environ:
+        return os.environ.get("VOZ_COMANDO_SELECCION", "")
+    texto = _pegar(True).strip()
+    if texto:
+        return texto
+    clase = _ventana_activa()
+    if _es_terminal(clase):
+        return ""
+    return (_copiar_seleccion() or "").strip()
+
+
+def _leer_raw(path):
+    a = array("h")
+    with open(path, "rb") as f:
+        d = f.read()
+    a.frombytes(d[: len(d) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return a
+
+
+def _escribir_wav(path, a):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        if sys.byteorder == "big":
+            a = array("h", a)
+            a.byteswap()
+        w.writeframes(a.tobytes())
+
+
+def _normalizar_pico(a):
+    pico = max(max(a), -min(a)) if a else 0
+    max_db = 20 * math.log10(pico / 32768) if pico else -91.0
+    k = 10 ** (min(40.0, -1.0 - max_db) / 20)
+    b = array("h", bytes(2 * RATE))
+    b.extend(max(-32768, min(32767, round(x * k))) for x in a)
+    return b
+
+
+def _hay_voz(a, umbral):
+    paso = RATE // 10
+    return any(sum(x * x for x in a[k:k + paso]) / paso >= (3 * float(umbral)) ** 2
+               for k in range(0, len(a) - paso + 1, paso))
+
+
+def _poll_silencio(raw, debug):
+    """True si los últimos SILENCIO_S son silencio (misma regla que voz_audio.py poll)."""
+    try:
+        a = _leer_raw(raw)
+    except OSError:
+        return False
+    n_sil = int(float(SILENCIO_S) * RATE)
+    gracia = 4.0
+    umbral = float(SILENCIO_RMS)
+    if len(a) >= n_sil:
+        fin = a[-n_sil:]
+        rms = math.sqrt(sum(x * x for x in fin) / len(fin))
+        try:
+            with open(debug, "a") as f:
+                f.write(f"[rms] ultimos{SILENCIO_S}s={rms:.1f} umbral={umbral:.0f}\n")
+        except OSError:
+            pass
+        if rms < umbral and not (len(a) < gracia * RATE and not _hay_voz(a, umbral)):
+            return True
+    return False
+
+
+def grabar_y_transcribir():
+    if not esperar_hyprwhspr():
+        return ""
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    voz_run = os.path.join(run, "voz")
+    os.makedirs(voz_run, exist_ok=True)
+    try:
+        os.chmod(voz_run, 0o700)
+    except OSError:
+        pass
+    raw = os.path.join(voz_run, "voz-comando.raw")
+    wav = os.path.join(voz_run, "voz-comando-boost.wav")
+    log = os.path.join(voz_run, "voz-comando-record.log")
+    debug = os.path.join(voz_run, "voz-comando-debug.log")
+    avisar("Decí la instrucción…")
+    try:
+        os.remove(raw)
+    except OSError:
+        pass
+    with open(log, "w", encoding="utf-8") as lf:
+        rec = subprocess.Popen(
+            ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", "--raw", raw],
+            stdout=lf, stderr=subprocess.STDOUT,
+        )
+    start = time.time()
+    try:
+        while time.time() - start < MAX_GRABAR_S:
+            time.sleep(0.2)
+            if rec.poll() is not None:
+                break
+            try:
+                size = os.path.getsize(raw)
+            except OSError:
+                size = 0
+            if size < RATE * 2:
+                continue
+            if _poll_silencio(raw, debug):
+                break
+    finally:
+        rec.terminate()
+        try:
+            rec.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            rec.kill()
+    copia = os.path.join(voz_run, "ultimo-comando.wav")
+    try:
+        a = _leer_raw(raw)
+        _escribir_wav(copia, a)
+        _escribir_wav(wav, _normalizar_pico(a))
+    except OSError:
+        pass
+    r = subprocess.run(["hyprwhspr", "transcribe", wav], capture_output=True, text=True, timeout=30)
+    lines = [ln for ln in (r.stdout or "").splitlines() if "Configuration loaded" not in ln]
+    return "\n".join(lines).strip()
+
+
+def pegar_reemplazo(resultado):
+    tipo, datos = _guardar_portapapeles()
+    try:
+        voz_portapapeles.escribir(resultado.encode("utf-8"))
+        time.sleep(0.05)
+        voz_portapapeles.teclear(["-M", "ctrl", "v", "-m", "ctrl"])
+        time.sleep(0.15)
+    finally:
+        _poner_portapapeles(tipo, datos)
+
+
+def consultar(instr, seleccionado, key):
+    frase = f"Instrucción: {instr}\n\nTexto seleccionado:\n{seleccionado}"
+    dest = os.environ.get("VOZ_IA_PROMPT")
+    if dest:
+        try:
+            pathlib.Path(dest).write_text(REGLAS + "\n" + frase, encoding="utf-8")
+        except OSError:
+            pass
+    r = None
+    try:
+        texto, r = voz_key.llamar_llm(REGLAS, frase, key, timeout=TIMEOUT_IA)
+    except Exception as e:
+        print(f"[voz-comando error] {e}", file=sys.stderr)
+        texto = ""
+    voz_gasto.sumar(r, "comando")
+    return texto
+
+
+def main():
+    texto = seleccion()[:MAX_TEXTO]
+    if not (texto or "").strip():
+        avisar("No hay texto seleccionado")
+        return 1
+    if "VOZ_COMANDO_INSTRUCCION" in os.environ:
+        instr = os.environ.get("VOZ_COMANDO_INSTRUCCION", "").strip()
+    else:
+        instr = grabar_y_transcribir()
+    if not instr:
+        avisar("No escuché la instrucción")
+        return 1
+    fake = os.environ.get("VOZ_COMANDO_FAKE") == "1" or os.environ.get("VOZ_IA_FAKE") == "1"
+    if fake:
+        resultado = os.environ.get("VOZ_COMANDO_FAKE_TEXTO") or os.environ.get("VOZ_IA_FAKE_TEXTO") or ""
+    else:
+        key = voz_key.leer_key()
+        if not key:
+            avisar("No hay proveedor de IA configurado. Elegí uno en Ajustes → Claves (sugerido: Google Gemini; también Claude, OpenAI, OpenRouter u Ollama)")
+            return 1
+        if not voz_gasto.permitir("comando", voz=False):
+            avisar("Llegué al presupuesto mensual de la API")
+            return 1
+        resultado = consultar(instr, texto, key)
+    if not (resultado or "").strip():
+        avisar("No pude transformar el texto")
+        return 1
+    pegar_reemplazo(resultado)
+    avisar("Listo")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

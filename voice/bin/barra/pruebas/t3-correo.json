@@ -1,0 +1,54 @@
+{
+ "reglas": [
+  {
+   "nombre": "correo: dentro del panel, abajo (960,674) es vidrio",
+   "xy": [
+    960,
+    674
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "correo: bajo el panel (960,692) no es vidrio",
+   "xy": [
+    960,
+    730
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "correo: título del menú",
+   "caja": [
+    673,
+    99,
+    893,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "correo: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    620,
+    382
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  }
+ ]
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Auriculares automáticos: sonido y micrófono a los auriculares cuando están conectados
+After=pipewire.service pipewire-pulse.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=%h/.local/bin/voz-audio-auto
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

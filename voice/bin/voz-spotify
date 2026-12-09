@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Spotify en la app oficial (spotify-launcher). Tiene su propio reproductor MPRIS ("spotify"), así voz-media lo
+# maneja mientras YouTube suena en LibreWolf.
+#   voz-spotify [URL de open.spotify.com]
+# Sin URL (o la portada): va al workspace 3 y abre la app si no está abierta.
+# Con https://open.spotify.com/search/TEXTO[/albums]: además muestra esa búsqueda (URI spotify:search:TEXTO);
+# no reproduce sola, se elige en la app.
+# La ventana cae en el workspace 3 por la regla de ~/.config/hypr/config/windowrules.lua (clase Spotify).
+# Si algo falla: cartel y aviso por voz. Nunca abre Spotify en el navegador.
+# VOZ_SPOTIFY_PRUEBA=1: no ejecuta, imprime lo que haría (voz-test-media).
+set -uo pipefail
+
+PRUEBA="${VOZ_SPOTIFY_PRUEBA:-0}"
+URL="${1:-https://open.spotify.com}"
+case "$URL" in
+    https://open.spotify.com|https://open.spotify.com/*) ;;
+    *) echo "voz-spotify: solo abre direcciones de open.spotify.com" >&2; exit 1 ;;
+esac
+
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+aviso() {
+    if [ "$PRUEBA" = 1 ]; then
+        echo "[aviso] $1"
+    else
+        echo "$1"
+        local t
+        t=$(_tarjeta)
+        if [ -n "$t" ]; then
+            if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+                "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$1")" --segundos 4 --id lexa >/dev/null 2>&1 || true
+            else
+                "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$1")" --segundos 4 --id lexa >/dev/null 2>&1 &
+            fi
+        else
+            notify-send "Voz" "$1" 2>/dev/null || true
+        fi
+    fi
+}
+
+# falla CARTEL DICHO: Spotify no anduvo. Cartel y aviso por voz; nunca se abre en el navegador como respaldo.
+falla() {
+    aviso "$1"
+    setsid -f voz-hablar "$2" >/dev/null 2>&1 || true
+    exit 1
+}
+
+# URI de la búsqueda: lo que sigue a /search/, sin "/albums", decodificado, sin caracteres de control y vuelto a
+# codificar entero (así no puede colarse otra URI ni otra opción).
+URI=""
+case "$URL" in
+    https://open.spotify.com/search/*)
+        URI=$(python3 -c '
+import re, sys, urllib.parse
+q = sys.argv[1].split("/search/", 1)[1]
+q = re.sub(r"/albums/?$", "", q)
+q = urllib.parse.unquote_plus(q)
+q = re.sub(r"[\x00-\x1f\x7f]", " ", q)
+q = " ".join(q.split())[:100]
+print("spotify:search:" + urllib.parse.quote(q, safe="") if q else "")' "$URL") ;;
+esac
+
+if [ "$PRUEBA" = 1 ]; then
+    echo "spotify-launcher"
+    [ -n "$URI" ] && echo "spotify: $URI"
+    exit 0
+fi
+
+# Hay ventana de Spotify (la app puede seguir viva sin ventana: ahí hay que volver a lanzarla).
+ventana() {
+    if ! command -v hyprctl >/dev/null 2>&1; then   # sin Hyprland: el reproductor MPRIS es la señal
+        playerctl -l 2>/dev/null | grep -qx spotify
+        return
+    fi
+    hyprctl clients -j 2>/dev/null | python3 -c '
+import json, sys
+sys.exit(0 if any(c.get("class", "").lower() == "spotify" for c in json.load(sys.stdin)) else 1)' 2>/dev/null
+}
+
+if ! command -v spotify-launcher >/dev/null 2>&1; then
+    falla "Falta instalar Spotify (sudo pacman -S spotify-launcher)" "No puedo abrir Spotify, falta instalarlo."
+fi
+if ! ventana; then
+    setsid -f spotify-launcher >/dev/null 2>&1
+    for _ in $(seq 80); do  # hasta 20 s: la primera vez del día puede buscar actualizaciones
+        ventana && break
+        sleep 0.25
+    done
+    ventana || falla "Spotify no abrió" "No pude abrir Spotify."
+fi
+[ -z "$URI" ] && exit 0
+
+for _ in $(seq 40); do  # recién abierto, el reproductor MPRIS tarda: hasta 10 s
+    playerctl -l 2>/dev/null | grep -qx spotify && break
+    sleep 0.25
+done
+if ! playerctl -p spotify open "$URI" >/dev/null 2>&1; then
+    falla "Spotify no tomó la búsqueda" "Spotify no tomó la búsqueda."
+fi

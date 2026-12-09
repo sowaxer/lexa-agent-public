@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+# Segundo intento de Lexa: transcribe un wav con Whisper small (int8) forzado en español. Local, sin internet, 0 tokens.
+# Uso: voz-whisper archivo.wav   → imprime el texto (nada si no salió). Lo llama voz cuando Parakeet devuelve otro
+# alfabeto o una frase que nadie entiende. El modelo se carga solo en ese momento (~1,6 s) y se va al terminar.
+# Corre con el python del venv de hyprwhspr (ahí está onnx_asr); el modelo ya está en ~/.cache/huggingface/hub.
+import os
+import sys
+
+def _venv_hyprwhspr():
+    """AUR/clon viejo: ~/.local/share/hyprwhspr/venv; instalador oficial nuevo: el backend de current.json."""
+    base = os.path.expanduser("~/.local/share/hyprwhspr")
+    viejo = os.path.join(base, "venv")
+    if os.path.exists(os.path.join(viejo, "bin", "python")):
+        return viejo
+    try:
+        import json
+        with open(os.path.join(base, "current.json"), encoding="utf-8") as f:
+            ruta = (json.load(f).get("backend") or {}).get("path")
+        if ruta and os.path.exists(os.path.join(ruta, "bin", "python")):
+            return ruta
+    except (OSError, ValueError, AttributeError):
+        pass
+    return viejo
+
+
+VENV = _venv_hyprwhspr()
+if os.path.realpath(sys.prefix) != os.path.realpath(VENV) and os.environ.get("VOZ_WHISPER_VENV") != "1":
+    os.environ["VOZ_WHISPER_VENV"] = "1"
+    os.execv(VENV + "/bin/python", [VENV + "/bin/python"] + sys.argv)
+
+os.environ["HF_HUB_OFFLINE"] = "1"  # nunca sale a internet: usa lo descargado
+import wave
+
+import numpy as np
+
+MODELO = "onnx-community/whisper-small"
+RATE = 16000
+HILOS = 4
+MAX_S = 30          # Whisper mira 30 s; más largo no es una orden corta
+SILENCIO_RMS = 300  # el mismo umbral que usa voz
+
+
+def cargar(path):
+    """Audio mono 16 kHz como float32, con el pico a -1 dBFS y 1 s de silencio al principio si no lo tiene."""
+    with wave.open(path, "rb") as w:
+        if w.getframerate() != RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
+            sys.exit("voz-whisper: se esperaba wav mono 16 kHz s16")
+        a = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32)
+    if not len(a) or len(a) > MAX_S * RATE:
+        sys.exit(f"voz-whisper: audio vacío o de más de {MAX_S} s")
+    inicio = a[:RATE]
+    if len(inicio) < RATE or float(np.sqrt(np.mean(inicio ** 2))) >= SILENCIO_RMS:
+        a = np.concatenate([np.zeros(RATE, dtype=np.float32), a])
+    pico = float(np.max(np.abs(a)))
+    if pico:
+        a = a * min(100.0, 32768 * 10 ** (-1 / 20) / pico)
+    return a / 32768
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("Uso: voz-whisper archivo.wav")
+    audio = cargar(sys.argv[1])
+    import onnx_asr
+    import onnxruntime as rt
+    o = rt.SessionOptions()
+    o.intra_op_num_threads, o.inter_op_num_threads = HILOS, 1
+    modelo = onnx_asr.load_model(MODELO, quantization="int8", sess_options=o)
+    print(" ".join(str(modelo.recognize(audio, sample_rate=RATE, language="es")).split()))
+
+
+if __name__ == "__main__":
+    main()

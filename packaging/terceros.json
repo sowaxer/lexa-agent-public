@@ -1,0 +1,685 @@
+{
+  "_nota": "Terceros que llegan a la persona con el instalador de Lexa. Lo lee packaging/licencias_terceros.py, que genera THIRD_PARTY_NOTICES.md y comprueba (--check) que no esté desactualizado. llegada: incluido (dentro del paquete) | instalador (pip, compilado o descargado por install.sh / instalar-lexa) | primer_uso (lo baja la app al usarlo) | sistema (paquete de la distro) | solo_ci (solo pruebas) | manual (lo instala la persona; no sale en el aviso). licencia 'unconfirmed' = no verificada en la fuente. fijados: patron con UN grupo que captura el valor fijado en el código; valor es lo que debe decir el código.",
+  "archivos_de_terceros_conocidos": [
+    "app/data/icons/LexaBold/LICENSE-phosphor"
+  ],
+  "componentes": [
+    {
+      "id": "phosphor",
+      "nombre": "Phosphor Icons (LexaBold)",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/phosphor-icons",
+      "llegada": "incluido",
+      "fuentes": [
+        "https://phosphoricons.com",
+        "app/data/icons/LexaBold/LICENSE-phosphor"
+      ],
+      "texto": "app/data/icons/LexaBold/LICENSE-phosphor",
+      "nota": "The icons in app/data/icons/LexaBold/ come from Phosphor Icons. The MIT notice ships with them.",
+      "atribucion": "Copyright (c) 2023 Phosphor Icons"
+    },
+    {
+      "id": "openjarvis",
+      "nombre": "OpenJarvis (adapted detection patterns)",
+      "version": null,
+      "licencia": "Apache-2.0",
+      "codigo": "https://github.com/open-jarvis/OpenJarvis",
+      "llegada": "incluido",
+      "fuentes": [
+        "https://github.com/open-jarvis/OpenJarvis/blob/main/LICENSE"
+      ],
+      "texto": "packaging/licenses/Apache-2.0.txt",
+      "nota": "voice/bin/voz_seguridad.py adapts patterns from security/injection_scanner.py. Lexa's version is modified. The upstream repository has no NOTICE file.",
+      "atribucion": "Adapted from OpenJarvis (Apache-2.0). The license applies to the adapted code; keep this notice with the file."
+    },
+    {
+      "id": "piper-tts",
+      "nombre": "Piper TTS (piper-tts)",
+      "version": "1.8.0",
+      "licencia": "GPL-3.0-or-later",
+      "codigo": "https://github.com/OHF-voice/piper1-gpl",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://pypi.org/project/piper-tts/1.8.0/",
+        "https://github.com/OHF-voice/piper1-gpl/blob/main/COPYING"
+      ],
+      "fijados": [
+        {
+          "archivo": "voice/install.sh",
+          "patron": "piper-tts==([0-9][0-9.]*)",
+          "valor": "1.8.0"
+        }
+      ],
+      "nota": "Installed with pip into a private venv (~/.local/share/voz/piper). Its dependencies are listed below."
+    },
+    {
+      "id": "onnxruntime",
+      "nombre": "ONNX Runtime",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/microsoft/onnxruntime",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://pypi.org/project/onnxruntime/"
+      ],
+      "nota": "Pulled in by piper-tts and by onnx-asr. Not pinned."
+    },
+    {
+      "id": "pathvalidate",
+      "nombre": "pathvalidate",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/thombashi/pathvalidate",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://pypi.org/project/pathvalidate/"
+      ],
+      "nota": "Pulled in by piper-tts. Not pinned."
+    },
+    {
+      "id": "voz-daniela",
+      "nombre": "Piper voice es_AR-daniela-high",
+      "voz": "es_AR-daniela-high",
+      "version": "375a0fe641dea077c2a47b4e9a056d6da521eed3",
+      "licencia": "CC-BY-SA-4.0",
+      "codigo": "https://huggingface.co/rhasspy/piper-voices",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://huggingface.co/rhasspy/piper-voices/raw/main/es/es_AR/daniela/high/MODEL_CARD",
+        "https://www.openslr.org/61/"
+      ],
+      "fijados": [
+        {
+          "archivo": "voice/install.sh",
+          "patron": "VOCES_REV=\"([0-9a-f]{40})\"",
+          "valor": "375a0fe641dea077c2a47b4e9a056d6da521eed3"
+        }
+      ],
+      "nota": "Voice model from rhasspy/piper-voices (repository license MIT). The model card gives the training dataset (OpenSLR 61) as CC BY-SA 4.0. The installer downloads the files at a pinned revision and checks their sha256. Lexa does not redistribute them.",
+      "atribucion": "CC BY-SA 4.0: credit the voice and its dataset and link the license. If you redistribute the voice model, share it under the same license."
+    },
+    {
+      "id": "voz-jenny",
+      "nombre": "Piper voice en_GB-jenny_dioco-medium",
+      "voz": "en_GB-jenny_dioco-medium",
+      "version": "375a0fe641dea077c2a47b4e9a056d6da521eed3",
+      "licencia": "LicenseRef-Jenny-Dioco",
+      "codigo": "https://github.com/dioco-group/jenny-tts-dataset",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://huggingface.co/rhasspy/piper-voices/raw/main/en/en_GB/jenny_dioco/medium/MODEL_CARD",
+        "https://github.com/dioco-group/jenny-tts-dataset/blob/main/README.md"
+      ],
+      "fijados": [
+        {
+          "archivo": "voice/install.sh",
+          "patron": "VOCES_REV=\"([0-9a-f]{40})\"",
+          "valor": "375a0fe641dea077c2a47b4e9a056d6da521eed3"
+        }
+      ],
+      "nota": "Voice model from rhasspy/piper-voices, trained on the Jenny (Dioco) dataset, whose own license text applies. Commercial use is permitted. The installer downloads it at a pinned revision and checks its sha256.",
+      "atribucion": "Attribution is required in software that generates audio in response to a user action: refer to the voice as \"Jenny\" and, where practical, \"Jenny (Dioco)\"."
+    },
+    {
+      "id": "whisper-small",
+      "nombre": "Whisper small, ONNX conversion (onnx-community/whisper-small)",
+      "version": null,
+      "licencia": "Apache-2.0",
+      "codigo": "https://github.com/openai/whisper",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://huggingface.co/openai/whisper-small (license: apache-2.0)",
+        "https://huggingface.co/onnx-community/whisper-small",
+        "https://github.com/openai/whisper/blob/main/LICENSE"
+      ],
+      "fijados": [
+        {
+          "archivo": "voice/install.sh",
+          "patron": "load_model\\(\"(onnx-community/[^\"]+)\"",
+          "valor": "onnx-community/whisper-small"
+        }
+      ],
+      "nota": "Model weights from OpenAI Whisper small, converted to ONNX by onnx-community. The license shown is the original model's (Hugging Face card of openai/whisper-small). The conversion declares no license of its own. The Whisper code is MIT.",
+      "atribucion": "Whisper is by OpenAI. Keep the original model's license terms (Apache-2.0)."
+    },
+    {
+      "id": "hyprwhspr",
+      "nombre": "hyprwhspr (dictation)",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/goodroot/hyprwhspr",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://github.com/goodroot/hyprwhspr/blob/main/LICENSE",
+        "https://hyprwhspr.com/install.sh"
+      ],
+      "fijados": [
+        {
+          "archivo": "instalar-lexa",
+          "patron": "LEXA_HW_INSTALL:-(https://[^}]+)",
+          "valor": "https://hyprwhspr.com/install.sh"
+        }
+      ],
+      "nota": "Installed by running its installer script from hyprwhspr.com with bash (on Arch-based systems it comes from the AUR instead). No version is pinned: the installer gets the current release. That installer also builds python-evdev and onnx-asr into its own venv."
+    },
+    {
+      "id": "onnx-asr",
+      "nombre": "onnx-asr",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/istupakov/onnx-asr",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://github.com/istupakov/onnx-asr/blob/main/LICENSE"
+      ],
+      "nota": "Installed in the hyprwhspr venv. Lexa uses it to load Whisper and Parakeet. Not pinned."
+    },
+    {
+      "id": "python-evdev",
+      "nombre": "python-evdev",
+      "version": null,
+      "licencia": "BSD-3-Clause",
+      "codigo": "https://github.com/gvalkov/python-evdev",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://github.com/gvalkov/python-evdev/blob/master/LICENSE"
+      ],
+      "nota": "Built for the Python of the hyprwhspr venv by the dictation installer (instalar-lexa). Not pinned."
+    },
+    {
+      "id": "gtk4-layer-shell",
+      "nombre": "gtk4-layer-shell",
+      "version": "1.3.0",
+      "licencia": "MIT",
+      "codigo": "https://github.com/wmww/gtk4-layer-shell",
+      "llegada": "instalador",
+      "paquetes": [
+        "gtk4-layer-shell"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/wmww/gtk4-layer-shell/v1.3.0/LICENSE"
+      ],
+      "fijados": [
+        {
+          "archivo": "lib/paquetes.sh",
+          "patron": "LEXA_GLS_VERSION=([0-9.]+)",
+          "valor": "1.3.0"
+        }
+      ],
+      "nota": "From your distribution where it has a package. On Ubuntu 24.04 and derivatives, the installer builds this version with meson from its source tarball (checksum verified) and puts it in the system library path."
+    },
+    {
+      "id": "ydotool",
+      "nombre": "ydotool",
+      "version": "1.0.4",
+      "licencia": "AGPL-3.0",
+      "codigo": "https://github.com/ReimuNotMoe/ydotool",
+      "llegada": "instalador",
+      "paquetes": [
+        "ydotool"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/ReimuNotMoe/ydotool/v1.0.4/LICENSE"
+      ],
+      "fijados": [
+        {
+          "archivo": "lib/paquetes.sh",
+          "patron": "LEXA_YDOTOOL_VERSION=([0-9.]+)",
+          "valor": "1.0.4"
+        }
+      ],
+      "nota": "From your distribution where it has a package. On Ubuntu 24.04 and derivatives, the installer builds this version from its source tarball (checksum verified) and installs it in /usr/local/bin. Lexa does not modify it."
+    },
+    {
+      "id": "yay-bin",
+      "nombre": "yay (AUR package yay-bin)",
+      "version": "a2812a593d4017a657bbedf98761db78072b5e4c",
+      "licencia": "GPL-3.0",
+      "codigo": "https://github.com/Jguer/yay",
+      "llegada": "instalador",
+      "fuentes": [
+        "https://github.com/Jguer/yay/blob/master/LICENSE",
+        "https://aur.archlinux.org/packages/yay-bin"
+      ],
+      "fijados": [
+        {
+          "archivo": "instalar-lexa",
+          "patron": "YAY_BIN_COMMIT=\"([0-9a-f]{40})\"",
+          "valor": "a2812a593d4017a657bbedf98761db78072b5e4c"
+        }
+      ],
+      "nota": "Arch-based systems only, and only when neither yay nor paru is installed. The version is the AUR commit pinned in instalar-lexa. The license is that of the yay project."
+    },
+    {
+      "id": "uv",
+      "nombre": "uv",
+      "version": null,
+      "licencia": "Apache-2.0 OR MIT",
+      "codigo": "https://github.com/astral-sh/uv",
+      "llegada": "sistema",
+      "paquetes": [
+        "uv"
+      ],
+      "fuentes": [
+        "https://api.github.com/repos/astral-sh/uv/license (Apache-2.0)",
+        "https://raw.githubusercontent.com/astral-sh/uv/main/LICENSE-MIT"
+      ],
+      "nota": "Used to create the Piper venv when it is available; otherwise python3 -m venv is used."
+    },
+    {
+      "id": "python",
+      "nombre": "Python",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://www.python.org/",
+      "llegada": "sistema",
+      "paquetes": [
+        "python"
+      ],
+      "nota": "Runtime for Lexa. Its license is not checked against the upstream source here."
+    },
+    {
+      "id": "python-gobject",
+      "nombre": "PyGObject",
+      "version": null,
+      "licencia": "LGPL-2.1",
+      "codigo": "https://github.com/GNOME/pygobject",
+      "llegada": "sistema",
+      "paquetes": [
+        "python-gobject"
+      ],
+      "fuentes": [
+        "https://github.com/GNOME/pygobject/blob/master/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "pycairo",
+      "nombre": "pycairo",
+      "version": null,
+      "licencia": "LGPL-2.1 OR MPL-1.1",
+      "codigo": "https://github.com/pygobject/pycairo",
+      "llegada": "sistema",
+      "paquetes": [
+        "python-cairo"
+      ],
+      "fuentes": [
+        "https://github.com/pygobject/pycairo (files COPYING-LGPL-2.1 and COPYING-MPL-1.1)"
+      ],
+      "nota": "Source code: link above. The project ships the MPL 1.1 text, not MPL 2.0."
+    },
+    {
+      "id": "gtk4",
+      "nombre": "GTK 4",
+      "version": null,
+      "licencia": "LGPL-2.1-or-later",
+      "codigo": "https://gitlab.gnome.org/GNOME/gtk",
+      "llegada": "sistema",
+      "paquetes": [
+        "gtk4"
+      ],
+      "fuentes": [
+        "https://github.com/GNOME/gtk/blob/main/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "libadwaita",
+      "nombre": "libadwaita",
+      "version": null,
+      "licencia": "LGPL-2.1",
+      "codigo": "https://github.com/GNOME/libadwaita",
+      "llegada": "sistema",
+      "paquetes": [
+        "libadwaita"
+      ],
+      "fuentes": [
+        "https://github.com/GNOME/libadwaita/blob/main/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "libsecret",
+      "nombre": "libsecret",
+      "version": null,
+      "licencia": "LGPL-2.1-or-later",
+      "codigo": "https://gitlab.gnome.org/GNOME/libsecret",
+      "llegada": "sistema",
+      "paquetes": [
+        "libsecret"
+      ],
+      "fuentes": [
+        "https://gitlab.gnome.org/GNOME/libsecret/-/blob/main/COPYING"
+      ],
+      "nota": "Source code: link above. Used to keep API keys encrypted in the system keyring."
+    },
+    {
+      "id": "pipewire",
+      "nombre": "PipeWire (pipewire, pipewire-audio, pipewire-pulse, pipewire-alsa)",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/PipeWire/pipewire",
+      "llegada": "sistema",
+      "paquetes": [
+        "pipewire",
+        "pipewire-audio",
+        "pipewire-pulse",
+        "pipewire-alsa"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/PipeWire/pipewire/master/LICENSE"
+      ],
+      "nota": "Audio server; the pipewire-alsa bridge is installed only where ALSA does not already go through PipeWire."
+    },
+    {
+      "id": "wireplumber",
+      "nombre": "WirePlumber",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://gitlab.freedesktop.org/pipewire/wireplumber",
+      "llegada": "sistema",
+      "paquetes": [
+        "wireplumber"
+      ],
+      "fuentes": [
+        "https://github.com/PipeWire/wireplumber/blob/master/LICENSE"
+      ],
+      "nota": "Session manager for PipeWire."
+    },
+    {
+      "id": "libpulse",
+      "nombre": "libpulse (PulseAudio client library)",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://gitlab.freedesktop.org/pulseaudio/pulseaudio",
+      "llegada": "sistema",
+      "paquetes": [
+        "libpulse"
+      ],
+      "nota": "Not checked against the upstream license text here."
+    },
+    {
+      "id": "wtype",
+      "nombre": "wtype",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/atx/wtype",
+      "llegada": "sistema",
+      "paquetes": [
+        "wtype"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/atx/wtype/master/LICENSE"
+      ],
+      "nota": "Types text on Wayland."
+    },
+    {
+      "id": "wl-clipboard",
+      "nombre": "wl-clipboard",
+      "version": null,
+      "licencia": "GPL-3.0",
+      "codigo": "https://github.com/bugaevc/wl-clipboard",
+      "llegada": "sistema",
+      "paquetes": [
+        "wl-clipboard"
+      ],
+      "fuentes": [
+        "https://github.com/bugaevc/wl-clipboard/blob/master/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "jq",
+      "nombre": "jq",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/jqlang/jq",
+      "llegada": "sistema",
+      "paquetes": [
+        "jq"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/jqlang/jq/master/COPYING"
+      ],
+      "nota": "JSON processor."
+    },
+    {
+      "id": "libnotify",
+      "nombre": "libnotify",
+      "version": null,
+      "licencia": "LGPL-2.1",
+      "codigo": "https://github.com/GNOME/libnotify",
+      "llegada": "sistema",
+      "paquetes": [
+        "libnotify"
+      ],
+      "fuentes": [
+        "https://github.com/GNOME/libnotify/blob/master/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "zenity",
+      "nombre": "Zenity",
+      "version": null,
+      "licencia": "LGPL-2.1",
+      "codigo": "https://github.com/GNOME/zenity",
+      "llegada": "sistema",
+      "paquetes": [
+        "zenity"
+      ],
+      "fuentes": [
+        "https://github.com/GNOME/zenity/blob/master/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "libcanberra",
+      "nombre": "libcanberra",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://gitlab.freedesktop.org/pulseaudio/libcanberra",
+      "llegada": "sistema",
+      "paquetes": [
+        "libcanberra"
+      ],
+      "nota": "Sound event library. Not checked against the upstream license text here."
+    },
+    {
+      "id": "sound-theme-freedesktop",
+      "nombre": "freedesktop sound theme",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://gitlab.freedesktop.org/xdg/sound-theme-freedesktop",
+      "llegada": "sistema",
+      "paquetes": [
+        "sound-theme-freedesktop"
+      ],
+      "fuentes": [
+        "https://archlinux.org/packages/extra/any/sound-theme-freedesktop/ (package metadata lists CC-BY-3.0, CC-BY-4.0, CC-BY-SA-3.0, GPL-2.0-only, GPL-2.0-or-later, LGPL-2.0-or-later)"
+      ],
+      "nota": "Upstream COPYING not reached from here. Sounds are used as they come in the package. If it is redistributed, check the license that applies to each file."
+    },
+    {
+      "id": "playerctl",
+      "nombre": "playerctl",
+      "version": null,
+      "licencia": "LGPL-3.0",
+      "codigo": "https://github.com/altdesktop/playerctl",
+      "llegada": "sistema",
+      "paquetes": [
+        "playerctl"
+      ],
+      "fuentes": [
+        "https://github.com/altdesktop/playerctl/blob/master/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "grim",
+      "nombre": "grim",
+      "version": null,
+      "licencia": "MIT",
+      "codigo": "https://github.com/emersion/grim",
+      "llegada": "sistema",
+      "paquetes": [
+        "grim"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/emersion/grim/master/LICENSE"
+      ],
+      "nota": "Screenshot tool for Wayland."
+    },
+    {
+      "id": "git",
+      "nombre": "Git",
+      "version": null,
+      "licencia": "GPL-2.0-only",
+      "codigo": "https://github.com/git/git",
+      "llegada": "sistema",
+      "paquetes": [
+        "git"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/git/git/master/COPYING"
+      ],
+      "nota": "Source code: link above."
+    },
+    {
+      "id": "curl",
+      "nombre": "curl",
+      "version": null,
+      "licencia": "curl",
+      "codigo": "https://github.com/curl/curl",
+      "llegada": "sistema",
+      "paquetes": [
+        "curl"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/curl/curl/master/COPYING"
+      ],
+      "nota": "Used to download files."
+    },
+    {
+      "id": "diffutils",
+      "nombre": "diffutils",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://www.gnu.org/software/diffutils/",
+      "llegada": "sistema",
+      "paquetes": [
+        "diffutils"
+      ],
+      "nota": "Not checked against the upstream license text here."
+    },
+    {
+      "id": "gcc",
+      "nombre": "GCC (build tools for ydotool and gtk4-layer-shell)",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://gcc.gnu.org/",
+      "llegada": "sistema",
+      "paquetes": [
+        "gcc"
+      ],
+      "nota": "Compiler, used on your machine only when a source build is needed. Lexa does not ship it. Not checked against the upstream license text here."
+    },
+    {
+      "id": "xvfb",
+      "nombre": "Xvfb (xorg-server-xvfb)",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://gitlab.freedesktop.org/xorg/xserver",
+      "llegada": "solo_ci",
+      "paquetes": [
+        "xorg-server-xvfb"
+      ],
+      "nota": "Only used by the CI to run the GUI tests on a virtual display."
+    },
+    {
+      "id": "dejavu",
+      "nombre": "DejaVu fonts (ttf-dejavu)",
+      "version": null,
+      "licencia": "Bitstream Vera Fonts license (DejaVu public domain changes)",
+      "codigo": "https://github.com/dejavu-fonts/dejavu-fonts",
+      "llegada": "solo_ci",
+      "paquetes": [
+        "ttf-dejavu"
+      ],
+      "fuentes": [
+        "https://raw.githubusercontent.com/dejavu-fonts/dejavu-fonts/master/LICENSE"
+      ],
+      "nota": "Only installed by the CI test job."
+    },
+    {
+      "id": "parakeet",
+      "nombre": "Parakeet TDT 0.6B v3, ONNX conversion (istupakov/parakeet-tdt-0.6b-v3-onnx)",
+      "version": null,
+      "licencia": "CC-BY-4.0",
+      "codigo": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+      "llegada": "primer_uso",
+      "fuentes": [
+        "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx (license: cc-by-4.0)",
+        "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3 (license: cc-by-4.0)"
+      ],
+      "fijados": [
+        {
+          "archivo": "app/flow_lexa/transcribir.py",
+          "patron": "MODELO_REPO = \"([^\"]+)\"",
+          "valor": "istupakov/parakeet-tdt-0.6b-v3-onnx"
+        },
+        {
+          "archivo": "app/flow_lexa/transcribir.py",
+          "patron": "MODELO_ID = \"([^\"]+)\"",
+          "valor": "nemo-parakeet-tdt-0.6b-v3"
+        }
+      ],
+      "nota": "Local speech model, downloaded the first time it is used or from Settings (never part of the package).",
+      "atribucion": "Parakeet TDT 0.6B v3 was created by NVIDIA (CC BY 4.0). The ONNX conversion is by istupakov. Credit NVIDIA as the original author, link the license, and note that the model was converted."
+    },
+    {
+      "id": "numpy",
+      "nombre": "NumPy",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://github.com/numpy/numpy",
+      "llegada": "manual",
+      "paquetes": [],
+      "nota": "Optional. The installer only warns if it is missing (install.sh); it does not install it."
+    },
+    {
+      "id": "reportlab",
+      "nombre": "ReportLab",
+      "version": null,
+      "licencia": "BSD (see license.txt in the project)",
+      "codigo": "https://www.reportlab.com/",
+      "llegada": "manual",
+      "paquetes": [],
+      "nota": "Optional PDF export. Installed by the user, not by the installer."
+    },
+    {
+      "id": "weasyprint",
+      "nombre": "WeasyPrint",
+      "version": null,
+      "licencia": "BSD-3-Clause",
+      "codigo": "https://github.com/Kozea/WeasyPrint",
+      "llegada": "manual",
+      "paquetes": [],
+      "fuentes": [
+        "https://raw.githubusercontent.com/Kozea/WeasyPrint/main/LICENSE"
+      ],
+      "nota": "Optional PDF export. Installed by the user, not by the installer."
+    },
+    {
+      "id": "vosk",
+      "nombre": "Vosk",
+      "version": null,
+      "licencia": "unconfirmed",
+      "codigo": "https://alphacephei.com/vosk/",
+      "llegada": "manual",
+      "paquetes": [],
+      "nota": "Optional wake-word engine. Installed by the user, not by the installer."
+    }
+  ]
+}

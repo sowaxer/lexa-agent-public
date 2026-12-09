@@ -1,0 +1,34 @@
+{
+  "$schema": "https://raw.githubusercontent.com/goodroot/hyprwhspr/main/share/config.schema.json",
+  "use_hypr_bindings": true,
+  "primary_shortcut": "SUPER+SHIFT+F23",
+  "transcription_backend": "rest-api",
+  "rest_api_provider": "groq",
+  "rest_endpoint_url": "https://api.groq.com/openai/v1/audio/transcriptions",
+  "rest_body": {
+    "model": "whisper-large-v3-turbo"
+  },
+  "rest_audio_format": "mp3",
+  "audio_ducking": true,
+  "audio_device_name": "pipewire",
+  "filter_filler_words": true,
+  "word_overrides": {
+    "hyper whisper": "hyprwhspr",
+    "claude": "Claude",
+    "hyprland": "Hyprland",
+    "clod": "Claude",
+    "claud": "Claude",
+    "clode": "Claude",
+    "klod": "Claude",
+    "hyperland": "Hyprland",
+    "hyper land": "Hyprland",
+    "hiper land": "Hyprland",
+    "hiperland": "Hyprland",
+    "epi": "API"
+  },
+  "whisper_prompt_es": "Dictado en español con algunos términos en inglés: Claude, Hyprland, Groq, Lexa, deploy, commit. Órdenes a Lexa: modo charla, abrí el navegador, workspace, volumen, poné el último video.",
+  "post_transcription_hook": "~/.local/bin/voz-ia",
+  "mic_osd_enabled": true,
+  "mic_osd_style": "pill",
+  "silence_timeout": 0
+}

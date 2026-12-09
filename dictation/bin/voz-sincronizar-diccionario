@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Vuelca diccionario.txt (y correcciones.txt si existe) a word_overrides de hyprwhspr.
+# Solo cuando lo corrés: backup config.json.bak-FECHA, no pisa el resto de la config.
+# La lógica de merge es UNA sola: flow_lexa.diccionario.sincronizar (la misma que usa la app).
+# Además IMPORTA a diccionario.txt lo que solo esté en word_overrides (nunca borra nada).
+# Si no encuentra la app, cae al volcado viejo de más abajo.
+set -euo pipefail
+DICC="${VOZ_DICCIONARIO:-$HOME/.config/voz/diccionario.txt}"
+CORR="${VOZ_CORRECCIONES:-$HOME/.config/voz/correcciones.txt}"
+HW="${VOZ_HYPRWHSPR_CONFIG:-$HOME/.config/hyprwhspr/config.json}"
+
+# Deja solo los últimos 5 "$1.bak-FECHA" (la fecha ordena sola).
+podar_baks() {
+    local f
+    for f in $(ls -1d "$1".bak-* 2>/dev/null | sort | head -n -5); do rm -f -- "$f"; done
+}
+
+APP=$(python3 "$(dirname "$(readlink -f "$0")")/voz_repo.py" app 2>/dev/null)
+if [ -n "$APP" ] && [ -f "$HW" ]; then
+    FECHA=$(date +%Y%m%d-%H%M%S)
+    cp -p "$HW" "$HW.bak-$FECHA"
+    echo "backup: $HW.bak-$FECHA"
+    [ -f "$DICC" ] && cp -p "$DICC" "$DICC.bak-$FECHA"
+    podar_baks "$HW"; podar_baks "$DICC"
+    PYTHONPATH="$APP" python3 -c '
+import sys
+from flow_lexa import diccionario
+r = diccionario.sincronizar(sys.argv[1], sys.argv[2], sys.argv[3])
+print("importadas a diccionario.txt:", r["importadas"])
+' "$DICC" "$CORR" "$HW"
+    echo "word_overrides actualizado en $HW"
+    exit 0
+fi
+
+if ! command -v jq >/dev/null; then
+    echo "Falta jq." >&2
+    exit 1
+fi
+if [ ! -f "$HW" ]; then
+    echo "No encuentro $HW" >&2
+    exit 1
+fi
+
+OV=$(python3 - "$DICC" "$CORR" <<'PY'
+import json, sys
+
+def pares(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.lstrip().startswith("#") or "=" not in line:
+                    continue
+                malas, bien = line.split("=", 1)
+                bien = bien.strip()
+                if not bien or bien.startswith("__"):
+                    continue
+                for mal in malas.split("|"):
+                    mal = mal.strip()
+                    if mal:
+                        out.append((mal, bien))
+    except OSError:
+        pass
+    return out
+
+ov = {}
+for path in sys.argv[1:]:
+    for mal, bien in pares(path):
+        ov[mal] = bien
+print(json.dumps(ov, ensure_ascii=False))
+PY
+)
+
+FECHA=$(date +%Y%m%d-%H%M%S)
+cp -p "$HW" "$HW.bak-$FECHA"
+echo "backup: $HW.bak-$FECHA"
+podar_baks "$HW"
+TMP=$(mktemp)
+jq --argjson ov "$OV" '.word_overrides = ((.word_overrides // {}) + $ov)' "$HW" > "$TMP"
+mv "$TMP" "$HW"
+echo "word_overrides actualizado en $HW"

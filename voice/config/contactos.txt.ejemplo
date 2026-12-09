@@ -1,0 +1,4 @@
+# Contactos para los mails de Lexa: una línea por persona, formato  nombre|mail
+# El mail sale SOLO de acá (nunca de la IA). Si el nombre no está, Lexa avisa y no arma nada.
+# Ejemplo (sacale el # para usarlo):
+# Jorge Pérez|jorge@ejemplo.com

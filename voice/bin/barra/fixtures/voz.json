@@ -1,0 +1,706 @@
+{
+  "ahora_ts": 1793879643,
+  "escuchando": {
+    "parcial": "bueno a ver, quiero que me armes la tarde porque tengo el taller a la una y media y después quiero repasar la regla de la cadena",
+    "palabras": 27,
+    "nivel_mic": 0.7
+  },
+  "pensando": {
+    "pasos": [
+      "Leyendo lo que dijiste",
+      "Repasando la charla",
+      "Calculando…"
+    ],
+    "paso": 2,
+    "modelo": "Sonnet"
+  },
+  "hablando": {
+    "subtitulo": {
+      "texto": "Dale. Después del taller tenés libre hasta las 16. Te propongo repasar la cadena de 14:45 a 15:45, y te aviso diez minutos antes.",
+      "palabra": 9
+    }
+  },
+  "respuesta": {
+    "pregunta": "Preguntaste qué reglas de derivación entran en el parcial",
+    "parrafos": [
+      "Para el parcial 2 entran tres reglas. La de la potencia es la base y aparece en casi todos los ejercicios.",
+      "Producto y cadena suelen venir juntas. Si ves una función adentro de otra, empezá por la cadena."
+    ],
+    "palabra": 14,
+    "tabla": {
+      "cols": [
+        "Regla",
+        "Derivada",
+        "Ejemplo"
+      ],
+      "filas": [
+        [
+          "Potencia",
+          "xⁿ → n·xⁿ⁻¹",
+          "x³ → 3x²"
+        ],
+        [
+          "Producto",
+          "f·g → f′g + f·g′",
+          "x·eˣ → eˣ + x·eˣ"
+        ],
+        [
+          "Cadena",
+          "f(g(x)) → f′(g)·g′",
+          "(2x+1)⁴ → 8(2x+1)³"
+        ]
+      ]
+    }
+  },
+  "orden": {
+    "texto": "Subí el volumen a 60 % y abrí Spotify",
+    "hace_s": 2,
+    "deshacer": {
+      "id": "vol-1",
+      "texto": "Volver el volumen a 35 %",
+      "cmd": [
+        "wpctl",
+        "set-volume",
+        "@DEFAULT_AUDIO_SINK@",
+        "0.35"
+      ],
+      "vence_en": 6
+    }
+  },
+  "agenda": {
+    "titulo": "Jueves 5",
+    "resumen": "4 cosas, la próxima en 36 min",
+    "ahora": "10:54",
+    "semana": [
+      {
+        "d": "Lun",
+        "n": 2,
+        "pts": 2
+      },
+      {
+        "d": "Mar",
+        "n": 3,
+        "pts": 1
+      },
+      {
+        "d": "Mié",
+        "n": 4,
+        "pts": 3
+      },
+      {
+        "d": "Jue",
+        "n": 5,
+        "pts": 4,
+        "hoy": true
+      },
+      {
+        "d": "Vie",
+        "n": 6,
+        "pts": 1
+      },
+      {
+        "d": "Sáb",
+        "n": 7,
+        "pts": 0
+      },
+      {
+        "d": "Dom",
+        "n": 8,
+        "pts": 0
+      }
+    ],
+    "eventos": [
+      {
+        "hora": "08:30",
+        "titulo": "Repaso de derivadas",
+        "donde": "casa"
+      },
+      {
+        "hora": "10:00",
+        "titulo": "Clase de Cálculo, MAT101",
+        "donde": "aula 214"
+      },
+      {
+        "hora": "11:30",
+        "titulo": "Grupo de estudio",
+        "donde": "en 36 min",
+        "estado": "prox"
+      },
+      {
+        "hora": "13:30",
+        "titulo": "Taller de Cálculo",
+        "donde": "aula 108"
+      },
+      {
+        "hora": "16:00",
+        "titulo": "Lexa web: revisar la portada",
+        "donde": "1 h"
+      },
+      {
+        "hora": "19:30",
+        "titulo": "Gimnasio",
+        "donde": ""
+      }
+    ]
+  },
+  "reuniones": {
+    "resumen": "2 hoy",
+    "proxima": {
+      "titulo": "Grupo de estudio MAT101",
+      "desde": "11:30",
+      "hasta": "12:15",
+      "donde": "Google Meet",
+      "personas": 4,
+      "falta_seg": 2159,
+      "link": "https://meet.google.com/abc-defg-hij"
+    },
+    "despues": [
+      {
+        "hora": "17:00",
+        "titulo": "Revisión de Lexa web",
+        "donde": "Meet · 30 min"
+      }
+    ]
+  },
+  "aviso": {
+    "titulo": "Te aviso a las 14:35",
+    "texto": "Terminé de armar la tarde. Si querés cambiar algo, decímelo.",
+    "botones": [
+      "Dejar así",
+      "Cambiar"
+    ]
+  },
+  "charla": {
+    "dijo": "Dale. Después del taller tenés libre hasta las 16. Te propongo repasar la cadena de 14:45 a 15:45, y te aviso diez minutos antes.",
+    "palabra": 9,
+    "vos": "¿me ayudás a ordenar la tarde?",
+    "estado": "te escucho · Sonnet",
+    "nivel_mic": 0.4,
+    "historial_abierto": false,
+    "historial": [
+      {
+        "quien": "vos",
+        "texto": "che, ¿qué tengo después del taller?"
+      },
+      {
+        "quien": "lexa",
+        "texto": "Nada hasta las 16, cuando revisás la portada de Lexa web."
+      },
+      {
+        "quien": "vos",
+        "texto": "¿me ayudás a ordenar la tarde?"
+      },
+      {
+        "quien": "lexa",
+        "texto": "Dale. Te propongo repasar la cadena de 14:45 a 15:45, y te aviso diez minutos antes."
+      }
+    ],
+    "pensando": false
+  },
+  "clima": {
+    "zona": "cerca de casa",
+    "grados": "27°",
+    "desc": "Parcialmente nublado",
+    "detalle": "sensación 30°, humedad 74 %",
+    "horas": [
+      {
+        "h": "11",
+        "t": 27,
+        "p": 10
+      },
+      {
+        "h": "12",
+        "t": 28,
+        "p": 10
+      },
+      {
+        "h": "13",
+        "t": 29,
+        "p": 20
+      },
+      {
+        "h": "14",
+        "t": 29,
+        "p": 30
+      },
+      {
+        "h": "15",
+        "t": 28,
+        "p": 45
+      },
+      {
+        "h": "16",
+        "t": 25,
+        "p": 70
+      },
+      {
+        "h": "17",
+        "t": 24,
+        "p": 55
+      },
+      {
+        "h": "18",
+        "t": 24,
+        "p": 20
+      }
+    ],
+    "consejo": "A las 16 llueve fuerte. Si vas en bici al taller, volvé antes de las 15:30.",
+    "meta": [
+      "Open-Meteo · 10:50",
+      "lluvia por hora"
+    ]
+  },
+  "recordatorios": {
+    "nuevo": {
+      "cuando": "Te aviso mañana a las 9:00",
+      "texto": "Llamar al dentista para pedir turno"
+    },
+    "origen": "Flow Lexa",
+    "total": 4,
+    "pendientes": [
+      {
+        "hora": "18:00",
+        "titulo": "Ejercicios 4 a 9 de la cadena",
+        "donde": "hoy",
+        "estado": "prox"
+      },
+      {
+        "hora": "—",
+        "titulo": "Contestarle al grupo por el sábado",
+        "donde": "hoy"
+      },
+      {
+        "hora": "vie 6",
+        "titulo": "Renovar el carnet de la biblioteca",
+        "donde": ""
+      },
+      {
+        "hora": "—",
+        "titulo": "Comprar café",
+        "donde": "sin fecha"
+      }
+    ]
+  },
+  "notas": {
+    "nuevo": {
+      "texto": "Me acuerdo: calzás 42",
+      "ruta": "cerebro/Inbox/Memoria de Lexa.md"
+    },
+    "resumen": "12 datos",
+    "datos": [
+      {
+        "fecha": "03/11",
+        "texto": "Rendís MAT101 con el profe Ramírez"
+      },
+      {
+        "fecha": "28/10",
+        "texto": "Preferís repasar a la tarde, no de noche"
+      },
+      {
+        "fecha": "21/10",
+        "texto": "El gimnasio es martes, jueves y sábado"
+      }
+    ]
+  },
+  "musica": {
+    "tapa": "NB",
+    "titulo": "Nuvole bianche",
+    "artista": "Ludovico Einaudi · lista “Para estudiar”",
+    "pos": "2:04",
+    "dur": "5:57",
+    "frac": 0.36,
+    "despues": "Después: Experience,\nUna mattina",
+    "ayuda": "Decí “más bajo”, “otra” o “poné algo para estudiar”"
+  },
+  "capacidades": {
+    "titulo": "Qué puedo hacer",
+    "resumen": "pedímelo con F12 o en la charla",
+    "grupos": [
+      {
+        "nombre": "Tu día",
+        "items": [
+          {
+            "id": "agenda",
+            "titulo": "Agenda",
+            "ejemplo": "“¿Qué tengo hoy?”"
+          },
+          {
+            "id": "reuniones",
+            "titulo": "Reuniones",
+            "ejemplo": "“Meteme en la reunión”"
+          },
+          {
+            "id": "correo",
+            "titulo": "Correo",
+            "ejemplo": "“¿Algo importante en el mail?”"
+          },
+          {
+            "id": "clima",
+            "titulo": "Clima",
+            "ejemplo": "“¿Llueve a la tarde?”"
+          }
+        ]
+      },
+      {
+        "nombre": "Hacer cosas",
+        "items": [
+          {
+            "id": "orden",
+            "titulo": "Órdenes con F12",
+            "ejemplo": "“Subí el volumen y abrí Spotify”"
+          },
+          {
+            "id": "recordatorios",
+            "titulo": "Recordatorios",
+            "ejemplo": "“Recordame llamar al dentista”"
+          },
+          {
+            "id": "musica",
+            "titulo": "Música",
+            "ejemplo": "“Poné algo para estudiar”"
+          },
+          {
+            "id": "ruta",
+            "titulo": "Cómo llegar",
+            "ejemplo": "“¿Cuánto tardo a la biblioteca?”"
+          }
+        ]
+      },
+      {
+        "nombre": "Pensar con vos",
+        "items": [
+          {
+            "id": "charla",
+            "titulo": "Charla",
+            "ejemplo": "“Ayudame a ordenar la tarde”"
+          },
+          {
+            "id": "buscar",
+            "titulo": "Buscar en internet",
+            "ejemplo": "“¿Qué dice la gente de…?”"
+          },
+          {
+            "id": "clase",
+            "titulo": "Modo clase",
+            "ejemplo": "“Grabá y resumí la clase”"
+          }
+        ]
+      },
+      {
+        "nombre": "Memoria y pausa",
+        "items": [
+          {
+            "id": "notas",
+            "titulo": "Notas y memoria",
+            "ejemplo": "“Acordate de que calzo 42”"
+          },
+          {
+            "id": "resumen",
+            "titulo": "Resumen",
+            "ejemplo": "“Resumime lo que estoy viendo”"
+          },
+          {
+            "id": "juego",
+            "titulo": "Tres en raya",
+            "ejemplo": "“Juguemos algo”"
+          }
+        ]
+      }
+    ]
+  },
+  "resumen": {
+    "modo": "dia",
+    "dia": [
+      [
+        "Hecho",
+        "Clase de MAT101 y repaso de derivadas. En Lexa web subiste el cambio de colores."
+      ],
+      [
+        "Pendiente",
+        "Ejercicios 4 a 9 de la regla de la cadena. Contestarle al grupo por la hora del sábado."
+      ],
+      [
+        "Lo que viene",
+        "Parcial 2 el martes 10. Conviene repasar producto y cadena mañana a la tarde."
+      ]
+    ],
+    "pant": [
+      [
+        "Qué es",
+        "Tu terminal con el informe de la barra nueva de Noctalia."
+      ],
+      [
+        "Lo central",
+        "La barra flota en Glass, el centro queda libre para Lexa y la derecha junta el estado en una cápsula."
+      ],
+      [
+        "Falta",
+        "Confirmar si Noctalia recargó sola y si extrañás el widget de Spotify."
+      ]
+    ]
+  },
+  "ruta": {
+    "titulo": "A la biblioteca del campus",
+    "desde": "desde casa",
+    "modo": "bici",
+    "base_min": 654,
+    "modos": {
+      "auto": {
+        "n": "Auto",
+        "min": 11,
+        "km": "5,2 km",
+        "por": "por la avenida 107",
+        "d": "M72 176H336V40H452",
+        "dash": "",
+        "paso": [
+          "Salí por la calle 8 hacia el este",
+          "Doblá a la izquierda en la avenida 107",
+          "La biblioteca queda a la derecha, entrada norte"
+        ],
+        "m": [
+          "1,3 km",
+          "3,1 km",
+          "800 m"
+        ]
+      },
+      "bici": {
+        "n": "Bici",
+        "min": 18,
+        "km": "4,6 km",
+        "por": "por la ciclovía del parque",
+        "d": "M72 176H184L304 68L336 56H452V40",
+        "dash": "",
+        "paso": [
+          "Salí por la calle 8 hacia el este",
+          "Entrá al parque y seguí la ciclovía",
+          "Cruzá la avenida 107 y seguí derecho"
+        ],
+        "m": [
+          "600 m",
+          "2,2 km",
+          "1,8 km"
+        ]
+      },
+      "bus": {
+        "n": "Colectivo",
+        "min": 26,
+        "km": "línea 12",
+        "por": "2 paradas, caminás 6 min",
+        "d": "M72 176H336V40H452",
+        "dash": "2 7",
+        "paso": [
+          "Caminá a la parada de la calle 8",
+          "Tomá la línea 12 (cada 10 min), bajá en University",
+          "Caminá 3 min hasta la biblioteca"
+        ],
+        "m": [
+          "3 min",
+          "14 min",
+          "3 min"
+        ]
+      },
+      "pie": {
+        "n": "A pie",
+        "min": 52,
+        "km": "4,1 km",
+        "por": "atravesando el parque",
+        "d": "M72 176H184L304 68L336 56H452V40",
+        "dash": "1 6",
+        "paso": [
+          "Salí por la calle 8 hacia el este",
+          "Cruzá el parque en diagonal",
+          "Cruzá la avenida 107 en el semáforo"
+        ],
+        "m": [
+          "600 m",
+          "1,9 km",
+          "1,6 km"
+        ]
+      }
+    }
+  },
+  "juego": {
+    "dato": "Vos sos X, ella O",
+    "tablero": [
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      ""
+    ],
+    "gana": [],
+    "dice": "Empezá vos. Prometo no ser muy buena.",
+    "marcador": {
+      "v": 0,
+      "l": 0,
+      "e": 0
+    }
+  },
+  "correo": {
+    "resumen": "23 nuevos, 3 importan",
+    "foco": {
+      "de": "Prof. Ramírez · MAT101",
+      "hora": "09:12",
+      "texto": "El parcial 2 pasa al aula 108. Mismo horario, martes 10 a las 10:00. Pide confirmar si alguien rinde con adaptación."
+    },
+    "otros": [
+      {
+        "de": "Grupo de estudio",
+        "hora": "08:40",
+        "texto": "¿Hacemos el sábado a las 15 en la biblioteca? Faltás vos."
+      },
+      {
+        "de": "GitHub",
+        "hora": "07:58",
+        "texto": "Falló el deploy de lexa-web en Vercel: falta una variable de entorno."
+      }
+    ],
+    "resto": "El resto: 14 promociones y 6 avisos, nada urgente",
+    "nota": "solo lectura"
+  },
+  "buscar": {
+    "pregunta": "Preguntaste qué diferencia hay entre Proton Mail y Gmail para la privacidad",
+    "respuesta": "Proton cifra tus mails de punta a punta y no puede leerlos ni mostrarte anuncios por su contenido¹. Gmail los cifra en tránsito y guardados, pero Google sí puede procesarlos². Para el día a día, Proton gana en privacidad y Gmail en integraciones³.",
+    "fuentes": [
+      {
+        "titulo": "Cómo funciona el cifrado de Proton",
+        "dominio": "proton.me"
+      },
+      {
+        "titulo": "Privacidad y seguridad de Gmail",
+        "dominio": "support.google.com"
+      },
+      {
+        "titulo": "Comparativa de correos privados",
+        "dominio": "eff.org"
+      }
+    ]
+  },
+  "clase": {
+    "titulo": "Cálculo, MAT101",
+    "reloj": "32:14",
+    "vivo": "entonces cuando tienen una función adentro de otra derivan la de afuera, dejan la de adentro igual y multiplican por la derivada de la de adentro, eso es todo, la regla de la cadena no tiene más secreto que ese, y en el parcial va a aparecer combinada con producto",
+    "puntos": [
+      {
+        "hora": "04:10",
+        "texto": "Repaso de producto: f′g + fg′, con dos ejemplos de la guía."
+      },
+      {
+        "hora": "18:30",
+        "texto": "Regla de la cadena: derivar la de afuera, dejar la de adentro y multiplicar."
+      }
+    ]
+  },
+  "tira": {
+    "dijo": "Dale. Después del taller tenés libre hasta las 16. Te propongo repasar la cadena de 14:45 a 15:45, y te aviso diez minutos antes.",
+    "palabra": 9,
+    "parcial": "armame la tarde porque tengo el taller",
+    "nivel_mic": 0.4
+  },
+  "cinta": {
+    "estado_visual": "hablando",
+    "nivel_mic": 0.4,
+    "subtitulo": {
+      "texto": "Dale. Después del taller tenés libre hasta las 16. Te propongo repasar la cadena de 14:45 a 15:45, y te aviso diez minutos antes.",
+      "palabra": 9
+    },
+    "tabla": {
+      "titulo": "Agenda de hoy",
+      "filas": [
+        {
+          "hora": "10:00",
+          "titulo": "Trabajo",
+          "en": "en 1 h 4 min"
+        },
+        {
+          "hora": "17:00",
+          "titulo": "Gym, tirón",
+          "en": "en 8 h 4 min"
+        },
+        {
+          "hora": "18:30",
+          "titulo": "Certificados",
+          "en": "en 9 h 34 min"
+        }
+      ]
+    }
+  },
+  "mirar_pensando": {
+    "id": "demo",
+    "mini": "fixtures/ojos-mini.png",
+    "error": "",
+    "pregunta": "¿Cuál me conviene comprar?",
+    "fase": "pensando",
+    "texto": "",
+    "opciones": []
+  },
+  "mirar_texto": {
+    "id": "demo",
+    "mini": "fixtures/ojos-mini.png",
+    "error": "",
+    "pregunta": "¿Qué significa este error?",
+    "fase": "fin",
+    "texto": "Es una terminal con un error de Python: falta el módulo requests. Instalalo con pip install requests y volvé a correr el script.",
+    "opciones": []
+  },
+  "mirar_compra": {
+    "id": "demo",
+    "mini": "fixtures/ojos-mini.png",
+    "error": "",
+    "pregunta": "¿Cuál me conviene comprar?",
+    "fase": "fin",
+    "texto": "Veo tres auriculares inalámbricos. Los Aurora Pro equilibran sonido y batería; los Brisa Go son más baratos pero con menos autonomía.",
+    "opciones": [
+      {
+        "nombre": "Aurora Pro",
+        "precio": "$129.900",
+        "motivo": "Mejor sonido y 30 h de batería",
+        "recomendada": true
+      },
+      {
+        "nombre": "Brisa Go",
+        "precio": "$74.500",
+        "motivo": "El más barato, 12 h de batería",
+        "recomendada": false
+      },
+      {
+        "nombre": "Nimbo Studio Cancelación Activa Edición Limitada",
+        "precio": "",
+        "motivo": "Cancelación de ruido, sin precio a la vista y con estuche de carga rápida incluido",
+        "recomendada": false
+      }
+    ]
+  },
+  "mirar": {
+    "id": "demo",
+    "mini": "fixtures/ojos-mini.png",
+    "error": "",
+    "pregunta": "¿Cuál me conviene comprar?",
+    "fase": "fin",
+    "texto": "Veo tres auriculares inalámbricos. Los Aurora Pro equilibran sonido y batería; los Brisa Go son más baratos pero con menos autonomía.",
+    "opciones": [
+      {
+        "nombre": "Aurora Pro",
+        "precio": "$129.900",
+        "motivo": "Mejor sonido y 30 h de batería",
+        "recomendada": true
+      },
+      {
+        "nombre": "Brisa Go",
+        "precio": "$74.500",
+        "motivo": "El más barato, 12 h de batería",
+        "recomendada": false
+      },
+      {
+        "nombre": "Nimbo Studio Cancelación Activa Edición Limitada",
+        "precio": "",
+        "motivo": "Cancelación de ruido, sin precio a la vista y con estuche de carga rápida incluido",
+        "recomendada": false
+      }
+    ]
+  }
+}

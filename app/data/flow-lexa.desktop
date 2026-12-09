@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Lexa Agent
+Comment=Dashboard and call notetaker (local, private)
+Comment[es]=Dashboard y notetaker de llamadas (local y privado)
+GenericName=Voice agent
+GenericName[es]=Agente de voz
+Exec=flow-lexa
+TryExec=flow-lexa
+Icon=flow-lexa
+Terminal=false
+Categories=Utility;AudioVideo;
+StartupNotify=true
+StartupWMClass=ar.lexa.flow
+Keywords=agent;agente;dictado;llamadas;notas;voz;lexa;notetaker;
+X-GNOME-UsesNotifications=true

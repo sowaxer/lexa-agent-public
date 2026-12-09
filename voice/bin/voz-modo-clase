@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Modo clase de Lexa: con la bandera puesta Lexa no habla ni hace beep (voz y voz-buscar la miran).
+# Uso: voz-modo-clase on|off|estado. El aviso es solo visual (tarjeta), nunca voz.
+BANDERA="${VOZ_MODO_CLASE:-$HOME/.cache/voz/modo-clase}"
+
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+aviso() {
+    local texto="$1" t
+    t=$(_tarjeta)
+    if [ -n "$t" ]; then
+        if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos 4 --id lexa >/dev/null 2>&1 || true
+        else
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos 4 --id lexa >/dev/null 2>&1 &
+        fi
+    else
+        notify-send -a Lexa "Lexa" "$texto" 2>/dev/null || true
+    fi
+}
+
+case "${1:-estado}" in
+    on)
+        mkdir -p "$(dirname "$BANDERA")"
+        : > "$BANDERA"
+        voz-hablar --parar >/dev/null 2>&1 || true
+        aviso "Modo clase: activado (sin voz)"
+        ;;
+    off)
+        rm -f "$BANDERA"
+        aviso "Modo clase: desactivado"
+        ;;
+    estado)
+        [ -f "$BANDERA" ] && echo on || echo off
+        ;;
+    *)
+        echo "Uso: voz-modo-clase on|off|estado" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+# Pruebas de voz_llm + lexa_bot.gasto: sin red, sin audio, sin tocar uso.jsonl real.
+# Mockea urllib hacia api.anthropic.com y escribe en LEXA_BOT_DATA temporal.
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+
+BIN = os.environ.get("VOZ_BIN") or str(Path(__file__).resolve().parent)
+COMANDOS = os.environ.get("VOZ_COMANDOS") or os.path.expanduser("~/.config/voz/comandos.txt")
+CORRECCIONES = os.path.expanduser("~/.config/voz/correcciones.txt")
+TMP = tempfile.mkdtemp(prefix="voz-test-gasto.")
+DATA = os.path.join(TMP, "lexa-bot")
+USO = os.path.join(DATA, "uso.jsonl")
+CONFIG = os.path.join(TMP, "config.txt")
+CASA = os.path.join(TMP, "home")
+ENVF = os.path.join(CASA, ".config", "voz", ".env")
+LLAMADAS = os.path.join(TMP, "llamadas")
+API_LOG = os.path.join(TMP, "api.log")
+
+os.makedirs(os.path.join(TMP, "stub"), exist_ok=True)
+for p in ("notify-send", "voz-hablar", "hyprctl", "zenity", "voz-tarjeta"):
+    with open(os.path.join(TMP, "stub", p), "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{LLAMADAS}"\n')
+    os.chmod(os.path.join(TMP, "stub", p), 0o755)
+os.makedirs(os.path.join(CASA, ".config", "voz"), exist_ok=True)
+with open(ENVF, "w") as f:
+    f.write("LEXA_ANTHROPIC_KEY=clave-de-mentira\n")
+os.chmod(ENVF, 0o600)
+os.makedirs(DATA, exist_ok=True)
+
+AGENT_ROOT = str(Path(__file__).resolve().parents[2])  # lexa-agent
+LOCAL_BIN = os.path.expanduser("~/.local/bin")
+os.environ.update({
+    "HOME": CASA,
+    "LEXA_ENV": ENVF,
+    "VOZ_ENV": ENVF,
+    "LEXA_AGENT_ROOT": AGENT_ROOT,
+    "LEXA_BOT_DATA": DATA,
+    "LEXA_BOT_BUDGET_USD": "60",
+    "LEXA_BOT_HOY": "2026-01-05",
+    "VOZ_CONFIG": CONFIG,
+    "VOZ_MODO_CLASE": os.path.join(TMP, "modo-clase"),
+    "PATH": os.path.join(TMP, "stub") + ":" + BIN + ":" + LOCAL_BIN + ":" + os.environ.get("PATH", ""),
+    "VOZ_TARJETA": os.path.join(TMP, "stub", "voz-tarjeta"),
+    "VOZ_TARJETA_PRUEBA": "1",
+})
+sys.path.insert(0, LOCAL_BIN)
+for k in ("VOZ_IA", "VOZ_HABLA_PRUEBA", "ANTHROPIC_API_KEY"):
+    os.environ.pop(k, None)
+with open(CONFIG, "w") as f:
+    f.write("ZONA=Prueba\nMAX_BUSQUEDAS=300\nAVISO_BUSQUEDAS=240\n")
+
+sys.path.insert(0, BIN)
+import voz_llm
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def llamadas():
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    try:
+        os.remove(LLAMADAS)
+    except OSError:
+        pass
+    return lineas
+
+
+def lineas_uso():
+    try:
+        with open(USO, encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def borrar_uso():
+    try:
+        os.remove(USO)
+    except OSError:
+        pass
+
+
+# --- key ---
+print("--- key ---")
+prueba("lee LEXA_ANTHROPIC_KEY del .env", "clave-de-mentira", voz_llm.leer_key())
+os.environ["ANTHROPIC_API_KEY"] = "NO-USAR"
+prueba("ignora ANTHROPIC_API_KEY", "clave-de-mentira", voz_llm.leer_key())
+os.environ.pop("ANTHROPIC_API_KEY", None)
+prueba("modelo rápido default haiku", "claude-haiku-5-5", voz_llm.modelo_rapido())
+prueba("modelo visión default sonnet", "claude-sonnet-5-5", voz_llm.modelo_vision())
+
+# --- mock HTTP ---
+print("--- mock API + registro ---")
+_real_urlopen = __import__("urllib.request").request.urlopen
+
+
+def fake_urlopen(req, timeout=None):
+    url = getattr(req, "full_url", None) or getattr(req, "get_full_url", lambda: "")()
+    with open(API_LOG, "a") as f:
+        f.write(f"{url}|{timeout}\n")
+    if os.environ.get("API_FALLA") == "1":
+        raise TimeoutError("sin red (prueba)")
+    if os.environ.get("API_HTTP") == "1":
+        raise HTTPError(url, 503, "prueba", None, None)
+    body = getattr(req, "data", b"") or b""
+    with open(os.path.join(TMP, "last-body.json"), "wb") as f:
+        f.write(body)
+    texto = os.environ.get("API_TEXTO", '{"comandos": []}')
+    payload = {
+        "content": [{"type": "text", "text": texto}],
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_creation_input_tokens": 50,
+            "cache_read_input_tokens": 10,
+        },
+    }
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+__import__("urllib.request").request.urlopen = fake_urlopen
+voz_llm._http_messages = lambda body, key, timeout: json.loads(
+    fake_urlopen(
+        type("R", (), {"full_url": voz_llm.API_URL, "data": json.dumps(body).encode(),
+                       "get_full_url": lambda self: voz_llm.API_URL})(),
+        timeout=timeout,
+    ).read()
+)
+# Patch via consultar path: replace internal _http_messages used by consultar
+import urllib.request as _ur
+_ur.urlopen = fake_urlopen
+
+
+def reset_api():
+    try:
+        os.remove(API_LOG)
+    except OSError:
+        pass
+    borrar_uso()
+
+
+reset_api()
+r = voz_llm.consultar_texto("sos un test", "hola", max_tokens=50, timeout=4, nivel=1)
+prueba("consultar_texto devuelve texto", True, bool(r.get("texto")))
+prueba("registró una línea en uso.jsonl", 1, len(lineas_uso()))
+fila = lineas_uso()[0]
+prueba("fila tiene modelo haiku", "claude-haiku-5-5", fila.get("modelo"))
+prueba("fila tiene tokens", True, fila.get("input_tokens", 0) > 0 and fila.get("output_tokens", 0) > 0)
+prueba("fila tiene usd", True, isinstance(fila.get("usd"), (int, float)))
+prueba("cache tokens anotados", True, fila.get("cache_write_tokens", 0) >= 0)
+
+# system cache_control
+body = json.loads(Path(TMP, "last-body.json").read_text())
+prueba("system con cache_control ephemeral", True,
+       isinstance(body.get("system"), list) and body["system"][0].get("cache_control", {}).get("type") == "ephemeral")
+
+# errores
+print("--- errores ---")
+reset_api()
+os.environ["API_FALLA"] = "1"
+try:
+    voz_llm.consultar_texto("s", "u", timeout=4)
+    err = None
+except voz_llm.ErrorRed as e:
+    err = str(e)
+except Exception as e:
+    err = f"otro:{type(e).__name__}:{e}"
+os.environ.pop("API_FALLA", None)
+prueba("timeout → ErrorRed en español", True, err is not None and "tardó" in (err or "").lower() or "conexión" in (err or "").lower() or "Timeout" in (err or ""))
+
+# permitir con presupuesto
+print("--- presupuesto ---")
+borrar_uso()
+prueba("permitir con uso vacío", True, voz_llm.permitir("prueba"))
+# llenar uso hasta superar presupuesto chico
+os.environ["LEXA_BOT_BUDGET_USD"] = "0.0000001"
+# registrar gasto grande (misma fecha que LEXA_BOT_HOY)
+from lexa_bot import gasto as _g
+from datetime import datetime
+_g.registrar(
+    "claude-haiku-5-5", input_tokens=10_000_000, output_tokens=10_000_000,
+    uso_path=Path(USO), ahora=datetime(2026, 1, 5, 12, 0, 0),
+)
+prueba("permitir False con presupuesto agotado", False, voz_llm.permitir("prueba"))
+llamadas()  # limpia avisos
+os.environ["LEXA_BOT_BUDGET_USD"] = "60"
+borrar_uso()
+
+# --- orden via voz_clave ---
+print("--- voz_clave orden ---")
+import voz_clave
+
+FRASE = "zorglub kwyjibo frobnicar lexa"
+reset_api()
+os.environ["API_TEXTO"] = '{"comandos": []}'
+# Forzar path HTTP real de consultar: patch _http_messages on module
+def _http(body, key, timeout):
+    with open(API_LOG, "a") as f:
+        f.write(f"messages|{timeout}\n")
+    if os.environ.get("API_FALLA") == "1":
+        raise TimeoutError("x")
+    return {
+        "content": [{"type": "text", "text": os.environ.get("API_TEXTO", '{"comandos": []}')}],
+        "usage": {"input_tokens": 90, "output_tokens": 10,
+                  "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+    }
+
+voz_llm._http_messages = _http
+# Also patch the name consultar uses
+import voz_llm as _vl
+_vl._http_messages = _http
+
+# Monkeypatch consultar's internal call - consultar calls _http_messages from module global
+# Re-bind
+import types
+_orig_consultar = voz_llm.consultar
+
+
+def consultar_patched(*a, **k):
+    # force use of our _http by rewriting module attr before call
+    return _orig_consultar(*a, **k)
+
+
+# voz_clave imports voz_llm module; patching voz_llm._http_messages is enough if consultar reads it at call time
+# But consultar references _http_messages as global at function definition... it uses _http_messages name at runtime in _http_messages(...) 
+# Actually in consultar: `data = _http_messages(body, api_key, timeout)` - looks up global at call time. Good.
+
+antes = len(lineas_uso())
+out = voz_clave.procesar(FRASE, COMANDOS, CORRECCIONES, usar_ia=True)
+prueba("orden incomprensible: NOMATCH", "NOMATCH", out[2])
+prueba("orden: último_ia no es guión", True, voz_clave.ultimo_ia != "-")
+prueba("orden: registró gasto (normal+fonético o uno)", True, len(lineas_uso()) > antes)
+
+# falta key: nivel 0 sigue
+print("--- sin key, nivel 0 ---")
+with open(ENVF, "w") as f:
+    f.write("# sin key\n")
+os.environ.pop("LEXA_ANTHROPIC_KEY", None)
+# reload key path
+r0 = voz_clave.procesar("abrir youtube", COMANDOS, CORRECCIONES, usar_ia=False)
+prueba("sin IA: match local de comandos.txt sigue", "MATCH", r0[2])
+with open(ENVF, "w") as f:
+    f.write("LEXA_ANTHROPIC_KEY=clave-de-mentira\n")
+
+# voz-buscar con mock
+print("--- voz-buscar ---")
+CORREDOR = os.path.join(TMP, "corredor.py")
+with open(CORREDOR, "w") as f:
+    f.write(f'''import json, os, sys, runpy
+sys.path.insert(0, {BIN!r})
+sys.path.insert(0, {LOCAL_BIN!r})
+import voz_llm
+def _http(body, key, timeout):
+    open({API_LOG!r}, "a").write(f"buscar|{{timeout}}\\n")
+    if os.environ.get("API_FALLA") == "1":
+        raise TimeoutError("x")
+    return {{"content": [{{"type": "text", "text": os.environ.get("API_TEXTO", "Soleado.")}}],
+            "usage": {{"input_tokens": 80, "output_tokens": 15,
+                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}}}
+voz_llm._pedir = _http
+voz_llm._http_messages = _http
+os.environ["LEXA_AGENT_ROOT"] = {AGENT_ROOT!r}
+os.environ["LEXA_BOT_DATA"] = {DATA!r}
+os.environ["LEXA_ENV"] = {ENVF!r}
+os.environ["VOZ_ENV"] = {ENVF!r}
+os.environ["HOME"] = {CASA!r}
+os.environ["VOZ_BUSCAR_FG"] = "1"
+os.environ["VOZ_HABLA_PRUEBA"] = "1"
+os.environ["VOZ_CONFIG"] = {CONFIG!r}
+os.environ["API_TEXTO"] = "Soleado."
+sys.argv = [{os.path.join(BIN, "voz-buscar")!r}, "clima+en+denver"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+''')
+
+reset_api()
+r = subprocess.run(
+    [sys.executable, CORREDOR],
+    capture_output=True, text=True, timeout=30,
+    env={**os.environ})
+prueba("voz-buscar mock: exit 0", 0, r.returncode)
+if r.returncode != 0:
+    print("    stderr:", (r.stderr or "")[:400])
+    print("    stdout:", (r.stdout or "")[:200])
+prueba("voz-buscar mock: registró uso", True, len(lineas_uso()) >= 1)
+prueba("voz-buscar mock: texto en stdout", True, "Soleado" in (r.stdout or ""))
+
+# --- fail-closed: sin poder medir el gasto no hay IA paga ---
+print("--- fail-closed ---")
+import voz_aviso as _va
+_avisos = []
+_aviso_orig = _va.aviso
+_va.aviso = lambda *a, **k: _avisos.append(a)
+_gm_orig = voz_llm._gasto_mod
+_xdg_orig = os.environ.get("XDG_CACHE_HOME")
+os.environ["XDG_CACHE_HOME"] = os.path.join(TMP, "cache")
+
+
+def _no_mide():
+    raise RuntimeError("sin servicio")
+
+
+voz_llm._gasto_mod = _no_mide
+prueba("sin poder medir: permitir False", False, voz_llm.permitir("prueba"))
+prueba("sin poder medir: marca medicion_fallo", True, voz_llm.medicion_fallo)
+prueba("sin poder medir: avisó 1 vez", 1, sum(1 for a in _avisos if "No puedo medir" in str(a)))
+prueba("mensaje nombra lexa doctor", True, "lexa doctor" in voz_llm.MSG_SIN_MEDIR)
+voz_llm.permitir("prueba")
+voz_llm.permitir("prueba")
+prueba("avisa una sola vez por día", 1, sum(1 for a in _avisos if "No puedo medir" in str(a)))
+_marca = Path(TMP, "cache", "voz", "gasto-sin-medir")
+prueba("marca en el cache XDG (no /tmp)", True, _marca.is_file())
+_marca.write_text("2000-01-01\n")
+voz_llm.permitir("prueba")
+prueba("día nuevo: vuelve a avisar", 2, sum(1 for a in _avisos if "No puedo medir" in str(a)))
+voz_llm._gasto_mod = _gm_orig
+prueba("midiendo de nuevo: permitir True", True, voz_llm.permitir("prueba"))
+prueba("medicion_fallo se limpia", False, voz_llm.medicion_fallo)
+_va.aviso = _aviso_orig
+if _xdg_orig is None:
+    os.environ.pop("XDG_CACHE_HOME", None)
+else:
+    os.environ["XDG_CACHE_HOME"] = _xdg_orig
+
+# --- gasto no se pierde si la red cae a mitad del bucle de herramientas ---
+print("--- red cae a mitad de herramientas ---")
+
+
+class _HerrFalsa:
+    leyo_privado = False
+
+    def defs(self):
+        return [{"name": "hora", "description": "x", "input_schema": {"type": "object", "properties": {}}}]
+
+    def marcar_lectura(self):
+        pass
+
+    def correr(self, nombre, datos):
+        return "ok"
+
+
+_pedir_orig = voz_llm._pedir
+_n_pedir = [0]
+
+
+def _pedir_cae(body, key, timeout):
+    _n_pedir[0] += 1
+    if _n_pedir[0] == 1:
+        return {"content": [{"type": "tool_use", "id": "t1", "name": "hora", "input": {}}], "stop_reason": "tool_use",
+                "usage": {"input_tokens": 300, "output_tokens": 40}}
+    raise voz_llm.ErrorRed("sin red (prueba)")
+
+
+voz_llm._pedir = _pedir_cae
+borrar_uso()
+os.environ["LEXA_BOT_BUDGET_USD"] = "60"
+try:
+    voz_llm.consultar("s", [{"role": "user", "content": "hola"}], herramientas=_HerrFalsa(), nivel=1, key="k")
+    _cayo = False
+except voz_llm.ErrorRed:
+    _cayo = True
+prueba("red cae en la 2ª ronda: sube el error", True, _cayo)
+_filas = lineas_uso()
+prueba("red cae: la 1ª respuesta quedó anotada (1 fila)", 1, len(_filas))
+prueba("red cae: tokens de la 1ª respuesta", (300, 40),
+       (_filas[0].get("input_tokens"), _filas[0].get("output_tokens")) if _filas else None)
+# Sin nada facturado y error: no inventa fila.
+_n_pedir[0] = 1
+borrar_uso()
+try:
+    voz_llm.consultar("s", [{"role": "user", "content": "hola"}], herramientas=_HerrFalsa(), nivel=1, key="k")
+except voz_llm.ErrorRed:
+    pass
+prueba("red cae en la 1ª ronda: sin fila", 0, len(lineas_uso()))
+voz_llm._pedir = _pedir_orig
+
+
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"\ngasto {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

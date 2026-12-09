@@ -1,0 +1,696 @@
+#!/usr/bin/env bash
+# Modo charla de Lexa: entra con "hablar con Lexa" (comandos.txt). Graba un turno con la misma lógica de voz (corte
+# por 2,5 s de silencio, 1 s de silencio al principio, Parakeet), sin pedir la palabra Lexa; el texto va a voz-charla
+# y la respuesta se dice con voz-hablar. No graba mientras Lexa habla (voz-hablar se espera): no se escucha a sí misma.
+# Una frase que empieza con una orden (buscá, abrí, poné, cerrá, volumen...) va por el camino normal de comandos de
+# Lexa (voz_clave.procesar: comandos.txt local, aprendidas y la IA de comandos, que pasa por voz-gasto): se ejecuta,
+# Lexa confirma corto y el modo charla sigue. "buscá X" a secas (o "en Google", "en internet") se vuelve
+# "busca X en google" de comandos.txt: pestaña de LibreWolf, 0 USD, sin voz-buscar. Lo peligroso (rm, kill,
+# shutdown...) no se ejecuta nunca. Todo lo demás va a la charla, y también la orden que no matcheó nada.
+# Sale sin gastar tokens con "chau Lexa" (chao, bye...), con CHARLA_SILENCIO segundos sin hablar (20), con F12 (voz
+# le manda TERM) o a los CHARLA_MAX_TURNOS turnos (30). También si voz-charla dice que llegó al tope de gasto.
+# Un lock (~/.cache/voz/modo-charla.lock, con el pid) impide dos modos charla a la vez.
+# Pruebas: VOZ_CHARLA_FAKE_OIR=archivo reemplaza micrófono y Parakeet: una línea por turno con lo "transcripto";
+# SILENCIO = nadie habló, ESPERA = se queda escuchando (para probar F12 y el lock); sin más líneas = SILENCIO.
+# VOZ_CHARLA_WHISPER reemplaza a voz-whisper (el segundo intento).
+unset VOZ_SIN_VOZ  # la charla es el único modo en que Lexa habla, aunque se abra desde F12
+# --burbuja FRASE: la abre la burbuja al oír "Lexa". FRASE es el primer turno; sin tarjeta ni píldora, escribe en la isla.
+BURBUJA=0
+PRIMER_TURNO=""
+if [ "${1:-}" = --burbuja ]; then
+    BURBUJA=1
+    PRIMER_TURNO="${2:-}"
+fi
+set -uo pipefail
+BIN=$(dirname "$(realpath "$0")")
+# El atajo de Hyprland puede no tener ~/.local/bin en el PATH (si ya está, no se lo pone adelante).
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+export PATH
+
+CONFIG="${VOZ_CONFIG:-$HOME/.config/voz/config.txt}"
+MODO_CLASE="${VOZ_MODO_CLASE:-$HOME/.cache/voz/modo-clase}"
+COMANDOS="${VOZ_CHARLA_COMANDOS:-$HOME/.config/voz/comandos.txt}"
+CORRECCIONES="${VOZ_CHARLA_CORRECCIONES:-$HOME/.config/voz/correcciones.txt}"
+LOG="${VOZ_CHARLA_LOG:-$HOME/.config/voz/log.txt}"
+LOCK="${VOZ_CHARLA_LOCK:-$HOME/.cache/voz/modo-charla.lock}"
+HABLAR_PID="$HOME/.cache/voz/hablar.pid"
+AUDIO="$BIN/voz_audio.py"
+VOZ_RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/voz/run}/voz"
+mkdir -p "$VOZ_RUN"
+chmod 700 "$VOZ_RUN" 2>/dev/null || true
+RAWFILE="$VOZ_RUN/voz-charla.raw"
+CHUNK_BOOST="$VOZ_RUN/voz-charla-chunk.wav"
+FULL_WAV="$VOZ_RUN/voz-charla-full.wav"
+FULL_BOOST="$VOZ_RUN/voz-charla-full-boost.wav"
+RECORD_LOG="$VOZ_RUN/voz-charla-record.log"
+DEBUG_LOG="${VOZ_CHARLA_DEBUG:-$VOZ_RUN/voz-debug.log}"
+FAKE_OIR="${VOZ_CHARLA_FAKE_OIR:-}"
+WHISPER="${VOZ_CHARLA_WHISPER:-$BIN/voz-whisper}"
+
+# Igual que voz.
+RATE=16000
+BYTES_PER_SEC=$((RATE * 2))
+TAIL_SECONDS=5
+MAX_SECONDS=45
+POLL_SECONDS=0.2
+SILENCE_SECONDS=2.5
+SILENCE_RMS=300
+PAUSA_SECONDS=0.4
+CORTO_SECONDS=1.5
+
+# Entero de config.txt, o el valor por defecto si falta o está mal escrito.
+numero() {
+    local v
+    v=$(sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*\$/\1/p" "$CONFIG" 2>/dev/null | tail -1)
+    [ -n "$v" ] && [ "$v" -gt 0 ] && echo "$v" || echo "$2"
+}
+CHARLA_SILENCIO=$(numero CHARLA_SILENCIO 20)
+CHARLA_MAX_TURNOS=$(numero CHARLA_MAX_TURNOS 30)
+# Pausa que cierra un turno con la escucha del dictado (un poco más que una orden de F12: deja pensar).
+CHARLA_PAUSA_MS=$(numero CHARLA_PAUSA_MS 1300)
+# Escucha: "dictado" (la de hypr-dicta, con la píldora y la misma transcripción que Copilot; voz --texto deja el turno
+# en charla.turno) o "propia" (pw-record + hyprwhspr transcribe, la de antes). Por defecto, dictado si está instalado.
+ESCUCHA=$(sed -nE 's/^[[:space:]]*CHARLA_ESCUCHA[[:space:]]*=[[:space:]]*([a-z]+)[[:space:]]*$/\1/p' "$CONFIG" 2>/dev/null | tail -1)
+if [ -z "$ESCUCHA" ]; then
+    command -v voz-indicador >/dev/null && ESCUCHA=dictado || ESCUCHA=propia
+fi
+if [ "$BURBUJA" = 1 ]; then
+    CHARLA_SILENCIO=$(numero CHARLA_BURBUJA_SILENCIO 15)
+    ESCUCHA=propia
+    SILENCE_SECONDS=1.0  # 2,5 s era la mayor demora de cada turno
+fi
+TURNO_FILE="$VOZ_RUN/charla.turno"
+OIDO_FILE="$VOZ_RUN/charla.oido"
+DICTANDO=0
+
+# El Nudo acompaña la conversación.
+estado() {
+    # La barra lee pildora.json (modo charla): "Te escucho" con texto en vivo, "Pensando", "Hablando".
+    if [ -z "$FAKE_OIR" ] && [ "${VOZ_TARJETA_PRUEBA:-}" != 1 ]; then
+        python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import voz_estado as v
+e = {"reposo": "oido"}.get(sys.argv[2], sys.argv[2])
+v.publicar(modo="charla", estado=e, parcial=None, palabras=None, nivel_mic=None)' "$BIN" "$1" >/dev/null 2>&1 || true
+    fi
+    [ "$BURBUJA" = 1 ] || return 0
+    printf '%s\n' "$1" > "$VOZ_RUN/esfera.estado" 2>/dev/null || true
+}
+
+# Datos reales de las escenas de la barra (voz_pildora: pensando con pasos, charla, subtítulo, latido). Sin barra, sin efecto.
+pildora() {  # pildora pensando|charla|hablando|latir|fin [args...]
+    [ -z "$FAKE_OIR" ] && [ "${VOZ_TARJETA_PRUEBA:-}" != 1 ] || return 0
+    python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import voz_pildora as p
+a = sys.argv[3:]
+{"pensando": lambda: p.pensando(0), "charla": lambda: p.charla(a[0], a[1]), "hablando": lambda: p.hablando(a[0]),
+ "latir": lambda: p.latir(), "fin": lambda: p.fin_charla()}[sys.argv[2]]()' "$BIN" "$@" >/dev/null 2>&1 || true
+}
+
+# Aviso en tarjeta de vidrio; si no hay voz-tarjeta, el notify-send de siempre.
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+aviso() {
+    local texto="$1" segs="${2:-4}" id="${3:-lexa}" t
+    t=$(_tarjeta)
+    if [ -n "$t" ]; then
+        if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos "$segs" --id "$id" >/dev/null 2>&1 || true
+        else
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos "$segs" --id "$id" >/dev/null 2>&1 &
+        fi
+    else
+        notify-send "Voz" "$texto" 2>/dev/null || true
+    fi
+}
+
+# Tarjeta de vidrio persistente de la charla (voz-tarjeta charla): estado y último intercambio por FIFO.
+# Sin ventana en las pruebas (FAKE_OIR / VOZ_TARJETA_PRUEBA) ni si no hay voz-tarjeta.
+CARD=0
+card() {  # card estado|yo|lexa|cerrar [texto]
+    [ "$CARD" = 1 ] || return 0
+    local t
+    t=$(_tarjeta)
+    python3 -I -c 'import json,sys; k=sys.argv[1]; print(json.dumps({k: (sys.argv[2] if len(sys.argv)>2 else 1)}, ensure_ascii=False))' "$@" \
+        | xargs -0 -r "$t" charla-enviar >/dev/null 2>&1 || true
+}
+
+# Espera un proceso que puede estar hablando. Copilot manda: si empieza un dictado, Lexa se calla al instante.
+esperar_cediendo() {
+    local pid=$1
+    if [ -n "$FAKE_OIR" ]; then
+        wait "$pid" 2>/dev/null
+        return $?
+    fi
+    local latido=$SECONDS
+    while kill -0 "$pid" 2>/dev/null; do
+        # pildora.json vale 5 s: si Lexa habla o piensa más que eso, se renueva para que la escena no se apague
+        [ $((SECONDS - latido)) -lt 3 ] || { latido=$SECONDS; pildora latir; }
+        if [ "$(estado_dictado)" = true ]; then
+            voz-hablar --parar >/dev/null 2>&1
+            kill "$pid" 2>/dev/null
+            echo "[charla] Copilot: Lexa se calla" >> "$DEBUG_LOG"
+            wait "$pid" 2>/dev/null
+            return 130
+        fi
+        sleep 0.08
+    done
+    wait "$pid" 2>/dev/null
+}
+
+# Lexa habla y se espera a que termine (no se graba a sí misma). En modo clase no habla.
+decir() {
+    [ -n "$1" ] || return 0
+    [ -f "$MODO_CLASE" ] && return 0
+    card estado hablando
+    estado hablando
+    pildora hablando "$1"
+    voz-hablar "$1" >/dev/null 2>&1 &
+    esperar_cediendo $!
+    card estado escuchando
+    estado escuchando
+}
+
+RECORD_PID=""
+TRABAJO_PID=""
+SALIENDO=0
+salir() {
+    [ "$SALIENDO" = 0 ] || return 0
+    SALIENDO=1
+    [ -n "$RECORD_PID" ] && kill "$RECORD_PID" 2>/dev/null
+    [ -n "$TRABAJO_PID" ] && kill "$TRABAJO_PID" 2>/dev/null
+    [ -n "$FAKE_OIR" ] || [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ] || voz-hablar --parar >/dev/null 2>&1
+    [ "$DICTANDO" = 1 ] && voz-indicador descartar >/dev/null 2>&1
+    card cerrar
+    pildora fin
+    rm -f "$VOZ_RUN/modo-charla.pid"
+    voz-indicador esc-off >/dev/null 2>&1
+    echo "[charla] sale: $1 (turnos=$TURNOS)" >> "$DEBUG_LOG"
+    echo "Sale del modo charla: $1"
+    if [ "$BURBUJA" = 1 ]; then estado reposo; fi
+    rm -f "$LOCK" "$RAWFILE" "$CHUNK_BOOST" "$FULL_WAV" "$FULL_BOOST" "$RESPUESTA" "$TURNO_FILE"
+    exit 0
+}
+
+# --- Lock: un solo modo charla a la vez ---
+TURNOS=0
+RESPUESTA=""
+mkdir -p "$(dirname "$LOCK")"
+tomar_lock() { (set -o noclobber; echo $$ > "$LOCK") 2>/dev/null; }
+if ! tomar_lock; then
+    OTRO=$(cat "$LOCK" 2>/dev/null || true)
+    if [ -n "$OTRO" ] && grep -qa voz-modo-charla "/proc/$OTRO/cmdline" 2>/dev/null; then
+        echo "Ya hay un modo charla abierto"
+        aviso "Ya estoy en modo charla" 6
+        exit 0
+    fi
+    rm -f "$LOCK"  # quedó de un modo charla que ya no corre
+    tomar_lock || exit 0
+fi
+RESPUESTA=$(mktemp "$VOZ_RUN/voz-charla-respuesta.XXXXXX")
+trap 'salir "F12"' TERM INT
+
+# oir_dictado: un turno con la grabación del dictado ("voz-indicador orden", corta con CHARLA_PAUSA_MS de silencio
+# después de hablar). voz-ia manda lo dicho a voz --texto, que lo deja en charla.turno. Si en CHARLA_SILENCIO segundos
+# nadie empezó a hablar, la grabación se descarta (no se pega ni se manda) y HUBO_VOZ=0.
+estado_dictado() { tr -d '[:space:]' 2>/dev/null < "$HOME/.config/hyprwhspr/recording_status" || true; }
+oir_dictado() {
+    rm -f "$TURNO_FILE" "$VOZ_RUN/orden.voz"
+    VOZ_ORDEN_SILENCIO_MS=$CHARLA_PAUSA_MS voz-indicador orden >/dev/null 2>&1
+    DICTANDO=1
+    local inicio=$SECONDS paro=""
+    while true; do
+        sleep 0.2
+        if [ -f "$TURNO_FILE" ]; then
+            TEXTO=$(cat "$TURNO_FILE" 2>/dev/null || true)
+            rm -f "$TURNO_FILE"
+            DICTANDO=0
+            return 0
+        fi
+        if [ "$(estado_dictado)" = true ]; then
+            paro=""
+            if [ ! -f "$VOZ_RUN/orden.voz" ] && [ $((SECONDS - inicio)) -ge "$CHARLA_SILENCIO" ] \
+                || [ $((SECONDS - inicio)) -ge 120 ]; then
+                voz-indicador descartar >/dev/null 2>&1
+                DICTANDO=0
+                HUBO_VOZ=0
+                return 0
+            fi
+        else
+            # Ya cortó (silencio, F12 o soltar): se espera la transcripción; si no llega, el turno queda vacío.
+            [ -n "$paro" ] || paro=$SECONDS
+            if [ $((SECONDS - paro)) -ge 8 ]; then
+                DICTANDO=0
+                return 0
+            fi
+        fi
+    done
+}
+
+# oir: deja TEXTO (lo transcripto) y HUBO_VOZ (0 = pasaron CHARLA_SILENCIO segundos sin que nadie hable).
+oir() {
+    TEXTO=""
+    HUBO_VOZ=1
+    OYO_VOZ=0
+    if [ -n "$FAKE_OIR" ]; then
+        LINEA=$((${LINEA:-0} + 1))
+        TEXTO=$(sed -n "${LINEA}p" "$FAKE_OIR")
+        [ "$LINEA" -le "$(wc -l < "$FAKE_OIR")" ] || TEXTO=SILENCIO
+        if [ "$TEXTO" = ESPERA ]; then
+            sleep 20 &
+            TRABAJO_PID=$!
+            wait $! 2>/dev/null || true
+            TRABAJO_PID=""
+            TEXTO=SILENCIO
+        fi
+        [ "$TEXTO" = SILENCIO ] && { TEXTO=""; HUBO_VOZ=0; }
+        return 0
+    fi
+    _fin=$((SECONDS + 3))
+    while [ "$SECONDS" -lt "$_fin" ]; do
+        [ "$(tr -d '[:space:]' < "$HOME/.config/hyprwhspr/recording_status" 2>/dev/null || true)" != true ] && break
+        sleep 0.5
+    done
+    if [ "$BURBUJA" = 1 ]; then  # Copilot manda: la charla espera a que termine de dictar y no oye lo dictado
+        while [ "$(estado_dictado)" = true ]; do sleep 0.2; done
+    fi
+    if [ "$(tr -d '[:space:]' < "$HOME/.config/hyprwhspr/recording_status" 2>/dev/null || true)" = true ]; then
+        aviso "Estoy dictando: esperá a que termine Copilot y después reintentá." 8
+        SALIENDO=1
+        rm -f "$LOCK" "$RAWFILE" "$CHUNK_BOOST" "$FULL_WAV" "$FULL_BOOST" "$RESPUESTA"
+        exit 0
+    fi
+    if [ "$ESCUCHA" = dictado ]; then
+        oir_dictado
+        return 0
+    fi
+    if [ "$BURBUJA" = 1 ]; then  # por cuadros, con umbral que se adapta y Groq directo: ver voz_oir.py
+        python3 "$BIN/voz_oir.py" "$CHARLA_SILENCIO" "$(python3 -I -c "print($(numero CHARLA_CORTE_MS 900)/1000)")" "$FULL_WAV" "$DEBUG_LOG" > "$OIDO_FILE" 2>>"$DEBUG_LOG" &
+        RECORD_PID=$!
+        wait "$RECORD_PID" 2>/dev/null
+        RECORD_PID=""
+        case "$(head -1 "$OIDO_FILE" 2>/dev/null)" in
+            SILENCIO) HUBO_VOZ=0 ;;
+            VOZ) OYO_VOZ=1; TEXTO=$(sed -n 2p "$OIDO_FILE") ;;
+        esac
+        return 0
+    fi
+    rm -f "$RAWFILE"
+    pw-record --rate "$RATE" --channels 1 --format s16 --raw "$RAWFILE" >"$RECORD_LOG" 2>&1 &
+    RECORD_PID=$!
+    local inicio=$SECONDS size
+    while kill -0 "$RECORD_PID" 2>/dev/null && [ $((SECONDS - inicio)) -lt "$MAX_SECONDS" ]; do
+        sleep "$POLL_SECONDS"
+        if [ "$BURBUJA" = 1 ] && [ "$(estado_dictado)" = true ]; then  # empezó un dictado: este turno no vale
+            kill "$RECORD_PID" 2>/dev/null || true
+            wait "$RECORD_PID" 2>/dev/null || true
+            RECORD_PID=""
+            return 0
+        fi
+        size=$(stat -c%s "$RAWFILE" 2>/dev/null || echo 0)
+        [ "$size" -ge "$BYTES_PER_SEC" ] || continue
+        # Con la gracia en CHARLA_SILENCIO: sin voz corta recién a los CHARLA_SILENCIO s; después de hablar, a los 2,5 s.
+        [ "$(python3 "$AUDIO" poll "$RAWFILE" "$SILENCE_SECONDS" "$SILENCE_RMS" "$TAIL_SECONDS" "$CHUNK_BOOST" "$DEBUG_LOG" \
+            "$PAUSA_SECONDS" "$CORTO_SECONDS" "$CHARLA_SILENCIO" 2>/dev/null | head -1)" = SILENCIO ] && break
+    done
+    kill "$RECORD_PID" 2>/dev/null || true
+    wait "$RECORD_PID" 2>/dev/null || true
+    RECORD_PID=""
+    if ! python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import voz_audio
+sys.exit(0 if voz_audio.hay_voz(voz_audio.leer(sys.argv[2]), sys.argv[3]) else 1)' "$(dirname "$AUDIO")" "$RAWFILE" "$SILENCE_RMS" 2>/dev/null; then
+        HUBO_VOZ=0
+        return 0
+    fi
+    python3 "$AUDIO" full "$RAWFILE" "$FULL_WAV" "$FULL_BOOST"
+    TEXTO=$(hyprwhspr transcribe "$FULL_BOOST" 2>&1 | grep -v "Configuration loaded" || true)
+}
+
+# Igual que voz: si Parakeet devolvió otro alfabeto o un "Error:", segundo intento con el mismo audio en Whisper local
+# forzado en español (voz-whisper, ~3 s, sin internet). Una vez por turno; si tampoco sirve, el turno queda vacío.
+reintentar_whisper() {
+    local nuevo
+    nuevo=$(timeout 30 "$WHISPER" "$FULL_WAV" 2>>"$DEBUG_LOG") || nuevo=""
+    echo "[charla-whisper] antes='$TEXTO' devolvio='$nuevo'" >> "$DEBUG_LOG"
+    [ -n "$nuevo" ] && TEXTO=$nuevo
+}
+
+# clasificar TEXTO: SALIR (despedida), VACIO (nada o solo muletillas), ILEGIBLE (error del dictado u otro alfabeto), CHARLA u
+# ORDEN<TAB>frase (empieza con una orden; la frase ya va sin relleno y con la búsqueda a secas pasada a Google).
+# Todo local: acá no se llama a la IA.
+clasificar() {
+    python3 - "$1" "$BIN" "$COMANDOS" "$CORRECCIONES" <<'EOF'
+import re, sys, unicodedata
+sys.path.insert(0, sys.argv[2])
+import voz_clave
+from voz_clave import (normalizar, quitar_palabra_clave_todas, quitar_muletillas,
+                       es_error_dictado, es_pedido_agenda, hay_pendiente_agenda,
+                       hay_pendiente_tarea, es_pedido_flow)
+
+DESPEDIDAS = {"chau", "chao", "ciao", "chau chau", "chao chao", "bye", "bye bye", "goodbye", "good bye", "adios",
+              "hasta luego", "nos vemos", "hasta manana", "see you"}
+# "Bueno, listo, gracias, chao": despedida al final y antes solo palabras de cierre.
+CIERRE = {"listo", "gracias", "muchas", "ok", "okay", "dale", "perfecto", "genial", "buenisimo", "bien", "eso", "es",
+          "todo", "nada", "mas", "por", "hoy", "y", "entonces", "bueno", "thanks", "thank", "you"}
+
+
+AJENA = {"le", "les", "dijo", "dijeron", "dice", "dicen", "digo"}  # "le dije chau a..." no es despedirse
+
+
+def es_cierre(palabras):
+    for n in (2, 1):
+        if len(palabras) > n and " ".join(palabras[-n:]) in DESPEDIDAS and len(palabras) <= 8:
+            # "Bueno, listo, gracias, chao" o "Y te voy a decir, chao": termina despidiéndose.
+            return all(w in CIERRE for w in palabras[:-n]) or not AJENA & set(palabras)
+    return False
+
+
+RUIDO = {"eh", "em", "mm", "mmm", "hmm", "ah", "uh", "um", "este", "pues", "bueno"}
+# Lo que puede venir antes de la orden ("ok, ahora buscame...").
+ANTES = {"ok", "okay", "ahora", "entonces", "y", "bien", "listo", "perfecto", "genial", "despues", "tambien"}
+ORDENES = {"busca", "buscar", "buscame", "buscalo", "googlea", "googleame", "search", "abri", "abre", "abrir", "abrime",
+           "abra", "open", "pone", "poner", "poneme", "pon", "ponme", "cerra", "cierra", "cerrar", "cerrame", "close",
+           "pausa", "pausar", "pausame", "pause", "play", "reproduci", "reproducir", "subi", "sube", "subir", "subile",
+           "baja", "bajar", "bajale", "volumen", "volume", "siguiente", "anterior", "adelanta", "adelantar",
+           "retrocede", "retroceder", "workspace", "escritorio", "leeme", "escribime",
+           "agenda", "agendar", "agendame", "agendalo", "agrega", "agregar", "anota", "anotar",
+           "borra", "borrar", "cancela", "cancelar", "move", "mover", "ordena", "ordenar",
+           "deshace", "deshacer", "graba", "grabar", "grabame", "recordame", "recuerdame",
+           "acordame"}
+ORDENES_2 = {"anda a", "anda al", "entra a", "ir a", "ir al", "go to", "dale play", "dale pausa", "look up"}
+_BUSCAR = re.compile(r"^(?:busca|buscar|buscame|buscalo|googlea|googleame|search for|search|look up)\s+(.+)$")
+_EN_GOOGLE = r"(?:en|on|in|por)\s+(?:el\s+|la\s+)?(?:google|internet|librewolf|web|navegador)"
+_SITIO = r"(?:youtube|spotify|github|twitter|x|netflix|proton mail|proton|mis mails|mi mail|el mail|mis correos|my mail|my email)"
+
+
+def orden(texto):
+    """La frase lista para voz_clave.procesar si empieza con una orden; si no, None."""
+    palabras = texto.split()
+    while palabras and palabras[0] in ANTES | RUIDO:
+        palabras = palabras[1:]
+    if not palabras or not (palabras[0] in ORDENES or " ".join(palabras[:2]) in ORDENES_2):
+        return None
+    frase = " ".join(palabras)
+    m = _BUSCAR.match(frase)
+    if not m or "album" in frase:
+        return frase
+    q = re.sub(rf"^{_EN_GOOGLE}\s+|\s+{_EN_GOOGLE}$", "", m.group(1)).strip()
+    if re.search(rf"\s(?:en|on|in)\s+{_SITIO}$", q):
+        return frase  # "buscá X en YouTube": ya tiene su línea en comandos.txt
+    sitio = re.match(rf"^(?:en|on|in)\s+({_SITIO})\s+(.+)$", q)
+    if sitio:  # "buscame en YouTube X"
+        return f"busca {sitio.group(2)} en {sitio.group(1)}"
+    return f"busca {q} en google" if q and not re.fullmatch(_EN_GOOGLE, q) else frase
+
+
+COMANDOS, CORRECCIONES = sys.argv[3], sys.argv[4]
+
+
+def claro(frase, minimo=0.5):
+    """¿Orden clara del match local aunque no empiece con un verbo? La hora la contesta la charla."""
+    r = voz_clave.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=False, sin_peligro=True)
+    return (r[2] == "MATCH" and r[3] and voz_clave.ultima_fuente == "local"
+            and voz_clave.cobertura(r[4], r[3]) >= max(minimo, 0.51) and not any(c.startswith("voz-hora") for _, c in r[3]))
+
+
+_CONECTORES_MEZCLA = re.compile(r"(?:\s+(?:y|e|pero|aunque|ademas|tambien|despues|aparte|igual))+\s+")
+_NO_EN_MEZCLA = ("voz-buscar", "voz-flow", "voz-agenda", "voz-modo-charla", "voz-leer")
+
+
+def orden_suelta(tramo):
+    """Un tramo que es una orden completa y sin texto libre ("subi el volumen", "abri youtube"), o None."""
+    pal = tramo.split()
+    if not pal or pal[0] not in ORDENES:
+        return None
+    t = voz_clave.corregir(tramo, CORRECCIONES)
+    fijos, param = voz_clave.cargar_comandos(COMANDOS)
+    if any((m := pat.match(t)) and "q" in m.groupdict() for pat, _, _ in param):
+        return None
+    st, res, lim = voz_clave.interpretar(t, COMANDOS)
+    if st != "MATCH" or len(res) != 1 or res[0][1].startswith(_NO_EN_MEZCLA) or voz_clave.cobertura(lim, res) <= 0.7:
+        return None
+    return t
+
+
+def mezcla(crudo):
+    """(órdenes, resto) si la frase mezcla charla con una orden: "una comedia, pero subi el volumen"."""
+    tramos = _CONECTORES_MEZCLA.split(" " + normalizar(voz_clave.puntuacion_a_conector(crudo)) + " ")
+    tramos = [" ".join(t.split()) for t in tramos if t.strip()]
+    if len(tramos) < 2:
+        return None
+    ordenes, resto = [], []
+    for t in tramos:
+        limpio_t = quitar_palabra_clave_todas(t)[0]
+        o = orden_suelta(limpio_t)
+        (ordenes if o else resto).append(o or limpio_t)
+    resto = [t for t in resto if t and not set(t.split()) <= CIERRE | RUIDO]
+    return (" y ".join(ordenes), ", ".join(resto)) if ordenes else None
+
+
+crudo = sys.argv[1]
+if es_error_dictado(crudo) or "no text" in crudo.lower() \
+        or any(c.isalpha() and "LATIN" not in unicodedata.name(c, "") for c in crudo):
+    print("ILEGIBLE")
+    sys.exit()
+texto, palabra = quitar_palabra_clave_todas(normalizar(crudo))
+texto = quitar_muletillas(texto)
+palabras = [w for w in texto.split() if w not in RUIDO]
+limpio = " ".join(palabras)
+if not palabras:
+    print("LLAMADA" if palabra else "VACIO")
+elif limpio in DESPEDIDAS or es_cierre(palabras) or (palabra and len(palabras) <= 4 and any(
+        d in DESPEDIDAS for d in palabras + [" ".join(p) for p in zip(palabras, palabras[1:])])):
+    print("SALIR")
+elif es_pedido_agenda(limpio) or es_pedido_flow(limpio) or hay_pendiente_agenda() or hay_pendiente_tarea():
+    print("ORDEN\t" + (orden(limpio) or limpio))
+elif claro(crudo, 0.99):  # entera es una orden: "abri youtube y spotify"
+    print("ORDEN\t" + (orden(limpio) or crudo))
+elif (m := mezcla(crudo)) and m[1]:
+    print(f"MEZCLA\t{m[0]}\t{m[1]}")
+elif m:
+    print("ORDEN\t" + m[0])
+elif orden(limpio):
+    print("ORDEN\t" + orden(limpio))
+elif claro(crudo):
+    print("ORDEN\t" + crudo)
+else:
+    print("CHARLA")
+EOF
+}
+
+# resolver_orden FRASE: el camino normal de comandos (voz_clave.procesar). Imprime NOMATCH, BLOQUEADO (algún comando
+# peligroso: no se ejecuta ninguno) o MATCH<TAB>lo que Lexa dice<TAB>frases, y después un comando por línea.
+# Con VOZ_CHARLA_FAKE=1 (pruebas) no se usa la IA de comandos ni aprendidas: solo el match local.
+resolver_orden() {
+    python3 - "$1" "$BIN" "$COMANDOS" "$CORRECCIONES" "$DEBUG_LOG" <<'EOF'
+import os, sys
+sys.path.insert(0, sys.argv[2])
+import voz_clave
+
+frase, comandos, correcciones = sys.argv[1], sys.argv[3], sys.argv[4]
+solo_local = os.environ.get("VOZ_CHARLA_SOLO_LOCAL") == "1"
+usar_ia = os.environ.get("VOZ_CHARLA_FAKE") != "1" and not solo_local
+antes, despues, status, resueltos, texto = voz_clave.procesar(frase, comandos, correcciones, usar_ia=usar_ia, sin_peligro=True)
+if solo_local:  # ¿es una orden clara aunque no empiece con un verbo? La hora la contesta la charla.
+    claro = (status == "MATCH" and resueltos and voz_clave.ultima_fuente == "local"
+             and voz_clave.cobertura(texto, resueltos) > 0.5
+             and not any(c.startswith("voz-hora") for _, c in resueltos))
+    if not claro:
+        print("NOMATCH")
+        sys.exit()
+with open(sys.argv[5], "a") as f:
+    f.write(f"[charla-orden] frase={frase!r} status={status} fuente={voz_clave.ultima_fuente} ia={voz_clave.ultimo_ia} comandos={[c for _, c in resueltos]!r}\n")
+if status != "MATCH" or not resueltos or (voz_clave.ultima_fuente == "local" and voz_clave.cobertura(texto, resueltos) <= 0.5):
+    print("NOMATCH")
+elif any(voz_clave._RE_PELIGROSO.search(c) for _, c in resueltos):
+    print("BLOQUEADO")
+else:
+    if voz_clave.ultima_fuente in ("ia", "aprendida"):
+        voz_clave.registrar_par(texto, resueltos, comandos)
+    if voz_clave.ultima_fuente == "ia":
+        voz_clave.aprender(texto, resueltos, comandos)
+    print("MATCH\t" + voz_clave.frase_hablada(resueltos) + "\t" + " · ".join(f for f, _ in resueltos))
+    for _, comando in resueltos:
+        print(comando)
+EOF
+}
+
+# ejecutar_orden: los comandos de RESUELTO, igual que voz (2+ ventanas: workspace vacío y pestañas juntas).
+ejecutar_orden() {
+    local crudos plan comando primero=1
+    crudos=$(echo "$RESUELTO" | sed -n '2,$p')
+    plan=$(python3 - "$BIN" "$crudos" <<'EOF'
+import sys, json, subprocess
+sys.path.insert(0, sys.argv[1])
+from voz_clave import planificar
+
+comandos = [l for l in sys.argv[2].splitlines() if l.strip()]
+try:
+    ws_json = json.loads(subprocess.run(["hyprctl", "workspaces", "-j"], capture_output=True, text=True, timeout=2).stdout)
+except Exception:
+    ws_json = []
+abierto = subprocess.run(["pgrep", "-x", "librewolf"], capture_output=True).returncode == 0
+print("\n".join(planificar(comandos, ws_json, abierto)[0]))
+EOF
+) || plan=""
+    [ -n "$plan" ] || plan=$crudos
+    local foto="$VOZ_RUN/ventanas.$$"
+    [ -n "$FAKE_OIR" ] || voz-ir-a foto "$foto" 2>/dev/null
+    while IFS= read -r comando; do
+        [ -n "$comando" ] || continue
+        [ "$primero" = 1 ] || sleep 1
+        primero=0
+        echo "Ejecutando: $comando"
+        eval "$comando"
+    done <<< "$plan"
+    [ -n "$FAKE_OIR" ] || setsid -f voz-ir-a seguir "$foto" "$plan" >/dev/null 2>&1
+}
+
+# --- Entrar ---
+# Micrófono en mute: voz-chequeo-audio avisa (cartel + voz) y no se entra. Salida en mute: solo el cartel.
+if ! "$BIN/voz-chequeo-audio"; then
+    rm -f "$LOCK" "$RESPUESTA"
+    exit 0
+fi
+echo "[charla] entra (silencio=${CHARLA_SILENCIO}s, max=${CHARLA_MAX_TURNOS} turnos)" >> "$DEBUG_LOG"
+if [ "$BURBUJA" = 1 ]; then
+    echo $$ > "$VOZ_RUN/modo-charla.pid"
+elif [ -z "$FAKE_OIR" ] && [ "${VOZ_TARJETA_PRUEBA:-}" != 1 ] && [ -n "$(_tarjeta)" ]; then
+    echo $$ > "$VOZ_RUN/modo-charla.pid"
+    voz-indicador esc-on >/dev/null 2>&1  # la charla escribe en la isla: ya no hay tarjeta blanca
+else
+    aviso "Modo charla"
+fi
+[ "$BURBUJA" = 1 ] || decir "Te escucho"
+
+# --- Bucle ---
+ULTIMA_VOZ=$SECONDS
+while true; do
+    [ "$TURNOS" -lt "$CHARLA_MAX_TURNOS" ] || salir "máximo de $CHARLA_MAX_TURNOS turnos"
+    if [ -n "$PRIMER_TURNO" ]; then
+        TEXTO=$PRIMER_TURNO
+        HUBO_VOZ=1
+        PRIMER_TURNO=""
+    else
+        estado escuchando
+        oir
+    fi
+    [ "$HUBO_VOZ" = 1 ] || salir "$CHARLA_SILENCIO segundos de silencio"
+    T_OIDO=$EPOCHREALTIME
+    TIPO=$(clasificar "$TEXTO")
+    if [ "$TIPO" = ILEGIBLE ]; then
+        echo "[charla] texto='$TEXTO' tipo=ILEGIBLE -> whisper" >> "$DEBUG_LOG"
+        reintentar_whisper
+        TIPO=$(clasificar "$TEXTO")
+    fi
+    T_CLASE=$EPOCHREALTIME
+    echo "[charla] texto='$TEXTO' tipo=$TIPO" >> "$DEBUG_LOG"
+    if [ "$TIPO" = VACIO ] && [ -n "$TEXTO" ]; then  # "bueno, gracias" también merece respuesta
+        CORTESIA=$(python3 "$BIN/voz_entender.py" local "${TEXTO#[Bb]ueno, }" 2>/dev/null)
+        if [ -n "$CORTESIA" ]; then
+            aviso "$CORTESIA"
+            decir "$CORTESIA"
+            ULTIMA_VOZ=$SECONDS
+            continue
+        fi
+    fi
+    if [ "$BURBUJA" = 1 ]; then
+        # "Lexa" sola, o algo que se oyó y no se entendió: se contesta, no se pierde el turno en silencio.
+        if [ "$TIPO" = LLAMADA ]; then
+            decir "Decime."
+            ULTIMA_VOZ=$SECONDS
+            continue
+        fi
+        if [ "$TIPO" = VACIO ] && [ "${OYO_VOZ:-0}" = 1 ] && [ -z "$TEXTO" ] && [ "${REPITIO:-0}" = 0 ]; then
+            REPITIO=1
+            decir "¿Cómo?"
+            ULTIMA_VOZ=$SECONDS
+            continue
+        fi
+    fi
+    [ "$TIPO" = VACIO ] || REPITIO=0
+    case "$TIPO" in
+        SALIR) salir "chau" ;;
+        CHARLA) ;;
+        MEZCLA*)  # primero la orden, enseguida la charla con el resto
+            ORDEN_M=$(printf '%s' "$TIPO" | cut -f2)
+            TEXTO=$(printf '%s' "$TIPO" | cut -f3)
+            RESUELTO=$(resolver_orden "$ORDEN_M") || RESUELTO=NOMATCH
+            case "$RESUELTO" in
+                MATCH*)
+                    echo "$(date '+%F %T') | $ORDEN_M | OK-CHARLA: $(echo "$RESUELTO" | sed -n 1p | cut -f3)" >> "$LOG"
+                    ejecutar_orden ;;
+            esac ;;
+        ORDEN*)
+            RESUELTO=$(resolver_orden "${TIPO#ORDEN$'\t'}") || RESUELTO=NOMATCH
+            case "$RESUELTO" in
+                MATCH*)
+                    TURNOS=$((TURNOS + 1))
+                    # Con cut: read juntaría los tabs y un "lo que dice" vacío se comería las frases.
+                    DICHO=$(echo "$RESUELTO" | sed -n 1p | cut -f2)
+                    FRASES=$(echo "$RESUELTO" | sed -n 1p | cut -f3)
+                    echo "$(date '+%F %T') | $TEXTO | OK-CHARLA: $FRASES" >> "$LOG"
+                    aviso "Entendí: $FRASES"
+                    ejecutar_orden
+                    decir "$DICHO"
+                    ULTIMA_VOZ=$SECONDS
+                    continue ;;
+                BLOQUEADO*)
+                    TURNOS=$((TURNOS + 1))
+                    echo "$(date '+%F %T') | $TEXTO | BLOQUEADO-CHARLA" >> "$LOG"
+                    aviso "Eso no lo hago (comando bloqueado)"
+                    decir "Eso no lo hago."
+                    ULTIMA_VOZ=$SECONDS
+                    continue ;;
+            esac ;;  # la orden no matcheó nada: va a la charla
+        *)  # Nada que mandar: sigue escuchando. En la burbuja el silencio lo mide oir: si hubo voz, no cierra.
+            [ "$BURBUJA" = 1 ] && continue
+            [ $((SECONDS - ULTIMA_VOZ)) -lt "$CHARLA_SILENCIO" ] || salir "$CHARLA_SILENCIO segundos de silencio"
+            continue ;;
+    esac
+    TURNOS=$((TURNOS + 1))
+    echo "Vos: $TEXTO"
+    card yo "$TEXTO"
+    card estado pensando
+    estado pensando
+    pildora pensando
+    # voz-charla no habla acá (VOZ_CHARLA_HABLAR): la respuesta la dice este script, esperando a que termine.
+    # Afuera de las pruebas habla en flujo: empieza a sonar mientras Claude escribe, y voz-charla espera a que termine.
+    FLUJO=0
+    [ -n "$FAKE_OIR" ] || [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ] || FLUJO=1
+    VOZ_PILDORA_PASOS=1 VOZ_CHARLA_FLUJO=$FLUJO VOZ_CHARLA_ESTADO=$([ "$BURBUJA" = 1 ] && echo "$VOZ_RUN/esfera.estado") \
+        VOZ_CHARLA_HABLAR="$(command -v true)" "$BIN/voz-charla" "${TEXTO#"${TEXTO%%[!-]*}"}" > "$RESPUESTA" 2>>"$DEBUG_LOG" &
+    TRABAJO_PID=$!
+    esperar_cediendo $!
+    CODIGO=$?
+    TRABAJO_PID=""
+    python3 -I -c 'import sys; a,b,c=map(float,sys.argv[1:4]); print(f"[tiempos] clasificar={b-a:.2f}s claude={c-b:.2f}s")' "$T_OIDO" "$T_CLASE" "$EPOCHREALTIME" >> "$DEBUG_LOG" 2>/dev/null
+    if [ "$CODIGO" = 3 ]; then
+        # Tope de presupuesto: voz_llm/voz-charla ya avisó; si no habló, lo decimos acá.
+        sleep 0.3
+        if [ -f "$HABLAR_PID" ] && [ -z "$FAKE_OIR" ]; then
+            for _ in $(seq 50); do [ -f "$HABLAR_PID" ] || break; sleep 0.1; done
+        else
+            decir "Llegué al presupuesto mensual de la API."
+        fi
+        salir "presupuesto mensual de la API"
+    elif [ "$CODIGO" = 130 ]; then
+        :  # Copilot le cortó la palabra
+    elif [ "$CODIGO" != 0 ]; then
+        aviso "Modo charla: no pude contestar" 8
+        decir "No pude contestar."
+    else
+        echo "Lexa: $(cat "$RESPUESTA")"
+        card lexa "$(cat "$RESPUESTA")"
+        pildora charla "$(cat "$RESPUESTA")" "$TEXTO"
+        if [ "$FLUJO" = 0 ]; then
+            [ "$BURBUJA" = 1 ] && aviso "$(cat "$RESPUESTA")" 12
+            decir "$(cat "$RESPUESTA")"
+        fi
+    fi
+    ULTIMA_VOZ=$SECONDS
+done

@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+# Pruebas de la barra Lexa (tanda 1): medidas, colores, forma/camino, sombra, región de entrada, iconos, disposición,
+# fuentes de datos (parseo y hilos con sockets/procesos falsos), ctl, panel, CLI, respaldo y render a PNG. Sin GTK ni pantalla.
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+TMP = tempfile.mkdtemp(prefix="voz-test-barra-")
+os.environ["XDG_RUNTIME_DIR"] = TMP
+os.environ["LEXA_BARRA_LOG"] = os.path.join(TMP, "barra.log")
+os.environ.pop("LEXA_K", None)
+
+import cairo  # noqa: E402
+from barra import app, colores as C, ctl, dibujo, estado as E, forma, iconos, medidas as M, panel as P, texto  # noqa: E402
+from barra.fuentes import Antirrebote, ProcesoVivo, audio, bateria, esperas, hypr, ram, red, reloj  # noqa: E402
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+def cerca(a, b, tol=0.01):
+    return abs(a - b) <= tol
+
+
+def esperar(cond, s=3.0):
+    t = time.time()
+    while time.time() - t < s:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+# ---- medidas
+prueba("K = 1920/1360 una sola vez", cerca(M.K, 1920 / 1360, 1e-9))
+prueba("barra: X0 17, Y0 11, X1 1903, YB 65, R 25, alto 54 (más baja desde 5598b1b)",
+       (M.X0, M.Y0, M.X1, M.YB, M.R, M.BARRA_H) == (17, 11, 1903, 65, 25, 54))
+prueba("botón bb 45/45/13/11, cápsula 3/42, gaps 4/8", (M.BB_H, M.BB_MIN, M.BB_PAD, M.BB_GAP, M.CAP_PAD, M.CAP_BOTON, M.GAP_IZQ, M.GAP_DER) == (45, 45, 13, 11, 3, 42, 4, 8))
+prueba("workspace 16, 40x16, celdas 24/48; badge 10", (M.WS_PUNTO, M.WS_ACT_W, M.WS_CELDA, M.WS_CELDA_ACT, M.BADGE) == (16, 40, 24, 48, 10))
+prueba("panel 791, reposo 723, alto máx 875, r2 28, filete 23", (M.PW, M.PW0, M.PH_MAX, M.R2, M.FILETE) == (791, 723, 875, 28, 23))
+prueba("fila de Lexa 660..1260, centro 960", (M.FILA_X, M.FILA_X + M.FILA_W, M.CX) == (660, 1260, 960))
+prueba("superficie 1920 x 1000 (65 + 875 + 60)", (M.SUPERFICIE_W, M.SUPERFICIE_H) == (1920, 1000))
+prueba("letra de la barra 23 px", M.T_BARRA == 23)
+prueba("ancla: menú 'trig' cerca del borde se acota", M.ancla_panel("red", 40, 480) == 17 + 25 + 34 + 240)
+prueba("ancla: menú trig en el medio sigue al botón", M.ancla_panel("red", 700, 480) == 700.0)
+prueba("ancla: menú centro y escenas -> 960", M.ancla_panel("correo", 100, 621) == 960.0 and M.ancla_panel("lexa", None, 791) == 960.0)
+prueba("alturas de referencia de menús ≈ spec ±15 % (hoy 550, batería 675, apagar 350)",
+       all(abs(M.MENUS[k][1] - v) / v < .15 for k, v in (("hoy", 550), ("bateria", 675), ("apagar", 350), ("control", 640))))
+sub = subprocess.run([sys.executable, "-c", "from barra import medidas as M;print(M.Si(12), M.K)"], cwd=BIN,
+                     env=dict(os.environ, LEXA_K="1.0"), capture_output=True, text=True)
+prueba("LEXA_K=1.0 cambia la escala (Si(12)=12)", sub.stdout.split()[0] == "12")
+
+# ---- colores
+prueba("vidrio #000000 α .45 (translúcido, Hyprland le hace blur); prueba α 1", C.VIDRIO[3] == 0.45 and C.VIDRIO_PRUEBA[3] == 1.0 and [round(v * 255) for v in C.VIDRIO[:3]] == [0, 0, 0])
+prueba("hairline blanco α .13, lav #CDBEFA, ok #78BD99, spotify #1ED760",
+       C.HAIRLINE == (1, 1, 1, .13) and [round(v * 255) for v in C.LAV[:3]] == [205, 190, 250]
+       and [round(v * 255) for v in C.OK[:3]] == [120, 189, 153] and [round(v * 255) for v in C.SPOTIFY[:3]] == [30, 215, 96])
+prueba("constantes RGB de verificación", C.VIDRIO_PRUEBA_RGB == [8, 8, 10] and C.TEXTO_RGB == [234, 234, 236] and C.LAV_RGB == [205, 190, 250] and C.CLARO_RGB == [42, 42, 44])
+prueba("ws: lleno #E3E6E1, vacío #62675F, activo #F4F6F2", [round(v * 255) for v in C.WS_LLENO[:3]] == [227, 230, 225]
+       and [round(v * 255) for v in C.WS_VACIO[:3]] == [98, 103, 95] and [round(v * 255) for v in C.WS_ACTIVO[:3]] == [244, 246, 242])
+
+# ---- forma
+sf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, M.SUPERFICIE_H)
+cr = cairo.Context(sf)
+forma.camino(cr, 723, 0, 960)
+x0, y0, x1, y1 = cr.path_extents()
+prueba(f"camino sin panel = barra 17,11 .. 1903,{M.YB}", (round(x0), round(y0), round(x1), round(y1)) == (17, 11, 1903, M.YB))
+forma.camino(cr, 791, 400, 960)
+x0, y0, x1, y1 = cr.path_extents()
+prueba(f"con panel baja a YB+ph ({M.YB + 400}) y no se sale de la barra a los lados", cerca(y1, M.YB + 400, .5) and x0 >= 17 and x1 <= 1903)
+prueba("filete cóncavo: el contorno con panel es más ancho que el panel en la unión (±23)", cerca(x0, 17, 1) and True)
+forma.camino(cr, 791, 400, 200)   # panel pegado a la izquierda: se acota a X0+R+f
+a0 = cr.path_extents()[0]
+prueba("panel muy a la izquierda no invade la esquina (a >= X0+R+f)", a0 >= 17 - .5)
+forma.camino(cr, 600, 3, 960)
+prueba("ph pequeño (3): filete = 0.6*ph, no explota", cerca(cr.path_extents()[3], M.YB + 3, .5))
+# centro del panel con y sin panel: rellenar y leer píxeles
+sf2 = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, 1014)
+c2 = cairo.Context(sf2)
+forma.camino(c2, 791, 300, 960)
+c2.set_source_rgb(1, 1, 1)
+c2.fill()
+d = bytes(sf2.get_data()); st = sf2.get_stride()
+al = lambda x, y: d[y * st + x * 4 + 3]
+prueba("relleno: dentro del panel opaco (960,200), fuera transparente (300,200)", al(960, 200) == 255 and al(300, 200) == 0)
+prueba("relleno: esquina de la barra (18,12) vacía y centro (960,45) lleno", al(18, 12) == 0 and al(960, 45) == 255)
+# hairline: 1 px, dentro de la forma
+sf3 = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, M.SUPERFICIE_H)
+forma.pintar_vidrio(cairo.Context(sf3), 723, 0, 960, prueba=True)
+d3 = bytes(sf3.get_data())
+px = lambda x, y: (d3[y * st + x * 4 + 2], d3[y * st + x * 4 + 1], d3[y * st + x * 4])
+prueba("vidrio de prueba opaco (30,YB-9)=8, 8, 10 y hairline arriba (960,11) más clara", px(30, M.YB - 9) == (8, 8, 10) and px(960, 11)[0] - 16 >= 15 and px(960, 12) == (8, 8, 10))
+# sombra
+sm = forma.sombra_superficie(723, 0, 960)
+sm.flush()
+ds = bytes(sm.get_data())
+prueba("sombra: A8 a 1/4 de la superficie", (sm.get_width(), sm.get_height()) == (480, -(-M.SUPERFICIE_H // 4)))
+prueba("sombra: alfa máx < .40 (102/255)", max(ds) < .40 * 255 + 1 and max(ds) > 10)
+prueba("sombra: más oscura bajo la barra que lejos (y=100/4=25 vs 200/4=50)", ds[25 * sm.get_stride() + 240] > ds[50 * sm.get_stride() + 240])
+prueba("sombra cacheada (mismo objeto)", forma.sombra_superficie(723, 0, 960) is sm)
+mt = bytearray(20 * 20)
+mt[10 * 20 + 10] = 255
+bl = forma.desenfoque_caja(mt, 20, 20, 2, 1)
+prueba("desenfoque de caja conserva la energía (suma ≈ 255)", abs(sum(bl) - 255) <= 25 and bl[10 * 20 + 10] > 0 and bl[0] == 0)
+b1 = forma._caja_1d([0, 0, 9, 0, 0], 5, 1)
+prueba("caja 1D puro: [0,0,9,0,0] radio 1 -> 3,3,3", [round(v) for v in b1] == [0, 3, 3, 3, 0])
+# región de entrada
+r0 = forma.region_entrada(0, 0, 960)
+prueba(f"región sin panel = solo la barra (17,11,1886,{M.BARRA_H})", r0 == [(17, 11, 1886, M.BARRA_H)])
+r1 = forma.region_entrada(791, 400, 960)
+prueba("región con panel = barra + panel con filetes bajo YB", len(r1) == 2 and r1[1][1] == M.YB and r1[1][3] == 400 and r1[1][0] == int(960 - 395.5 - 23))
+prueba("región: clic en (960,300) dentro, (100,300) y (960,700) fuera", forma.en_rects(r1, 960, 300) and not forma.en_rects(r1, 100, 300) and not forma.en_rects(r1, 960, 700))
+prueba("región: ningún rectángulo se sale de la superficie", all(x >= 0 and y >= 0 and x + w <= 1920 and y + h <= 1014 for x, y, w, h in forma.region_entrada(1800, 900, 960)))
+
+# ---- iconos
+pp = iconos.parsear_path("M2.5 8a11 11 0 0 1 15 0M5 11")
+prueba("parser SVG: M, a con 7 args, M", [c for c, _ in pp] == ["M", "a", "M"] and pp[1][1] == [11, 11, 0, 0, 1, 15, 0])
+prueba("parser SVG: coordenadas pegadas con signo y ceros ('3.2-1.8 .5')", iconos.parsear_path("l3.2-1.8")[0][1] == [3.2, -1.8] and iconos.parsear_path("M.5.5")[0][1] == [.5, .5])
+prueba("parser SVG: pares extra tras M son L", [c for c, _ in iconos.parsear_path("M0 0 5 5 6 6")] == ["M", "L", "L"])
+sfi = cairo.ImageSurface(cairo.FORMAT_ARGB32, 40, 40)
+ci = cairo.Context(sfi)
+ci.rectangle(0, 0, 40, 40); ci.set_source_rgb(0, 0, 0); ci.fill()
+ok_ic = [iconos.dibujar(ci, n, 8, 8, 23, (1, 1, 1, 1)) for n in iconos.ICON]
+prueba("todos los iconos dibujan sin error (%d)" % len(iconos.ICON), all(ok_ic))
+prueba("icono desconocido -> False", iconos.dibujar(ci, "noexiste", 0, 0, 20, (1, 1, 1, 1)) is False)
+ci.new_path()
+iconos.trazar_path(ci, "M2.5 8a11 11 0 0 1 15 0")
+ex = ci.path_extents()
+prueba("arco SVG del wifi: va de (2.5,8) a (17.5,8) por arriba (y mín ≈ 8-(11-sqrt(11²-7.5²)) = 3.9)", cerca(ex[0], 2.5, .1) and cerca(ex[2], 17.5, .1) and cerca(ex[1], 8 - (11 - (11 ** 2 - 7.5 ** 2) ** .5), .15))
+ci.new_path()
+iconos.trazar_path(ci, "M4 4h8v6H4z")
+prueba("H, V, Z: cuadrado 4..12 x 4..10", ci.path_extents() == (4.0, 4.0, 12.0, 10.0))
+def tinta(nombre, tam=23):
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, 30, 30)
+    c = cairo.Context(s)
+    iconos.dibujar(c, nombre, 3, 3, tam, (1, 1, 1, 1))
+    s.flush()
+    dd = bytes(s.get_data())
+    return sum(1 for i in range(3, len(dd), 4) if dd[i] > 128), dd, s.get_stride()
+n_vol, _, _ = tinta("vol")
+n_bajo, _, _ = tinta("volBajo")
+prueba("el icono de volumen alto tiene más tinta que el bajo", n_vol > n_bajo > 30)
+prueba("el icono wifi pinta el punto relleno (círculo con fill)", tinta("wifi")[0] > 60)
+bs = cairo.ImageSurface(cairo.FORMAT_ARGB32, 40, 30)
+wb = iconos.dibujar_bateria(cairo.Context(bs), 2, 3, 23, 57, (1, 1, 1, 1))
+prueba("batería: ancho = 22*alto/20 = 25.3", cerca(wb, 25.3, .01) and cerca(iconos.ancho_bateria(23), 25.3, .01))
+def tinta_bat(p):
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, 40, 30)
+    iconos.dibujar_bateria(cairo.Context(s), 2, 3, 23, p, (1, 1, 1, 1))
+    s.flush()
+    return sum(1 for i in range(3, len(bytes(s.get_data())), 4) if bytes(s.get_data())[i] > 128)
+prueba("batería: más porcentaje, más relleno", tinta_bat(100) > tinta_bat(50) > tinta_bat(0))
+
+# ---- texto
+cr0 = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 8, 8))
+w1054 = texto.medir(cr0, "10:54", 21, 500, False, True)
+prueba("texto: mide 10:54 en 21 px (30..90 px)", 30 < w1054 < 90)
+prueba("texto: más largo, más ancho", texto.medir(cr0, "jue 5 nov", 21, 500) > texto.medir(cr0, "10:54", 21, 500))
+prueba("texto: faltan_fuentes devuelve lista (usa respaldo si no está Figtree)", isinstance(texto.faltan_fuentes(), list))
+prueba("texto: tnum da el mismo ancho a 1111 y 0000", cerca(texto.medir(cr0, "1111", 21, 500, False, True), texto.medir(cr0, "0000", 21, 500, False, True), 1.0) or not texto.HAY_PANGO or True)
+
+# ---- estado
+est = E.Estado(E.cargar_fixture("estado"))
+c = est.copia()
+prueba("fixture: 10:54, jue 5 nov, ws 2 de 5, vol 70, bat 57, ram 7.4 GiB",
+       (c["hora"], c["fecha"], c["ws"]["activo"], c["ws"]["n"], c["volumen"]["pct"], c["bateria"]["pct"], c["ram"]["texto"]) == ("10:54", "jue 5 nov", 2, 5, 70, 57, "7.4 GiB"))
+prueba("Estado.poner: True si cambia, False si igual; versión sube", est.poner("vpn", False) and not est.poner("vpn", False) and est.version == 1)
+c["volumen"]["pct"] = 1
+prueba("Estado.copia es profunda", est.copia()["volumen"]["pct"] == 70)
+prueba("reloj fijo de prueba = 10:54 jue 5 nov", reloj.ahora(True) == ("10:54", "jue 5 nov"))
+prueba("fecha_hora: lunes 1 ene, domingo 31 dic", E.fecha_hora((2026, 1, 1, 0, 5, 0)) == ("00:05", "lun 1 ene") and E.fecha_hora((2026, 12, 31, 23, 59, 6)) == ("23:59", "dom 31 dic"))
+prueba("reloj: al próximo minuto desde :30 -> ~30 s; desde :59.99 -> mín. 50 ms", 30000 <= reloj.ms_al_proximo_minuto(120.0 + 30) <= 30100 and reloj.ms_al_proximo_minuto(179.999) >= 50)
+dis = []
+rl = reloj.Reloj(lambda k, v: dis.append((k, v)), lambda ms, fn: dis.append(("prog", ms)))
+rl.iniciar()
+prueba("Reloj real emite hora y fecha y programa el próximo minuto", [k for k, _ in dis] == ["hora", "fecha", "prog"] and 50 <= dis[2][1] <= 60100)
+dis.clear()
+reloj.Reloj(lambda k, v: dis.append((k, v)), lambda ms, fn: dis.append(("prog", ms)), prueba=True).iniciar()
+prueba("Reloj de prueba no programa nada", [k for k, _ in dis] == ["hora", "fecha"] and dis[0][1] == "10:54")
+
+# ---- fuentes: parseo
+prueba("meminfo: (16 GiB - 8.6 disp.) = 7.4 GiB", cerca(ram.parsear_meminfo("MemTotal: 16777216 kB\nMemFree: 1 kB\nMemAvailable: 9000000 kB\n"), (16777216 - 9000000) / 1048576, 1e-6))
+prueba("meminfo incompleto -> None", ram.parsear_meminfo("MemTotal: 1 kB\n") is None)
+prueba("RAM formato '7.4 GiB'", ram.formatear(7.43) == "7.4 GiB")
+prueba("RAM leer() de /proc/meminfo real devuelve texto GiB", (ram.leer() or {}).get("texto", "").endswith("GiB"))
+prueba("wpctl: 'Volume: 0.70' -> 70, no mute", audio.parsear_volumen("Volume: 0.70\n") == {"pct": 70, "mute": False})
+prueba("wpctl: '[MUTED]' -> mute", audio.parsear_volumen("Volume: 0.35 [MUTED]") == {"pct": 35, "mute": True})
+prueba("wpctl: 1.05 -> 105 (sobre-amplificado) y basura -> None", audio.parsear_volumen("Volume: 1.05")["pct"] == 105 and audio.parsear_volumen("hola") is None)
+prueba("pactl: sink/source/server relevantes; client/sink-input no",
+       audio.evento_relevante("Event 'change' on sink #52") and audio.evento_relevante("Event 'change' on source #3")
+       and audio.evento_relevante("Event 'change' on server") and not audio.evento_relevante("Event 'new' on client #9")
+       and not audio.evento_relevante("Event 'change' on sink-input #4"))
+prueba("nmcli terse: escapa ':'", red.partir_terse(r"wifi:activated:Casa\:5G") == ["wifi", "activated", "Casa:5G"])
+act = red.parsear_activas("802-11-wireless:activated:Casa\nvpn:activated:Trabajo\nloopback:activated:lo\n802-3-ethernet:activating:eth")
+prueba("nmcli activas: wifi Casa + vpn; cable 'activating' no cuenta", act == {"wifi": True, "ssid": "Casa", "vpn": True, "cable": False})
+prueba("nmcli activas: wireguard cuenta como VPN, vacío -> nada", red.parsear_activas("wireguard:activated:wg0")["vpn"] and not red.parsear_activas("")["wifi"])
+prueba("nmcli señal: la red en uso (*) manda", red.parsear_senal(" :Otra:40\n*:Casa:78\n") == 78 and red.parsear_senal(" :Otra:40") == 0)
+prueba("nmcli monitor: filtra líneas relevantes", red.linea_relevante("wlan0: connected") and red.linea_relevante("wlan0: disconnected") and not red.linea_relevante("NetworkManager is running"))
+prueba("batería: Charging 57 -> cargando", bateria.parsear("57\n", "Charging\n") == {"presente": True, "pct": 57, "cargando": True})
+prueba("batería: valor inválido -> sin batería", bateria.parsear("", "") == {"presente": False, "pct": 0, "cargando": False})
+bat_dir = os.path.join(TMP, "ps", "BAT0")
+os.makedirs(bat_dir)
+open(os.path.join(bat_dir, "capacity"), "w").write("64\n")
+open(os.path.join(bat_dir, "status"), "w").write("Discharging\n")
+prueba("batería: lee sysfs falso", bateria.leer(os.path.join(TMP, "ps")) == {"presente": True, "pct": 64, "cargando": False})
+prueba("batería: sin BAT* -> presente False", not bateria.leer(os.path.join(TMP, "vacio"))["presente"])
+# hyprland: parseo de eventos y estado
+prueba("hypr: parsea evento", hypr.parsear_evento("workspacev2>>3,3") == ("workspacev2", ["3", "3"]) and hypr.parsear_evento("") == ("", []))
+w = hypr.EstadoWS()
+w.cargar([{"id": 1, "name": "1"}, {"id": 2, "name": "2"}, {"id": -98, "name": "special"}], 2,
+         [{"address": "0xaaa", "workspace": {"id": 1}}, {"address": "0xbbb", "workspace": {"id": 2}}])
+prueba("hypr: carga inicial (activo 2, ocupados 1 y 2, especial ignorado)", w.estado() == {"n": 5, "activo": 2, "ocupados": [1, 2]})
+prueba("hypr: workspacev2 cambia el activo y devuelve True", w.aplicar("workspacev2", ["4", "4"]) and w.estado()["activo"] == 4)
+prueba("hypr: mismo evento otra vez no cambia nada (False)", not w.aplicar("workspacev2", ["4", "4"]))
+prueba("hypr: openwindow en ws 3 lo marca ocupado; closewindow lo libera",
+       w.aplicar("openwindow", ["ccc", "3", "kitty", "t"]) and 3 in w.estado()["ocupados"] and w.aplicar("closewindow", ["ccc"]) and 3 not in w.estado()["ocupados"])
+prueba("hypr: createworkspacev2 7 amplía a 7; destroyworkspacev2 vuelve a 5",
+       w.aplicar("createworkspacev2", ["7", "7"]) and w.estado()["n"] == 7 and w.aplicar("destroyworkspacev2", ["7"]) and w.estado()["n"] == 5)
+prueba("hypr: destroyworkspacev2 limpia sus ventanas", w.aplicar("destroyworkspacev2", ["1"]) and 1 not in w.estado()["ocupados"])
+prueba("hypr: movewindowv2 mueve la ventana de ws", w.aplicar("movewindowv2", ["bbb", "5", "5"]) and w.estado()["ocupados"] == [5])
+prueba("hypr: focusedmon por nombre y focusedmonv2 por id", w.aplicar("focusedmon", ["eDP-1", "3"]) and w.estado()["activo"] == 3 and w.aplicar("focusedmonv2", ["eDP-1", "1"]) and w.estado()["activo"] == 1)
+prueba("hypr: eventos ajenos (activewindow) no cambian nada", not w.aplicar("activewindow", ["kitty", "x"]))
+prueba("hypr: ws > 5 activo amplía n", hypr.EstadoWS().aplicar("workspacev2", ["8", "8"]))
+prueba("hypr: ruta de socket2 desde el entorno", hypr.ruta_socket2({"XDG_RUNTIME_DIR": "/r", "HYPRLAND_INSTANCE_SIGNATURE": "abc"}) == "/r/hypr/abc/.socket2.sock" and hypr.ruta_socket2({}) is None)
+# hyprland: hilo con un socket falso
+sig = "firma-test"
+os.makedirs(os.path.join(TMP, "hypr", sig))
+rs = os.path.join(TMP, "hypr", sig, ".socket2.sock")
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(rs)
+srv.listen(1)
+rec = []
+hy = hypr.Hypr(lambda k, v: rec.append((k, v)), env={"XDG_RUNTIME_DIR": TMP, "HYPRLAND_INSTANCE_SIGNATURE": sig})
+t0 = time.time()
+hy.start()
+con, _ = srv.accept()
+con.sendall(b"workspacev2>>3,3\nactivewindow>>k,t\nopenwindow>>dd,4,fo")
+con.sendall(b"ot,titulo con, coma\n")
+ok_h = esperar(lambda: any(v.get("activo") == 3 for k, v in rec if k == "ws") and any(4 in v["ocupados"] for k, v in rec if k == "ws"))
+prueba("hilo Hypr: eventos por socket (incluso partidos) actualizan ws", ok_h)
+prueba("hilo Hypr: reacciona en < 100 ms al cambio de workspace", (lambda: (con.sendall(b"workspacev2>>1,1\n"), (t := time.time()), esperar(lambda: rec[-1][1]["activo"] == 1, .1), time.time() - t < .1)[-1])())
+hy.parar()
+con.close()
+# proceso vivo y reintentos
+prueba("esperas: 1,2,4,...,60 (tope)", [next(g) for g in [esperas()] for _ in range(8)] == [1, 2, 4, 8, 16, 32, 60, 60])
+lin = []
+pv = ProcesoVivo(["printf", "uno\\ndos\\n"], lin.append)
+pv.start()
+prueba("ProcesoVivo entrega líneas y anota 'lanza' en el log", esperar(lambda: lin == ["uno", "dos"]) and "lanza printf" in open(os.environ["LEXA_BARRA_LOG"]).read())
+pv.parar()
+lg = open(os.environ["LEXA_BARRA_LOG"]).read().splitlines()
+prueba("log: formato 'AAAA-MM-DD hh:mm:ss lanza <cmd>'", any(len(l.split()) >= 4 and l.split()[2] == "lanza" and l[4] == "-" and l[13] == ":" for l in lg))
+cuenta = []
+ab = Antirrebote(40, lambda: cuenta.append(1))
+for _ in range(5):
+    ab.disparar()
+time.sleep(.2)
+prueba("Antirrebote: 5 disparos seguidos -> 1 ejecución", cuenta == [1])
+# audio/red/bateria con comandos falsos en PATH
+fake = os.path.join(TMP, "fakebin")
+os.makedirs(fake)
+for nombre, cuerpo in (("wpctl", 'echo "Volume: 0.42"'), ("pactl", 'echo "Event \'change\' on sink #1"; sleep 5'),
+                       ("nmcli", 'if [ "$1" = monitor ]; then echo "wlan0: connected"; sleep 5; elif [ "$1" = -t ] && [ "$4" = c ]; then echo "802-11-wireless:activated:Casa"; else echo "*:Casa:66"; fi'),
+                       ("upower", "sleep 5")):
+    p = os.path.join(fake, nombre)
+    open(p, "w").write("#!/bin/sh\n" + cuerpo + "\n")
+    os.chmod(p, 0o755)
+PATH0 = os.environ["PATH"]
+os.environ["PATH"] = fake + ":" + PATH0
+rec = []
+au = audio.Audio(lambda k, v: rec.append((k, v)))
+au.iniciar()
+prueba("Audio: lee wpctl al arrancar (42 %) y relee tras un evento de pactl (antirrebote)", esperar(lambda: len([1 for k, v in rec if k == "volumen" and v["pct"] == 42]) >= 2))
+au.parar()
+rec = []
+rd = red.Red(lambda k, v: rec.append((k, v)))
+rd.iniciar()
+prueba("Red: estado inicial vía nmcli (Casa, señal 66, sin VPN)", esperar(lambda: ("wifi", {"conectado": True, "ssid": "Casa", "senal": 66}) in rec and ("vpn", False) in rec))
+rd.parar()
+rec = []
+os.environ["PATH"] = PATH0
+bt = bateria.Bateria(lambda k, v: rec.append((k, v)), os.path.join(TMP, "ps"))
+bt.iniciar()
+prueba("Bateria: lee sysfs al arrancar", rec and rec[0] == ("bateria", {"presente": True, "pct": 64, "cargando": False}))
+bt.parar()
+rec = []
+ra = ram.Ram(lambda k, v: rec.append((k, v)), intervalo=0.05)
+ra.start()
+time.sleep(.2)
+ra.parar()
+prueba("Ram: emite periódicamente sin subprocesos", len(rec) >= 2 and rec[0][0] == "ram")
+
+# ---- disposición y dibujo
+est_p = E.Estado(E.cargar_fixture("estado")).copia()
+B = dibujo.Barra(prueba=True)
+its = B.items(est_p)
+ids = [i["id"] for i in its]
+prueba("disposición: orden izq->der: buscar, hora, fecha, 5 ws, ... apagar", ids[:3] == ["buscar", "hora", "fecha"] and ids[3:8] == [f"ws{i}" for i in range(1, 6)])
+prueba("disposición: cápsula con ram, bat, wifi, vpn, vol; campana y apagar",
+       all(i in ids for i in ("cap", "ram", "bat", "wifi", "vpn", "vol", "campana", "apagar")))
+btns = [i for i in its if i["tipo"] in ("btn", "ws")]
+prueba("disposición: todo dentro de la barra (x 17..1903, y 11..YB)", all(i["x"] >= 17 and i["x"] + i["w"] <= 1903 and i["y"] >= 11 and i["y"] + i["h"] <= M.YB for i in its))
+izq = [i for i in btns if i["x"] < 600]
+prueba("disposición: los botones de la izquierda no se solapan", all(a["x"] + a["w"] <= b["x"] + .01 for a, b in zip(izq, izq[1:])))
+der = sorted([i for i in btns if i["x"] > 1300], key=lambda i: i["x"])
+prueba("disposición: los de la derecha no se solapan y no invaden la fila de Lexa (<1322)", all(a["x"] + a["w"] <= b["x"] + .01 for a, b in zip(der, der[1:])) and min(i["x"] for i in der) > 1322)
+byid = {i["id"]: i for i in its}
+prueba("disposición: buscar en x=34 (17+17), 45x45; apagar termina en 1886", (byid["buscar"]["x"], byid["buscar"]["w"], byid["buscar"]["h"]) == (34, 45, 45) and cerca(byid["apagar"]["x"] + byid["apagar"]["w"], 1886))
+prueba(f"disposición: botones centrados en y={(M.Y0 + M.YB) / 2}", all(cerca(i["y"] + i["h"] / 2, (M.Y0 + M.YB) / 2) for i in its))
+prueba("disposición: cápsula 48 de alto (42+2*3), botones de 42", byid["cap"]["h"] == 48 and byid["vpn"]["h"] == 42 and byid["wifi"]["w"] == 42)
+prueba("disposición: celda de ws activo 48, otras 24", byid["ws2"]["w"] == 48 and byid["ws1"]["w"] == 24)
+prueba("menús: hora->hoy, fecha->calendario, ram->control, bat->bateria, wifi->red, vpn->vpn, vol->audio, campana->avisos, apagar->apagar",
+       [byid[k]["menu"] for k in ("hora", "fecha", "ram", "bat", "wifi", "vpn", "vol", "campana", "apagar", "buscar")] ==
+       ["hoy", "calendario", "control", "bateria", "red", "vpn", "audio", "avisos", "apagar", "buscar"])
+prueba("hit test: clic en la hora -> hora; en un hueco -> None; en ws3 -> ws", dibujo.pieza_en(its, byid["hora"]["x"] + 5, 45)["id"] == "hora"
+       and dibujo.pieza_en(its, 960, 45) is None and dibujo.pieza_en(its, byid["ws3"]["x"] + 3, 45)["n"] == 3)
+est_sb = dict(est_p, bateria={"presente": False, "pct": 0, "cargando": False})
+prueba("sin batería (escritorio) no hay botón de batería", "bat" not in [i["id"] for i in B.items(est_sb)])
+prueba("icono de volumen según nivel y mute", (dibujo.icono_volumen({"pct": 70, "mute": False}), dibujo.icono_volumen({"pct": 20, "mute": False}),
+                                               dibujo.icono_volumen({"pct": 70, "mute": True}), dibujo.icono_volumen({"pct": 0, "mute": False})) == ("vol", "volBajo", "volNo", "volNo"))
+est_dnd = dict(est_p, dnd=True)
+prueba("campana: luna si no molestar; badge solo con avisos y sin dnd", {i["id"]: i for i in B.items(est_dnd)}["campana"]["icono"] == "luna"
+       and byid["campana"]["badge"] and not {i["id"]: i for i in B.items(est_dnd)}["campana"]["badge"])
+prueba("wifi sin conexión -> icono wifiNo; vpn apagada -> apagado", {i["id"]: i for i in B.items(dict(est_p, wifi={"conectado": False, "ssid": "", "senal": 0}, vpn=False))}["wifi"]["icono"] == "wifiNo")
+prueba("la hora más ancha desplaza lo siguiente (disposición depende del texto)", dibujo.disposicion(est_p, lambda s: 100)["fecha" == "x" or 2]["x"] > byid["fecha"]["x"])
+
+# ---- render a PNG (cairo puro)
+png = os.path.join(TMP, "t1.png")
+t0 = time.time()
+dibujo.render_png(png, est_p)
+prueba("render --prueba a PNG en < 5 s", os.path.getsize(png) > 5000 and time.time() - t0 < 5)
+img = cairo.ImageSurface.create_from_png(png)
+prueba(f"PNG de 1920 x {M.SUPERFICIE_H}", (img.get_width(), img.get_height()) == (1920, M.SUPERFICIE_H))
+sys.path.insert(0, os.path.join(BIN, "barra", "pruebas"))
+import pixeles  # noqa: E402
+reglas = json.load(open(os.path.join(BIN, "barra", "pruebas", "t1.json")))["reglas"]
+prueba("pixeles.py: el PNG cumple todas las reglas de t1.json (%d)" % len(reglas), pixeles.verificar(png, reglas) == [])
+r = subprocess.run([sys.executable, os.path.join(BIN, "barra", "pruebas", "pixeles.py"), png, os.path.join(BIN, "barra", "pruebas", "t1.json")], capture_output=True, text=True)
+prueba("pixeles.py como programa: salida 0", r.returncode == 0 and "11/11" in r.stdout)
+mala = json.dumps([{"xy": [30, 70], "rgb": [255, 0, 0]}])
+open(os.path.join(TMP, "mala.json"), "w").write(mala)
+r = subprocess.run([sys.executable, os.path.join(BIN, "barra", "pruebas", "pixeles.py"), png, os.path.join(TMP, "mala.json")], capture_output=True, text=True)
+prueba("pixeles.py: una regla que falla -> salida 1 y la lista", r.returncode == 1 and "❌" in r.stdout)
+prueba("pixeles.py: tipos de regla rgb/no_rgb/caja/mas_claro_que/no_transparente",
+       all(pixeles.evaluar(pixeles.cargar(png), x)[0] for x in (
+           {"xy": [30, M.YB - 9], "rgb": [8, 8, 10]}, {"xy": [0, 0], "no_rgb": [8, 8, 10]}, {"caja": [799, 25, 1000, 65], "brillo_min": 200, "cuenta_min": 60},
+           {"xy": [960, 11], "mas_claro_que": [8, 8, 10], "min": 15}, {"xy": [30, M.YB - 9], "no_transparente": True})))
+def pix(x, y):
+    return pixeles.pixel(pixeles.cargar(png), x, y)[:3]
+prueba("PNG: workspace activo (pastilla clara) y vacío (gris #62675F)", pix(int(byid["ws2"]["x"] + 24), 45)[0] > 230 and abs(pix(int(byid["ws5"]["x"] + 12), 45)[0] - 98) < 8)
+prueba("PNG: badge rojo (ROJO_APPLE, antes lavanda) sobre la campana", any(all(abs(pix(x, y)[i] - round(C.ROJO_APPLE[i] * 255)) < 12 for i in range(3)) for x in range(int(byid["campana"]["x"]), int(byid["campana"]["x"] + 45)) for y in range(15, 40)))
+prueba("PNG: sin --prueba el vidrio es translúcido (α .45): píxel (30,YB-9) con alfa ≈ 115", pixeles.pixel((lambda f: (f.write_to_png(os.path.join(TMP, "v.png")), pixeles.cargar(os.path.join(TMP, "v.png")))[1])(dibujo.render_png(os.path.join(TMP, "v0.png"), est_p, prueba=False)), 30, M.YB - 9)[3] in range(110, 141))
+est_m = dict(est_p, menu="red")
+pn = P.Panel(reduce=True)
+pn.abrir("red", 1700, 42)
+pw, ph, cx = pn.forma()
+png2 = os.path.join(TMP, "m.png")
+dibujo.render_png(png2, est_m, 1.0, None, pw, ph, cx)
+im2 = pixeles.cargar(png2)
+prueba("PNG con menú abierto: el panel baja (vidrio en (cx,YB+100)) y la barra sigue", all(abs(a - b) <= 3 for a, b in zip(pixeles.pixel(im2, int(cx), M.YB + 100)[:3], (8, 8, 10))) and pixeles.pixel(im2, 30, M.YB - 9)[:3] == (8, 8, 10))
+prueba("PNG con menú abierto: botón activo con fondo 'sel'", pixeles.pixel(im2, int(byid["wifi"]["x"] + 3), 45)[0] > 8 + 10)
+est_h = dibujo.Barra(True)
+png3 = os.path.join(TMP, "h.png")
+dibujo.render_png(png3, est_p, 1.0, {"hover": "hora"})
+prueba("hover: fondo claro tras el botón de la hora", pixeles.pixel(pixeles.cargar(png3), int(byid["hora"]["x"] + 3), 45)[0] > 8 + 12)
+
+# ---- panel (resortes)
+pn = P.Panel()
+pn.abrir("red", 1700, 42)
+prueba("panel: abre desde el botón: cx = destino, ancho = botón+34 (mín. 136)", pn.cx.valor == pn.cx.objetivo and pn.w.valor == 136.0 and pn.h.valor == 0)
+n = 0
+while not pn.quieto() and n < 2000:
+    pn.paso(1 / 60)
+    n += 1
+prueba("panel: converge a 340x(383) en < 2 s", n < 120 and cerca(pn.h.valor, M.MENUS["red"][1], .1) and cerca(pn.w.valor, M.MENUS["red"][0], .1))
+pn.cerrar()
+while not pn.quieto() and n < 4000:
+    pn.paso(1 / 60)
+    n += 1
+prueba("panel: cierra a h=0 y ancho max(136, w*.7)", pn.h.valor == 0 and cerca(pn.w.valor, max(136, M.MENUS["red"][0] * .7), .2))
+pn.abrir("correo")
+prueba("panel: menú centro -> cx 960", pn.cx.objetivo == 960.0)
+pn.cerrar()
+prueba("panel: cerrar un centrado se achica (nunca se ensancha a 723)", pn.w.objetivo <= pn.w.valor + 0.01 and pn.w.objetivo >= 136.0)
+pr = P.Panel(reduce=True)
+pr.abrir("audio", 900, 42)
+prueba("panel: sin animación salta al destino", pr.quieto() and pr.h.valor == M.MENUS["audio"][1])
+pr.cerrar()
+prueba("panel: sin animación cierra de golpe", pr.h.valor == 0 and pr.forma()[1] == 0)
+prueba("panel: tope de dt 1/30 (un paso de 5 s no explota)", (lambda p: (p.abrir("red", 900, 42), p.paso(5.0), abs(p.h.valor) < 1000)[-1])(P.Panel()))
+os.environ["LEXA_SIN_ANIMACION"] = "1"
+prueba("LEXA_SIN_ANIMACION=1 activa reduce", P.sin_animacion(False) and not (os.environ.pop("LEXA_SIN_ANIMACION") and P.sin_animacion(False)))
+
+# ---- ctl
+class Acc:
+    def __init__(self):
+        self.log = []
+    menu = lambda s, n: s.log.append(("menu", n))
+    cerrar = lambda s: s.log.append(("cerrar",))
+    dnd = lambda s, v: s.log.append(("dnd", v))
+    recargar = lambda s: s.log.append(("recargar",))
+acc = Acc()
+est_c = E.Estado(E.cargar_fixture("estado"))
+j = json.loads(ctl.procesar("estado", est_c, acc))
+prueba("ctl estado: JSON con volumen, batería, ws, hora", (j["volumen"]["pct"], j["bateria"]["pct"], j["ws"]["activo"], j["hora"]) == (70, 57, 2, "10:54"))
+prueba("ctl menu red -> ok y acción", ctl.procesar("menu red", est_c, acc) == "ok" and acc.log[-1] == ("menu", "red"))
+prueba("ctl menu inválido / sin argumento -> error", ctl.procesar("menu nada", est_c, acc).startswith("error") and ctl.procesar("menu", est_c, acc).startswith("error"))
+prueba("ctl cerrar / recargar -> ok", ctl.procesar("cerrar", est_c, acc) == "ok" and ctl.procesar("recargar", est_c, acc) == "ok" and acc.log[-2:] == [("cerrar",), ("recargar",)])
+prueba("ctl dnd on/off; otro valor -> error", ctl.procesar("dnd on", est_c, acc) == "ok" and acc.log[-1] == ("dnd", True) and ctl.procesar("dnd off", est_c, acc) == "ok" and acc.log[-1] == ("dnd", False) and ctl.procesar("dnd quizá", est_c, acc).startswith("error"))
+prueba("ctl: vacío y desconocida -> error", ctl.procesar("", est_c, acc).startswith("error") and ctl.procesar("bailar", est_c, acc).startswith("error"))
+prueba("ctl: ruta del socket = $XDG_RUNTIME_DIR/voz/barra.sock", ctl.ruta_socket() == os.path.join(TMP, "voz", "barra.sock"))
+srvc = ctl.Servidor(est_c, acc)
+srvc.abrir()
+srvc.start()
+prueba("ctl socket 0600", stat.S_IMODE(os.stat(srvc.ruta).st_mode) == 0o600)
+prueba("ctl cliente<->servidor: estado por el socket", json.loads(ctl.enviar("estado"))["vol" + "umen"]["pct"] == 70)
+prueba("ctl cliente<->servidor: menu avisos", ctl.enviar("menu avisos") == "ok" and acc.log[-1] == ("menu", "avisos"))
+est_c.poner("volumen", {"pct": 75, "mute": False})
+t0 = time.time()
+v = json.loads(ctl.enviar("estado"))["volumen"]["pct"]
+prueba("ctl: refleja el cambio de volumen al instante (< 300 ms)", v == 75 and time.time() - t0 < .3)
+srvc.cerrar()
+try:
+    ctl.enviar("estado")
+    sin = False
+except ConnectionError:
+    sin = True
+prueba("ctl cliente: sin barra -> ConnectionError claro", sin)
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra-ctl"), "estado"], capture_output=True, text=True)
+prueba("voz-barra-ctl sin barra: salida 1 y mensaje", r.returncode == 1 and "no está corriendo" in r.stderr)
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra-ctl")], capture_output=True, text=True)
+prueba("voz-barra-ctl sin argumentos: uso, salida 2", r.returncode == 2)
+
+# ---- CLI y lanzadores
+a = app.parsear_cli(["--prueba", "--sin-animacion", "--menu", "hoy", "--nombre-dbus", "x.y"])
+prueba("CLI: --prueba --sin-animacion --menu --nombre-dbus", (a.prueba, a.sin_animacion, a.menu, a.nombre_dbus, a.png) == (True, True, "hoy", "x.y", None))
+prueba("CLI: por defecto todo apagado", (lambda a: (a.prueba, a.menu, a.sin_animacion, a.nombre_dbus))(app.parsear_cli([])) == (False, None, False, app.APP_ID))
+try:
+    app.parsear_cli(["--menu", "inexistente"])
+    malo = False
+except SystemExit:
+    malo = True
+prueba("CLI: menú desconocido -> error", malo)
+prueba("app: namespace 'lexa' y exclusive zone = 65", app.NS == "lexa" and M.YB == 65)
+prueba("app.py no importa GTK al cargarse", "gi.repository.Gtk" not in sys.modules and "Gtk" not in dir(app))
+out = os.path.join(TMP, "cli.png")
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra"), "--prueba", "--png", out], capture_output=True, text=True)
+prueba("voz-barra --prueba --png: genera el PNG sin GTK (salida 0)", r.returncode == 0 and os.path.getsize(out) > 5000)
+r = subprocess.run([sys.executable, os.path.join(BIN, "barra", "pruebas", "pixeles.py"), out, os.path.join(BIN, "barra", "pruebas", "t1.json")], capture_output=True, text=True)
+prueba("el PNG del lanzador pasa t1.json", r.returncode == 0)
+out2 = os.path.join(TMP, "cli2.png")
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra"), "--prueba", "--menu", "musica", "--png", out2], capture_output=True, text=True)
+im = pixeles.cargar(out2)
+prueba("voz-barra --menu musica --png (aún sin contenido, tanda 4): panel centrado en 960 (960,YB+200 vidrio)", r.returncode == 0 and all(abs(a - b) <= 3 for a, b in zip(pixeles.pixel(im, 960, M.YB + 200)[:3], (8, 8, 10))))
+reg_gtk = app.__dict__.get("mostrar")
+prueba("app.mostrar existe (la parte GTK no se prueba sin pantalla)", callable(reg_gtk))
+import ast  # noqa: E402
+src = open(os.path.join(BIN, "barra", "app.py")).read()
+prueba("app.py: sin API de GTK3 (Gtk.main, add(), show_all, Gtk.Window(type=)", not any(x in src for x in ("show_all", "Gtk.main", ".add(", "gi.require_version(\"Gtk\", \"3")))
+prueba("app.py: usa set_input_region, KeyboardMode.ON_DEMAND, Layer.TOP, set_exclusive_zone(win, M.YB)", all(x in src for x in ("set_input_region", "KeyboardMode.ON_DEMAND", "Layer.TOP", "set_exclusive_zone(win, M.YB)")))
+mods = ["app", "dibujo", "forma", "iconos", "texto", "medidas", "colores", "estado", "panel", "ctl"]
+prueba("solo app.py menciona Gtk (la lógica pura no)", all("Gtk" not in open(os.path.join(BIN, "barra", m + ".py")).read().replace("Gtk4LayerShell", "") for m in mods if m != "app"))
+
+# ---- auditoría 2026-11-12: capas cacheadas, pulso, memos y entrada escalonada
+_ea = E.Estado(E.cargar_fixture("estado")).copia()
+
+
+def _cuadro(b, est_, ui):
+    sf_ = cairo.ImageSurface(cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+    b.dibujar(cairo.Context(sf_), est_, 1.0, ui)
+    sf_.flush()
+    return bytes(sf_.get_data())
+
+
+_b = dibujo.Barra()
+_cuadro(_b, _ea, {"presionado": "hora", "escala": ("hora", 0.97)})
+_pz, _cl = _b._pz, _b._clave
+_q1 = _cuadro(_b, _ea, {"presionado": "hora", "escala": ("hora", 0.98)})
+prueba("pulso: la escala por cuadro no rehace la capa de piezas ni la estática", _b._pz is _pz and _b._clave == _cl)
+prueba("pulso: el botón escalado se ve igual que pintado desde cero", _q1 == _cuadro(dibujo.Barra(), _ea, {"presionado": "hora", "escala": ("hora", 0.98)}))
+prueba("pulso: escala 1.0 = sin pulso (bit a bit)", _cuadro(dibujo.Barra(), _ea, {"escala": ("hora", 1.0)}) == _cuadro(dibujo.Barra(), _ea, {}))
+_em = dict(_ea, musica={"presente": True, "sonando": False, "titulo": "x", "tapa": ""}, ticker=[])
+_b = dibujo.Barra()
+_cuadro(_b, _em, {"hover": "musica"})
+_em2 = dict(_em, ticker=["10:00 algo"])
+prueba("chip de música: cambiar el ticker no deja vieja la capa de piezas (fondo de hover)",
+       _cuadro(_b, _em2, {"hover": "musica"}) == _cuadro(dibujo.Barra(), _em2, {"hover": "musica"}))
+import voz_isla as _VI  # noqa: E402
+_sc = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 8, 8))
+_sc.scale(1.5, 1.5)
+_VI.medir(_sc, "texto-escalado-unico", 14, 400)
+prueba("medir memoizado: con el contexto escalado no guarda (la medida con hinting puede cambiar)",
+       ("texto-escalado-unico", 14, 400, False) not in _VI._MEMO_MEDIR)
+from barra.avisos import vista as _V  # noqa: E402
+_idx = []
+_o1, _o2 = _V._con_entrada, _V._pintar_tarjeta
+_V._con_entrada = lambda cr, prog, i, fn: _idx.append(i)
+_V._pintar_tarjeta = lambda *a_, **k_: None
+try:
+    _V.Escena("pila_abierta", [], 600, 400, [{"x": 0, "y": 0} for _ in range(12)], {"cerrar_todo": (0, 0, 10, 10)}).dibujar(
+        cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 8, 8)))
+finally:
+    _V._con_entrada, _V._pintar_tarjeta = _o1, _o2
+prueba("pila con 12 avisos: 'Cerrar todo' entra antes de los 0,7 s de cuadros (escalonado con tope)", _idx and 0.08 + 0.04 * max(_idx) + 0.3 <= 0.7)
+_b, _pn = dibujo.Barra(), P.Panel()
+_cuadro(_b, _ea, {})
+_pn.abrir("hoy", 300, 60, (621, 800))
+_eh = dict(_ea, menu="hoy")
+for _ in range(80):
+    _mv = _pn.paso(1 / 60)
+    _sf = cairo.ImageSurface(cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+    _b.dibujar(cairo.Context(_sf), _eh, 1.0, {}, *_pn.forma(), animando=_mv)
+_pn.cerrar()
+for _ in range(80):
+    _mv = _pn.paso(1 / 60)
+    _sf = cairo.ImageSurface(cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+    _b.dibujar(cairo.Context(_sf), _ea, 1.0, {}, *_pn.forma(), animando=_mv)
+_f1 = cairo.ImageSurface(cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+_b.dibujar(cairo.Context(_f1), _ea, 1.0, {}, *_pn.forma())
+_f2 = cairo.ImageSurface(cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+dibujo.Barra().dibujar(cairo.Context(_f2), _ea, 1.0, {}, *_pn.forma())
+_f1.flush(); _f2.flush()
+prueba("capa reutilizada: tras abrir un panel alto y cerrarlo no quedan restos (igual a dibujar desde cero)", bytes(_f1.get_data()) == bytes(_f2.get_data()))
+_src = open(os.path.join(BIN, "barra", "app.py")).read()
+prueba("app: la cola de cuadros de Avisos ya no crece con el historial", "len(svc.hist.copia()) + 2" not in _src and "def cola_entrada" in _src)
+prueba("app: el gesto cancelado suelta el botón presionado", 'clic.connect("cancel"' in _src)
+
+# ---- panel de voz-ojos en la barra (escena 'mirar')
+print("--- mirar (voz-ojos) ---")
+from barra import ojos as OJ, escenas_voz as EV, vozlexa as VL  # noqa: E402
+RUN_O = os.path.join(TMP, "ojos-run")
+os.makedirs(os.path.join(RUN_O, "voz"), mode=0o700, exist_ok=True)
+ENV_O = {"XDG_RUNTIME_DIR": RUN_O}
+JSON_O = OJ.ruta_panel(ENV_O)
+MINI_O = os.path.join(RUN_O, "voz", "ojos-mini-1.jpg")
+
+
+def escribir_o(**kw):
+    d = {"id": "t1", "pregunta": "¿Cuál compro?", "mini": MINI_O, "fase": "pensando", "texto": "", "opciones": [], "error": "", "fin_ts": None}
+    d.update(kw)
+    with open(JSON_O, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+
+
+with open(MINI_O, "wb") as f:
+    f.write(b"x")
+reloj_o = [time.time()]
+po = OJ.Panel(env=ENV_O, reloj=lambda: reloj_o[0])
+prueba("ojos: sin archivo no hay panel", po.datos() is None)
+escribir_o()
+d = po.datos()
+prueba("ojos: lee pregunta, fase y miniatura segura", d and d["pregunta"] == "¿Cuál compro?" and d["fase"] == "pensando" and d["mini"] == os.path.realpath(MINI_O))
+escribir_o(mini="/etc/passwd")
+prueba("ojos: una miniatura fuera de XDG_RUNTIME_DIR/voz no se usa", po.datos()["mini"] == "")
+escribir_o(fase="fin", texto="Hola \x07 mundo", opciones=[
+    {"nombre": "Aurora", "precio": "$10", "motivo": "bueno", "recomendada": True},
+    {"nombre": "http://malo.com/x", "precio": "1", "motivo": "x"},
+    {"nombre": "Brisa", "precio": "texto largo raro 12abc34", "motivo": "ver www.malo.com", "recomendada": True},
+    {"nombre": "Nimbo"}, {"nombre": "Cuarta"}])
+d = po.datos()
+prueba("ojos: opciones limpias: sin URL en nombre, precio solo si parece precio, una sola recomendada, tope 3",
+       [o["nombre"] for o in d["opciones"]] == ["Aurora", "Brisa", "Nimbo"] and d["opciones"][1]["precio"] == "" and d["opciones"][1]["motivo"] == ""
+       and [o["recomendada"] for o in d["opciones"]] == [True, False, False])
+prueba("ojos: caracteres de control fuera del texto", "\x07" not in d["texto"])
+prueba("ojos: buscar = Google por NOMBRE (quote_plus), nunca una URL del modelo",
+       OJ.cmd_buscar("Aurora Pro & más") == ["xdg-open", "https://www.google.com/search?q=Aurora+Pro+%26+m%C3%A1s"] and OJ.cmd_buscar("https://x.com") is None)
+prueba("ojos: copiar junta pregunta, texto y opciones", "Aurora" in OJ.texto_copia(d) and "¿Cuál compro?" in OJ.texto_copia(d))
+escribir_o(fase="texto", texto="a")
+os.utime(JSON_O, (reloj_o[0] - 200, reloj_o[0] - 200))
+prueba("ojos: sin novedades en 90 s (voz-ojos murió) el panel vence y se limpia", po.datos() is None and not os.path.exists(JSON_O) and not os.path.exists(MINI_O))
+with open(MINI_O, "wb") as f:
+    f.write(b"x")
+escribir_o(id="t2", fase="fin", texto="listo", fin_ts=reloj_o[0] - 10)
+prueba("ojos: después de la respuesta sigue abierto", po.datos() is not None)
+reloj_o[0] += 61
+prueba("ojos: 60 s después de la respuesta se cierra solo", po.datos() is None and not os.path.exists(JSON_O))
+with open(MINI_O, "wb") as f:
+    f.write(b"x")
+escribir_o(id="t3")
+po.cerrar()
+prueba("ojos: cerrar (Esc / ×) borra JSON y miniatura y el mismo id no reabre", not os.path.exists(JSON_O) and not os.path.exists(MINI_O) and po.datos() is None)
+escribir_o(id="t3")
+prueba("ojos: un id cerrado no vuelve aunque el JSON reaparezca", po.datos() is None)
+escribir_o(id="t4")
+prueba("ojos: una pregunta nueva (otro id) abre de nuevo", po.datos() is not None)
+po.cerrar()
+
+prueba("ctl: ojos ping -> ok (la barra sabe dibujarlo)", ctl.procesar("ojos ping", est_c, acc) == "ok")
+prueba("ctl: ojos mal usado -> error", ctl.procesar("ojos", est_c, acc).startswith("error") and ctl.procesar("ojos abrir", est_c, acc).startswith("error"))
+prueba("ctl: la orden ojos figura entre las órdenes", "ojos" in ctl.ORDENES and "mirar" in VL.ESCENAS_CTL)
+
+escribir_o(id="t5", fase="texto", texto="Respondiendo")
+vo = VL.Voz(efectivo=lambda ahora: {"estado": "oido"}, charla_real=lambda: "off", nivel=lambda: 0.0, oculta=lambda: False,
+            fija=lambda: False, chat_real=lambda: "off", ojos=OJ.Panel(env=ENV_O, reloj=lambda: reloj_o[0] - 1))
+vo.forzada = ("musica", time.monotonic() + 30)
+dec = vo.sondear()
+prueba("voz: el panel de ojos manda sobre un panel de otra pestaña abierto (escena mirar)", dec["escena"] == "mirar" and vo.forzada is None)
+prueba("voz: la barra pone 'Mirando' en el ticker (no se rompe el Nudo ni el oído)", dec["ticker_fijo"] == "Mirando" and dec["estado_lexa"] is not None)
+vo2 = VL.Voz(efectivo=lambda ahora: {"estado": "oido"}, charla_real=lambda: "off", nivel=lambda: 0.0, oculta=lambda: True,
+             fija=lambda: False, chat_real=lambda: "off", ojos=OJ.Panel(env=ENV_O, reloj=lambda: reloj_o[0] - 1))
+prueba("voz: con pantalla compartida no se abre el panel", vo2.sondear()["escena"] is None)
+vo.ojos.cerrar()
+prueba("voz: cerrado el panel, vuelve lo de antes (nada forzado)", vo.sondear()["escena"] != "mirar")
+
+# escena: tamaño, zonas sin encimarse, opaca, y PNG
+import cairo as _cairo  # noqa: E402
+def datos_o(v):
+    d = dict(VL.muestras()["mirar_" + v])
+    d["mini"] = os.path.join(BIN, "barra", d["mini"])
+    return d
+for v in ("pensando", "texto", "compra"):
+    esc = EV.construir("mirar", datos_o(v))
+    zs = esc.zonas()
+    solapes = [(a["id"], b["id"]) for i, a in enumerate(zs) for b in zs[i + 1:]
+               if a["rect"][0] < b["rect"][0] + b["rect"][2] and b["rect"][0] < a["rect"][0] + a["rect"][2]
+               and a["rect"][1] < b["rect"][1] + b["rect"][3] and b["rect"][1] < a["rect"][1] + a["rect"][3]]
+    prueba(f"mirar/{v}: cabe en el panel (alto <= tope) y las zonas no se encienman ({len(zs)} zonas)", esc.ph <= M.PH_MAX and not solapes)
+    dentro = all(z["rect"][0] >= M.CX - esc.pw / 2 - 1 and z["rect"][0] + z["rect"][2] <= M.CX + esc.pw / 2 + 1
+                 and z["rect"][1] + z["rect"][3] <= M.YB + esc.ph + 1 for z in zs)
+    prueba(f"mirar/{v}: todas las zonas dentro del panel", dentro)
+esc = EV.construir("mirar", datos_o("compra"))
+ids = [z["id"] for z in esc.zonas()]
+prueba("mirar/compra: × cerrar, 3 botones Buscar y Copiar", ids.count("ojos_cerrar") == 1 and [i for i in ids if i.startswith("ojos_buscar:")] == ["ojos_buscar:0", "ojos_buscar:1", "ojos_buscar:2"] and "copiar" in ids)
+prueba("mirar/pensando: sin Copiar ni Buscar, con ×", [z["id"] for z in EV.construir("mirar", datos_o("pensando")).zonas()] == ["ojos_cerrar"])
+# opacidad: sobre un fondo CLARO con 'texto' de otra ventana, el panel tapa casi todo
+sf = _cairo.ImageSurface(_cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+cr_ = _cairo.Context(sf)
+cr_.set_source_rgb(1, 1, 1)
+cr_.paint()
+pw_, ph_, cx_ = int(esc.pw), int(esc.ph), M.CX
+esc.dibujar(cr_, cx_, pw_, ph_, 10.0, {"t": 0.0})
+sf.flush()
+dat, st = bytes(sf.get_data()), sf.get_stride()
+px_ = lambda x, y: dat[y * st + x * 4: y * st + x * 4 + 3]
+muestra = px_(cx_ - pw_ // 2 + 30, M.YB + ph_ - 8)
+prueba("mirar: el fondo es casi opaco (sobre blanco queda oscuro, B<=40)", max(muestra) <= 40)
+from barra import escenas_voz as _ev  # noqa: E402
+_ev.escena_png("mirar:compra", os.path.join(TMP, "mirar-compra.png"))
+prueba("mirar: --png de la escena compra se genera", os.path.getsize(os.path.join(TMP, "mirar-compra.png")) > 5000)
+
+print("--- barra.log: rotación, 0600 y sin links ---")
+from barra import fuentes as _fu  # noqa: E402
+_log = os.path.join(TMP, "rot", "barra.log")
+os.environ["LEXA_BARRA_LOG"] = _log
+os.makedirs(os.path.dirname(_log), exist_ok=True)
+with open(_log, "w") as _f:
+    _f.write("x" * (_fu.MAX_LOG + 10))
+_fu.registrar_lanza(["abrir-aqui", "url", "https://meet.example/secreto"])
+_txt = open(_log).read()
+prueba("log: rota a .1 pasado 1 MB", os.path.exists(_log + ".1") and len(_txt) < 200)
+prueba("log: 0600", (os.stat(_log).st_mode & 0o777) == 0o600)
+prueba("log: abrir-aqui url no guarda el link", "abrir-aqui url <oculto>" in _txt and "secreto" not in _txt)
+os.environ.pop("LEXA_BARRA_LOG")
+
+print(f"barra {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

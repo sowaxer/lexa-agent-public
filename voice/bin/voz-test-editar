@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+# Pruebas de edición del texto seleccionado (F12 → voz-editar → voz-comando): sin micrófono, sin red, sin IA real.
+# Cubre: 10 frases de edición, 6 de formato no soportado, 6 búsquedas que no cambian de ruta, y sin selección.
+import os
+import subprocess
+import sys
+import tempfile
+from urllib.parse import unquote_plus
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("VOZ_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.isdir(os.path.join(REPO, "config")):
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    _alt = os.path.join(_root, "voice") if _root else ""
+    if _alt and os.path.isdir(os.path.join(_alt, "config")):
+        REPO = _alt
+    else:
+        raise SystemExit("Falta VOZ_REPO o LEXA_AGENT_ROOT apuntando al módulo voice")
+COMANDOS = os.environ.get("VOZ_COMANDOS") or os.path.join(REPO, "config", "comandos.txt.ejemplo")
+CORRECCIONES = os.environ.get("VOZ_CORRECCIONES") or os.path.expanduser("~/.config/voz/correcciones.txt")
+LOCAL = os.path.expanduser("~/.local/bin")
+
+TMP = tempfile.mkdtemp(prefix="voz-test-editar.")
+STUB = os.path.join(TMP, "stub")
+STUB_LOG = os.path.join(TMP, "stub.log")
+os.makedirs(STUB)
+os.makedirs(os.path.join(TMP, "home", ".config", "voz"))
+os.makedirs(os.path.join(TMP, "home", ".cache", "voz"))
+
+with open(os.path.join(STUB, "voz-comando"), "w", encoding="utf-8") as f:
+    f.write(f'''#!/bin/sh
+echo "INSTRUCCION=$VOZ_COMANDO_INSTRUCCION" >> "{STUB_LOG}"
+echo "SELECCION=$VOZ_COMANDO_SELECCION" >> "{STUB_LOG}"
+echo "voz-comando $*" >> "{STUB_LOG}"
+exit 0
+''')
+os.chmod(os.path.join(STUB, "voz-comando"), 0o755)
+for p in ("notify-send", "voz-hablar", "voz-tarjeta", "wl-paste", "wl-copy", "wtype", "hyprctl", "paplay"):
+    with open(os.path.join(STUB, p), "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{STUB_LOG}"\nexit 0\n')
+    os.chmod(os.path.join(STUB, p), 0o755)
+
+ENV = {
+    **os.environ,
+    "HOME": os.path.join(TMP, "home"),
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "PYTHONPATH": BIN + os.pathsep + LOCAL + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_HABLA_PRUEBA": "1",
+    "VOZ_TARJETA_PRUEBA": "1",
+    "VOZ_TARJETA": os.path.join(STUB, "voz-tarjeta"),
+    "VOZ_CONFIG": os.path.join(TMP, "config.txt"),
+    "VOZ_MODO_CLASE": os.path.join(TMP, "modo-clase"),
+    "VOZ_BUSCAR_FG": "1",
+}
+for k in ("VOZ_IA", "VOZ_COMANDO_SELECCION", "VOZ_COMANDO_INSTRUCCION", "VOZ_COMANDO_FAKE"):
+    ENV.pop(k, None)
+open(ENV["VOZ_CONFIG"], "w").write("VOZ_HABLA=1\n")
+
+sys.path.insert(0, LOCAL)
+sys.path.insert(0, BIN)
+import voz_clave as v  # noqa: E402
+from voz_clave import MSG_FORMATO, MSG_NO_ENTENDI, MSG_SIN_SELECCION  # noqa: E402
+from voz_clave import es_formato_visual, es_pedido_edicion  # noqa: E402
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def ruta(frase, usar_ia=False):
+    llamadas = []
+
+    def fake_ia(fr, _c):
+        llamadas.append(fr)
+        return [("buscame " + fr, 'voz-buscar "inventado"')]
+
+    v.buscar_aprendida = lambda *a, **k: None
+    v.preguntar_ia = fake_ia
+    v.preguntar_ia_fonetico = fake_ia
+    _, _, status, resueltos, _ = v.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=usar_ia)
+    cmd = resueltos[0][1] if resueltos else ""
+    if status == "MATCH" and cmd.startswith("voz-editar "):
+        tipo = "editar"
+    elif status == "MATCH" and cmd.startswith("voz-buscar "):
+        tipo = "buscar"
+    elif status == "MATCH":
+        tipo = cmd.split()[0]
+    else:
+        tipo = "NOMATCH"
+    return tipo, cmd, len(llamadas)
+
+
+def correr_editar(instr, seleccion=None, **extra):
+    if os.path.exists(STUB_LOG):
+        os.remove(STUB_LOG)
+    env = {**ENV, **extra}
+    if seleccion is None:
+        env.pop("VOZ_COMANDO_SELECCION", None)
+        env["VOZ_COMANDO_SELECCION"] = ""
+    else:
+        env["VOZ_COMANDO_SELECCION"] = seleccion
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-editar"), instr],
+                       capture_output=True, text=True, env=env, timeout=20)
+    log = ""
+    try:
+        with open(STUB_LOG, encoding="utf-8") as f:
+            log = f.read()
+    except FileNotFoundError:
+        pass
+    return r.returncode, r.stdout, r.stderr, log
+
+
+print("--- detección local (sin IA) ---")
+EDICION = [
+    "Hacelo más formal, Lexa",
+    "Traducilo al inglés, Lexa",
+    "Resumilo, Lexa",
+    "Corregilo, Lexa",
+    "Cambialo a un tono más amable, Lexa",
+    "Pasalo a inglés, Lexa",
+    "Hacé que sea más formal, Lexa",
+    "Poné esto en inglés, Lexa",
+    "Reescribilo más claro, Lexa",
+    "Mejoralo, Lexa",
+    "Acortalo, Lexa",
+    "Alargalo un poco, Lexa",
+]
+for f in EDICION:
+    tipo, cmd, n = ruta(f, usar_ia=True)
+    prueba(f"edición: {f}", "editar", tipo)
+    prueba(f"edición sin IA: {f}", 0, n)
+
+FORMATO = [
+    "Hacelo de color rojo, Lexa",
+    "Cambialo a color rojo, Lexa",
+    "Hacelo de color rojo, cambialo a color rojo, Lexa",
+    "Ponelo en negrita, Lexa",
+    "Hacelo en cursiva, Lexa",
+    "Hacelo subrayado, Lexa",
+]
+prueba("hay 6 frases de formato", 6, len(FORMATO))
+for f in FORMATO:
+    tipo, cmd, n = ruta(f, usar_ia=True)
+    prueba(f"formato rutea a editar: {f}", "editar", tipo)
+    prueba(f"formato sin IA: {f}", 0, n)
+    instr = unquote_plus(cmd.split('"', 1)[-1].rstrip('"')) if '"' in cmd else ""
+    prueba(f"formato detectado: {f}", True, es_formato_visual(instr) or es_formato_visual(v.normalizar(f)))
+
+BUSQUEDAS = [
+    "buscame un restaurante en Denver, Lexa",
+    "¿a qué hora cierra Target?, Lexa",
+    "buscame el precio del bitcoin hoy, Lexa",
+    "averiguá el precio del dólar blue hoy, Lexa",
+    "search for the best pizza near me lexa",
+    "buscame la diferencia entre spotify y youtube, Lexa",
+]
+for f in BUSQUEDAS:
+    tipo, cmd, n = ruta(f, usar_ia=True)
+    prueba(f"búsqueda no cambia: {f}", "buscar", tipo)
+
+# Órdenes que no hay que robar
+for f, prefijo in (
+    ("Ponelo en silencio, Lexa", "voz-media"),
+    ("Hacé clic en descargar, Lexa", "voz-ojos"),
+    ("Poné esto en YouTube, Lexa", "voz-youtube"),
+    ("Leeme esto, Lexa", "voz-leer"),
+):
+    tipo, cmd, n = ruta(f, usar_ia=False)
+    prueba(f"no roba: {f}", True, cmd.startswith(prefijo) or prefijo in cmd)
+
+
+print("--- voz-editar: formato, sin selección, con selección ---")
+cod, out, err, log = correr_editar("hacelo más formal", seleccion="")
+prueba("sin selección: aviso", True, MSG_SIN_SELECCION in out)
+prueba("sin selección: voz", True, f"[hablaría] {MSG_SIN_SELECCION}" in out)
+prueba("sin selección: no llama voz-comando", True, "voz-comando" not in log and "INSTRUCCION=" not in log)
+
+cod, out, err, log = correr_editar("hacelo de color rojo", seleccion="un párrafo inventado")
+prueba("formato: aviso", True, MSG_FORMATO in out)
+prueba("formato: voz", True, f"[hablaría] {MSG_FORMATO}" in out)
+prueba("formato: no llama voz-comando (ni la IA)", True, "INSTRUCCION=" not in log)
+prueba("formato: no llama búsqueda", True, "voz-buscar" not in log)
+
+cod, out, err, log = correr_editar("hacelo más formal", seleccion="un párrafo inventado")
+prueba("con selección: llama voz-comando", True, "INSTRUCCION=" in log)
+prueba("con selección: instrucción ya transcrita", True, "hacelo más formal" in log)
+prueba("con selección: no graba (no hyprwhspr/pw-record)", True, "hyprwhspr" not in log and "pw-record" not in log)
+
+cod, out, err, log = correr_editar("traducilo al inglés", seleccion="Hello")
+prueba("traducilo: pasa la instrucción", True, "traducilo al inglés" in log)
+
+
+print("--- voz-buscar no inventa ---")
+def buscar(q):
+    env = {**ENV, "VOZ_BUSCAR_FG": "1", "VOZ_HABLA_PRUEBA": "1"}
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-buscar"), q],
+                       capture_output=True, text=True, env=env, timeout=20)
+    return r.returncode, r.stdout + r.stderr
+
+cod, out = buscar("Hacelo de color rojo, cambialo a color rojo")
+prueba("buscar edición: no inventa Denver-Dade", True, "Denver" not in out and "Broward" not in out and "producto" not in out.lower())
+prueba("buscar edición: dice no entendí", True, MSG_NO_ENTENDI in out)
+prueba("buscar edición: sale con error", True, cod != 0)
+
+cod, out = buscar("hacelo más formal")
+prueba("buscar hacelo: no entendí", True, MSG_NO_ENTENDI in out)
+
+prueba("es_pedido_edicion: hacelo", True, es_pedido_edicion("hacelo mas formal"))
+prueba("es_pedido_edicion: no busca", False, es_pedido_edicion("buscame un restaurante en denver"))
+prueba("es_pedido_edicion: no target", False, es_pedido_edicion("a que hora cierra target"))
+prueba("es_formato_visual: color rojo", True, es_formato_visual("hacelo de color rojo"))
+prueba("es_formato_visual: formal no", False, es_formato_visual("hacelo mas formal"))
+
+print()
+print(f"editar {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

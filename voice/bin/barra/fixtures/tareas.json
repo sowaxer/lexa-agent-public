@@ -1,0 +1,36 @@
+{
+ "tareas": [
+  {
+   "texto": "Entregar informe de Física",
+   "cuando": "2026-11-06T09:00:00",
+   "hecha": false
+  },
+  {
+   "texto": "Comprar el pasaje a Buenos Aires",
+   "cuando": "",
+   "hecha": false
+  },
+  {
+   "texto": "Llamar a la profesora Gómez",
+   "cuando": "2026-11-05T17:00:00",
+   "hecha": false
+  },
+  {
+   "texto": "Pagar la matrícula",
+   "cuando": "",
+   "hecha": true
+  },
+  {
+   "texto": "Llamar al dentista para pedir turno",
+   "cuando": "2026-11-06T09:00:00",
+   "hecha": false,
+   "tipo": "recordatorio"
+  },
+  {
+   "texto": "Avisarte 10 min antes del taller",
+   "cuando": "2026-11-05T13:20:00",
+   "hecha": false,
+   "tipo": "recordatorio"
+  }
+ ]
+}

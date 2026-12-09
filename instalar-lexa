@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# instalar-lexa: instala Lexa con un clic, pensado para alguien que no sabe de computadoras.
+# Pide la contraseña una sola vez (en una ventana), baja Lexa, instala el dictado (hyprwhspr) respondiendo
+# solo sus preguntas, instala Lexa con sus atajos y la abre. Sin terminal y sin preguntas técnicas.
+#
+# Uso: doble clic en "Install Lexa" (el .desktop lo llama), o en una terminal:
+#   curl -fsSL https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa | bash
+#   (sin curl, como en elementary OS: wget -qO- https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa | bash)
+# Variables para probar sin GitHub: LEXA_FUENTE_TAR (tar.gz de Lexa), LEXA_HW_INSTALL (instalador de hyprwhspr),
+# LEXA_SIN_DICTADO=1 (no instala hyprwhspr), LEXA_SIN_ABRIR=1 (no abre Lexa al final).
+set -u
+# Language: English unless the system (or LEXA_IDIOMA) is Spanish. L "español" "English" prints the right one.
+case "${LEXA_IDIOMA:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in es*|ES*) EN=0 ;; *) EN=1 ;; esac
+L() { if [ "$EN" -eq 1 ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+FUENTE_TAR="${LEXA_FUENTE_TAR:-https://github.com/sowaxer/lexa-agent-public/archive/refs/heads/main.tar.gz}"
+HW_INSTALL="${LEXA_HW_INSTALL:-https://hyprwhspr.com/install.sh}"
+# yay-bin del AUR fijado a un commit revisado (solo se usa en Arch sin yay ni paru en los repos)
+YAY_BIN_COMMIT="a2812a593d4017a657bbedf98761db78072b5e4c"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/lexa"
+FUENTE="$DATA/fuente"
+LOG="$DATA/instalar.log"
+mkdir -p "$DATA"
+# elementary OS no trae curl (sí wget): todas las bajadas de acá son "curl -fsSL URL -o ARCHIVO".
+if ! command -v curl >/dev/null 2>&1 && command -v wget >/dev/null 2>&1; then
+  curl() {
+    local url="" out="-"
+    while [ $# -gt 0 ]; do
+      case "$1" in -o) out="$2"; shift ;; -*) ;; *) url="$1" ;; esac
+      shift
+    done
+    case "$url" in   # wget no entiende file://: se copia
+      file://*) if [ "$out" = "-" ]; then cat "${url#file://}"; else cp "${url#file://}" "$out"; fi ;;
+      *) wget -q -O "$out" "$url" ;;
+    esac
+  }
+fi
+
+# ---------------------------------------------------------------- ventanas (zenity, kdialog o texto)
+UI=texto
+if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -z "${LEXA_UI_TEXTO:-}" ]; then
+  if command -v zenity >/dev/null 2>&1; then UI=zenity
+  elif command -v kdialog >/dev/null 2>&1; then UI=kdialog; fi
+fi
+# Con doble clic y sin ventanas posibles (Pop!_OS COSMIC, Sway: sin zenity): se reabre en una terminal para
+# poder preguntar. Si vino por "curl | bash" (el .desktop), primero se baja a sí mismo a un archivo.
+if [ "$UI" = texto ] && ! [ -t 1 ] && [ -z "${LEXA_EN_TERMINAL:-}" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  yo="${BASH_SOURCE[0]:-}"
+  if ! [ -f "$yo" ]; then
+    yo="$DATA/instalar-lexa"
+    curl -fsSL "${LEXA_URL_INSTALADOR:-https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa}" \
+      -o "$yo" 2>>"$LOG" || yo=""
+  fi
+  if [ -n "$yo" ]; then
+    for t in x-terminal-emulator cosmic-term gnome-terminal ptyxis kgx konsole xfce4-terminal mate-terminal \
+             foot alacritty kitty xterm; do
+      if command -v "$t" >/dev/null 2>&1; then
+        case "$t" in
+          gnome-terminal|kgx|ptyxis) exec env LEXA_EN_TERMINAL=1 "$t" -- bash "$yo" ;;
+          foot|kitty) exec env LEXA_EN_TERMINAL=1 "$t" bash "$yo" ;;
+          *) exec env LEXA_EN_TERMINAL=1 "$t" -e bash "$yo" ;;
+        esac
+      fi
+    done
+  fi
+fi
+
+# zenity 4 (GTK 4.18+) dibuja con Vulkan por defecto y, en compus sin Vulkan (viejas, o máquinas virtuales),
+# la ventana de progreso se cae (SIGSEGV) a los pocos segundos de recibir texto: probado en Ubuntu MATE y
+# Xubuntu 26.04. Un diálogo no necesita GPU: dibujado por software no se cae nunca.
+zenity() { GSK_RENDERER="${GSK_RENDERER:-cairo}" command zenity "$@"; }
+
+preguntar() {  # preguntar "texto" "botón sí" "botón no"  → 0 = sí
+  case "$UI" in
+    zenity) zenity --question --title="Lexa" --width=420 --text="$1" --ok-label="$2" --cancel-label="$3" 2>/dev/null ;;
+    kdialog) kdialog --title "Lexa" --yes-label "$2" --no-label "$3" --yesno "$1" 2>/dev/null ;;
+    *) printf '\n%s\n[Enter = %s, n = %s] ' "$1" "$2" "$3"; read -r r </dev/tty || r=n; [ "$r" != n ] && [ "$r" != N ] ;;
+  esac
+}
+avisar() {  # avisar info|error "texto"
+  case "$UI" in
+    zenity) zenity --"$1" --title="Lexa" --width=420 --text="$2" --ok-label="$(L Aceptar OK)" 2>/dev/null ;;
+    kdialog) if [ "$1" = error ]; then kdialog --title "Lexa" --error "$2"; else kdialog --title "Lexa" --msgbox "$2"; fi 2>/dev/null ;;
+    *) printf '\n%s\n' "$2"
+       # la terminal la abrió el instalador: que no se cierre antes de que se pueda leer
+       if [ -n "${LEXA_EN_TERMINAL:-}" ]; then printf '\n[Enter = %s] ' "$(L cerrar close)"; read -r _ </dev/tty || true; fi ;;
+  esac
+}
+pedir_clave() {  # pedir_clave "texto" → imprime la clave
+  case "$UI" in
+    zenity) zenity --entry --hide-text --title="Lexa" --width=420 --text="$1:" --ok-label="$(L Aceptar OK)" --cancel-label="$(L Cancelar Cancel)" 2>/dev/null ;;
+    kdialog) kdialog --title "Lexa" --password "$1" 2>/dev/null ;;
+    *) printf '%s: ' "$1" >/dev/tty; stty -echo </dev/tty 2>/dev/null; read -r c </dev/tty; stty echo </dev/tty 2>/dev/null; echo >/dev/tty; printf '%s' "$c" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- 1. bienvenida
+preguntar "$(L "Esto instala Lexa en tu computadora, con el dictado por voz.
+
+Tarda entre 5 y 20 minutos y necesita internet.
+Podés seguir usando la computadora mientras tanto." "This installs Lexa on your computer, with voice dictation.
+
+It takes 5 to 20 minutes and needs an internet connection.
+You can keep using the computer in the meantime.")" "$(L Instalar Install)" "$(L Cancelar Cancel)" || exit 0
+
+# ---------------------------------------------------------------- 2. contraseña (una sola vez)
+CLAVE=""
+if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
+  avisar error "$(L "Falta sudo (en Debian instalado con clave de root: su -c 'apt install sudo' y agregate al grupo sudo). Después volvé a abrir el instalador." "sudo is missing (on Debian installed with a root password: su -c 'apt install sudo' and add yourself to the sudo group). Then open the installer again.")"
+  exit 1
+fi
+# -k: no vale la clave recién usada en esta terminal (el ayudante corre en otra y la va a necesitar); solo se
+# saltea si sudo de verdad no pide contraseña.
+if ! sudo -n -k true 2>/dev/null; then
+  for intento in 1 2 3; do
+    t="$(L "Tu contraseña de la computadora" "Your computer password")"
+    [ "$intento" -gt 1 ] && t="$(L "No era esa. Probá de nuevo" "That was not it. Try again")"
+    CLAVE=$(pedir_clave "$t") || exit 0
+    [ -z "$CLAVE" ] && exit 0
+    if printf '%s\n' "$CLAVE" | sudo -S -p '' -v 2>/dev/null; then break; fi
+    CLAVE=""
+  done
+  if [ -z "$CLAVE" ]; then
+    avisar error "$(L "La contraseña no coincidió tres veces. En openSUSE se pide la clave de root. Volvé a abrir el instalador cuando quieras." "The password did not match three times. On openSUSE it asks for the root password. Open the installer again whenever you like.")"
+    exit 1
+  fi
+fi
+# La clave va al ayudante por un archivo privado (solo tu usuario) que se borra al terminar.
+CLAVE_F="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/lexa-clave.XXXXXX")"
+chmod 600 "$CLAVE_F"
+printf '%s' "$CLAVE" >"$CLAVE_F"
+unset CLAVE
+trap 'rm -f "$CLAVE_F"' EXIT
+
+# ---------------------------------------------------------------- 3. trabajo (en una terminal invisible)
+# El ayudante corre cada paso en una pseudo-terminal, contesta "contraseña" con la clave y las preguntas del
+# asistente de hyprwhspr con lo que le sirve a Lexa; lo demás, con la opción por defecto.
+AYUDANTE="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/lexa-ayudante.XXXXXX.py")"
+trap 'rm -f "$CLAVE_F" "$AYUDANTE"' EXIT
+cat >"$AYUDANTE" <<'PY'
+import os, pty, re, select, signal, sys, time
+
+clave = open(sys.argv[1]).read()
+log = open(sys.argv[2], "a", buffering=1)
+cmd = sys.argv[3:]
+# Respuestas por texto de la pregunta (en minúsculas). Lo que no está acá: Enter (la opción por defecto).
+RESPUESTAS = [
+    (r"select backend", "1"),
+    (r"select parakeet", "1"),
+    (r"waybar", "n"),
+    (r"noctalia", "n"),
+    (r"hyprland compositor bindings", "n"),
+    (r"huggingface token|api key|do you have an api key", ""),
+    (r"audio ducking", "n"),
+]
+# Solo el prompt de sudo (sudo clásico "[sudo] password for x:" y sudo-rs "[sudo: authenticate] Password:"); el hijo
+# corre con LC_ALL=C.UTF-8, así que sale en inglés. Otros prompts (git, passphrase) no reciben la clave.
+ES_CLAVE = re.compile(r"^\[sudo[^\]]*\][^\n]*:\s*$", re.I)
+ES_PREGUNTA = re.compile(r"(\[y/n\]|\[[0-9/]+\]|\(y\)|\(n\)|\?\s*[:»]?\s*$|:\s*$)", re.I)
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
+def mostrar(l):
+    try:
+        print("# " + l[:90], flush=True)
+    except BrokenPipeError:   # la ventana de progreso se fue: el trabajo sigue igual
+        pass
+
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "dumb"
+    os.environ["LC_ALL"] = "C.UTF-8"
+    os.environ["LANGUAGE"] = "C"
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    os.execvp(cmd[0], cmd)
+ultima = ""
+quieto = 0.0
+claves = 0
+while True:
+    r, _, _ = select.select([fd], [], [], 0.5)
+    if r:
+        try:
+            datos = os.read(fd, 4096)
+        except OSError:
+            break
+        if not datos:
+            break
+        texto = ANSI.sub("", datos.decode("utf-8", "replace")).replace("\r", "\n")
+        log.write(texto)
+        for linea in texto.split("\n")[:-1]:
+            l = linea.strip()
+            if l and len(l) < 120 and not l.startswith(("Get:", "Des:", "Obj:", "Hit:", "Ign:")):
+                mostrar(l)
+        ultima = (ultima + texto).split("\n")[-1]
+        quieto = time.time()
+        continue
+    if not ultima.strip() or time.time() - quieto < 1.2:
+        continue
+    pregunta = ultima.strip()
+    if ES_CLAVE.search(pregunta):
+        claves += 1
+        if claves > 5:  # la clave no sirve: cortar en vez de trabarse
+            os.kill(pid, 15)
+            break
+        os.write(fd, (clave + "\n").encode())
+        log.write("\n[instalar-lexa] (contraseña enviada)\n")
+    elif ES_PREGUNTA.search(pregunta):
+        resp = ""
+        for patron, r_ in RESPUESTAS:
+            if re.search(patron, pregunta.lower()):
+                resp = r_
+                break
+        os.write(fd, (resp + "\n").encode())
+        log.write(f"\n[instalar-lexa] respondí {resp or 'Enter'!r} a: {pregunta}\n")
+    else:
+        continue
+    ultima = ""
+_, estado = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(estado))
+PY
+
+# El motor del dictado (onnx) sale para un Python un poco después que el Python mismo: con uno demasiado nuevo
+# (Fedora 45 trae 3.15) se usa uno anterior instalado al lado, sin tocar el del sistema. Imprime su ruta, o nada
+# si el del sistema sirve.
+python_dictado() {
+  local menor p v
+  menor="$(python3 -c 'import sys; print(sys.version_info[1])' 2>/dev/null)"
+  [ -n "$menor" ] && [ "$menor" -le 14 ] && return 0
+  p=""; for v in 3.14 3.13 3.12; do command -v "python$v" >/dev/null && { p="python$v"; break; }; done
+  [ -n "$p" ] || p=python3.14
+  # con sus encabezados: el dictado compila un módulo del teclado (evdev) para ese Python
+  if command -v dnf >/dev/null; then
+    python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo dnf install -y "$p" "$p-devel" >/dev/null 2>&1
+  elif command -v apt-get >/dev/null; then
+    python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo apt-get install -y "$p" "$p-venv" "$p-dev" >/dev/null 2>&1
+  elif command -v zypper >/dev/null; then
+    python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo zypper --non-interactive install "${p//./}" "${p//./}-devel" >/dev/null 2>&1
+  fi
+  command -v "$p" || true
+}
+
+# El dictado graba con PortAudio; algunas distros (Fedora Sway) no lo traen y el instalador del dictado no lo pide.
+audio_dictado() {
+  { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q 'libportaudio\.so' && return 0
+  if command -v dnf >/dev/null; then python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo dnf install -y portaudio >/dev/null 2>&1
+  elif command -v apt-get >/dev/null; then python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo apt-get install -y libportaudio2 >/dev/null 2>&1
+  elif command -v zypper >/dev/null; then python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo zypper --non-interactive install libportaudio2 >/dev/null 2>&1
+  elif command -v pacman >/dev/null; then python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo pacman -S --needed --noconfirm portaudio >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# El dictado escribe por /dev/uinput. Si el módulo uinput no está cargado (Fedora Workstation), /dev/uinput es solo
+# un nodo fijo de root: la regla de udev del dictado nunca se aplica (ni al reiniciar) y el texto no aparece.
+# Se carga ahora, queda cargado en cada arranque y se vuelven a aplicar las reglas.
+uinput_dictado() {
+  [ -e /dev/uinput ] && [ -r /dev/uinput ] && [ -w /dev/uinput ] && return 0
+  python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo modprobe uinput >/dev/null 2>&1
+  [ -d /sys/module/uinput ] && ! grep -qsx uinput /etc/modules-load.d/*.conf 2>/dev/null && \
+    python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo sh -c 'echo uinput > /etc/modules-load.d/lexa-uinput.conf' >/dev/null 2>&1
+  python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo udevadm trigger --action=change --sysname-match=uinput >/dev/null 2>&1
+  python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo udevadm settle >/dev/null 2>&1
+  return 0
+}
+
+dictado_listo() {
+  { [ -x "$HOME/.local/share/hyprwhspr/launcher" ] || command -v hyprwhspr >/dev/null 2>&1 || [ -x "$HOME/.local/bin/hyprwhspr" ]; } || return 1
+  [ -f "$HOME/.config/systemd/user/hyprwhspr.service" ] || [ -f /usr/lib/systemd/user/hyprwhspr.service ] \
+    || [ -f /etc/systemd/user/hyprwhspr.service ]
+}
+
+# Arch, Manjaro, EndeavourOS, CachyOS…: el instalador de hyprwhspr no instala ahí ("usá tu gestor de AUR") y el
+# dictado quedaba sin instalar. Se instala desde el AUR con yay o paru; si no hay ninguno, se consigue yay (de los
+# repos si la distro lo trae, si no compilando yay-bin del AUR).
+es_arch() { ( . /etc/os-release 2>/dev/null; [ "${ID:-}" = arch ] || case " ${ID_LIKE:-} " in *" arch "*) true ;; *) false ;; esac ); }
+
+dictado_arch() {
+  local h="" d
+  for d in yay paru; do command -v "$d" >/dev/null && { h=$d; break; }; done
+  if [ -z "$h" ]; then
+    echo "# $(L "Preparando el instalador de AUR…" "Preparing the AUR helper…")"
+    python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo pacman -S --needed --noconfirm base-devel git >/dev/null 2>&1
+    if pacman -Si yay >/dev/null 2>&1; then
+      python3 "$AYUDANTE" "$CLAVE_F" "$LOG" sudo pacman -S --needed --noconfirm yay >/dev/null 2>&1
+    else
+      d="$(mktemp -d)"
+      git clone -q https://aur.archlinux.org/yay-bin.git "$d/yay-bin" >>"$LOG" 2>&1 \
+        && git -C "$d/yay-bin" checkout -q "$YAY_BIN_COMMIT" >>"$LOG" 2>&1 \
+        && (cd "$d/yay-bin" && python3 "$AYUDANTE" "$CLAVE_F" "$LOG" makepkg -si --noconfirm --needed >/dev/null 2>&1)
+      rm -rf "$d"
+    fi
+    command -v yay >/dev/null && h=yay
+  fi
+  case "$h" in
+    yay) python3 "$AYUDANTE" "$CLAVE_F" "$LOG" yay -S --needed --noconfirm --answerdiff None --answerclean None --removemake hyprwhspr ;;
+    paru) python3 "$AYUDANTE" "$CLAVE_F" "$LOG" paru -S --needed --noconfirm --skipreview hyprwhspr ;;
+    *) echo "[instalar-lexa] no pude conseguir yay ni paru para instalar el dictado del AUR" >>"$LOG"; return 1 ;;
+  esac
+}
+
+trabajo() {
+  set -o pipefail
+  echo "# $(L "Bajando Lexa…" "Downloading Lexa…")"; echo 5
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL "$FUENTE_TAR" -o "$tmp/lexa.tar.gz" >>"$LOG" 2>&1; then
+    echo "# ERROR:descarga"; return 10
+  fi
+  mkdir -p "$tmp/x" && tar xzf "$tmp/lexa.tar.gz" -C "$tmp/x" >>"$LOG" 2>&1 || { echo "# ERROR:descarga"; return 10; }
+  raiz="$(dirname "$(find "$tmp/x" -maxdepth 2 -name install.sh -print -quit)")"
+  [ -f "$raiz/install.sh" ] || { echo "# ERROR:descarga"; return 10; }
+  rm -rf "$FUENTE.nueva" && mv "$raiz" "$FUENTE.nueva" && rm -rf "$FUENTE.vieja"
+  [ -d "$FUENTE" ] && mv "$FUENTE" "$FUENTE.vieja"
+  mv "$FUENTE.nueva" "$FUENTE" && rm -rf "$FUENTE.vieja" "$tmp"
+  echo 15
+
+  # Saltear hyprwhspr solo si quedó instalado del todo (con su servicio): una instalación cortada a mitad
+  # deja el launcher sin servicio y hay que terminarla.
+  if [ -z "${LEXA_SIN_DICTADO:-}" ] && { ! dictado_listo || [ ! -f "$HOME/.config/hyprwhspr/config.json" ]; }; then
+    echo "# $(L "Instalando el dictado por voz (es lo que más tarda)…" "Installing voice dictation (this is the slow part)…")"
+    hwpy=()
+    if es_arch; then
+      dictado_arch || { sleep 5; dictado_arch; } || { echo "# ERROR:dictado"; return 20; }
+    else
+      curl -fsSL "$HW_INSTALL" -o "$DATA/hyprwhspr-install.sh" >>"$LOG" 2>&1 || { echo "# ERROR:dictado"; return 20; }
+      py="$(python_dictado)"; [ -n "$py" ] && hwpy=(--python "$py")
+      audio_dictado
+      # una descarga cortada (internet que se cae un momento) no debería arruinar todo: un reintento
+      python3 "$AYUDANTE" "$CLAVE_F" "$LOG" bash "$DATA/hyprwhspr-install.sh" "${hwpy[@]}" \
+        || { echo "# $(L "Reintentando el dictado…" "Retrying dictation…")"; sleep 5; python3 "$AYUDANTE" "$CLAVE_F" "$LOG" bash "$DATA/hyprwhspr-install.sh" "${hwpy[@]}"; } \
+        || { echo "# ERROR:dictado"; return 20; }
+    fi
+    # el paquete del AUR trae el servicio pero no el modelo ni la configuración: eso lo hace el setup
+    if ! dictado_listo || [ ! -f "$HOME/.config/hyprwhspr/config.json" ]; then   # "Already installed and healthy" no rehace el setup cortado: se lo pido aparte
+      hw="$HOME/.local/share/hyprwhspr/launcher"; [ -x "$hw" ] || hw="$(command -v hyprwhspr || echo "$HOME/.local/bin/hyprwhspr")"
+      echo "# $(L "Terminando de configurar el dictado…" "Finishing the dictation setup…")"
+      python3 "$AYUDANTE" "$CLAVE_F" "$LOG" "$hw" setup "${hwpy[@]}" || { echo "# ERROR:dictado"; return 20; }
+    fi
+  fi
+  [ -z "${LEXA_SIN_DICTADO:-}" ] && uinput_dictado
+  echo 60
+
+  echo "# $(L "Instalando Lexa…" "Installing Lexa…")"
+  cd "$FUENTE" || return 30
+  LEXA_NO_INTERACTIVO=1 python3 "$AYUDANTE" "$CLAVE_F" "$LOG" ./install.sh --si-atajos || { echo "# ERROR:lexa"; return 30; }
+  # Si faltó GTK4/libadwaita la app no abre: mejor avisarlo acá que decir «¡Listo!» y que no pase nada.
+  python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); from gi.repository import Gtk, Adw' >>"$LOG" 2>&1 \
+    || { echo "[instalar-lexa] falta GTK4/libadwaita para Python: la app no va a abrir" >>"$LOG"; echo "# ERROR:lexa"; return 30; }
+  echo 95
+  echo "# $(L "Revisando que todo ande…" "Checking that everything works…")"
+  "$HOME/.local/bin/lexa" doctor >>"$LOG" 2>&1 || true
+  echo 100
+}
+
+echo "=== instalar-lexa $(date -Is) ===" >>"$LOG"
+ERR_F="$(mktemp)"
+if [ "$UI" = zenity ]; then
+  # Por si igual se cae la ventana de progreso: se vuelve a abrir y la instalación sigue; si se cae demasiadas
+  # veces, el resto se descarta sin cortar el trabajo (el resultado sale al final).
+  progreso() {
+    local i=0 z t; t="$(L "Empezando…" "Starting…")"
+    while [ $i -lt 5 ]; do
+      zenity --progress --title="$(L "Instalando Lexa" "Installing Lexa")" --width=480 --text="$t" --percentage=0 --auto-close --no-cancel 2>/dev/null
+      z=$?
+      [ $z -lt 128 ] && break
+      echo "[instalar-lexa] la ventana de progreso se cerró sola ($z); la abro de nuevo" >>"$LOG"
+      i=$((i + 1)); t="$(L "Sigo instalando…" "Still installing…")"
+    done
+    cat >/dev/null
+  }
+  trabajo 2>>"$LOG" | tee -a "$LOG" | tee "$ERR_F" | progreso
+  rc=${PIPESTATUS[0]}
+elif [ "$UI" = kdialog ]; then
+  # Kubuntu 26.04 / Plasma 6 trae qdbus6 (y qdbus solo en /usr/lib/qt6/bin); Fedora, qdbus-qt6 (y /usr/lib64/qt6/bin):
+  # sin él la barra no avanza ni se cierra
+  QDBUS=""
+  for q in qdbus6 qdbus-qt6 qdbus /usr/lib/qt6/bin/qdbus /usr/lib64/qt6/bin/qdbus; do
+    QDBUS=$(type -P "$q") && break
+  done
+  qdbus() { [ -n "$QDBUS" ] && "$QDBUS" "$@"; }
+  ref=$(kdialog --title "Lexa" --progressbar "$(L "Instalando Lexa…" "Installing Lexa…")" 100 2>/dev/null)
+  trabajo 2>>"$LOG" | tee -a "$LOG" | tee "$ERR_F" | while IFS= read -r l; do
+    case "$l" in
+      "# "*) qdbus ${ref} setLabelText "${l#\# }" >/dev/null 2>&1 ;;
+      [0-9]*) qdbus ${ref} Set "" value "$l" >/dev/null 2>&1 ;;
+    esac
+  done
+  rc=${PIPESTATUS[0]}
+  qdbus ${ref} close >/dev/null 2>&1 || pkill -f "kdialog_progress_helper --progressbar" 2>/dev/null
+else
+  trabajo 2>>"$LOG" | tee -a "$LOG" | tee "$ERR_F" | grep --line-buffered '^# ' | sed -u 's/^# /  · /'
+  rc=${PIPESTATUS[0]}
+fi
+# La contraseña no se queda en disco mientras el diálogo final espera el clic (el trap queda por si se corta antes).
+rm -f "$CLAVE_F" "$AYUDANTE"
+
+if [ "$rc" -ne 0 ]; then
+  case "$(grep -o 'ERROR:[a-z]*' "$ERR_F" | tail -1)" in
+    ERROR:descarga) m="$(L "No pude bajar Lexa. Revisá que haya internet y probá de nuevo." "Could not download Lexa. Check your internet connection and try again.")" ;;
+    ERROR:dictado) m="$(L "Lexa no pudo instalar el dictado por voz. Probá de nuevo; si vuelve a pasar, mandá este archivo a quien te pasó Lexa:" "Lexa could not install voice dictation. Try again; if it happens again, open an issue on GitHub and attach this file:")
+$LOG" ;;
+    *) m="$(L "Algo salió mal instalando Lexa. Probá de nuevo; si vuelve a pasar, mandá este archivo a quien te pasó Lexa:" "Something went wrong installing Lexa. Try again; if it happens again, open an issue on GitHub and attach this file:")
+$LOG" ;;
+  esac
+  rm -f "$ERR_F"
+  avisar error "$m"
+  exit 1
+fi
+rm -f "$ERR_F"
+
+# F12 = hablarle a Lexa (órdenes). El dictado es otro atajo, Super+Alt+D: en GNOME lo pone hyprwhspr y en
+# Cinnamon, XFCE, MATE, Budgie, Sway, COSMIC y KDE lo pone Lexa; en el resto depende del escritorio y lo explica la guía de la app.
+dictar=""
+case "$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')" in
+  *cinnamon*|*gnome*|*ubuntu*|*xfce*|*mate*|*budgie*|*sway*|*cosmic*|*kde*|*plasma*)
+    dictar="
+$(L "Para escribir con la voz (dictar): apretá la tecla Windows + Alt + D, hablá, y apretá lo mismo para terminar. El texto aparece donde está el cursor." "To type with your voice (dictation): press the Windows key + Alt + D, speak, and press the same keys to finish. The text appears where the cursor is.")" ;;
+esac
+fin="$(L "¡Listo! Lexa ya está instalada.
+
+Para pedirle algo a Lexa: apretá F12 y hablá (por ejemplo «qué hora es»). Volvé a apretar F12 cuando termines." "Done! Lexa is installed.
+
+To ask Lexa something: press F12 and speak (for example \"what time is it\"). Press F12 again when you finish.")$dictar
+$(L "La encontrás en el menú de aplicaciones como «Lexa Agent»." "You will find it in the applications menu as \"Lexa Agent\".")"
+# Si hyprwhspr sumó grupos nuevos (input, audio), recién andan después de volver a entrar.
+if [ -n "$(id -nG "$(id -un)" 2>/dev/null | tr ' ' '\n' | sort)" ] && \
+   [ "$(id -nG "$(id -un)" | tr ' ' '\n' | sort | tr '\n' ' ')" != "$(id -nG | tr ' ' '\n' | sort | tr '\n' ' ')" ]; then
+  fin="$fin
+
+$(L "Importante: para que el dictado funcione, cerrá la sesión y volvé a entrar (o reiniciá la computadora)." "Important: for dictation to work, log out and log back in (or restart the computer).")"
+fi
+avisar info "$fin"
+[ -z "${LEXA_SIN_ABRIR:-}" ] && (setsid "$HOME/.local/bin/flow-lexa" >/dev/null 2>&1 &)
+exit 0

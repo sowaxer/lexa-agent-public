@@ -1,0 +1,67 @@
+{
+ "reglas": [
+  {
+   "nombre": "primer botón relleno claro (730,231)",
+   "xy": [
+    730,
+    231
+   ],
+   "rgb": [
+    42,
+    42,
+    44
+   ],
+   "tol": 24
+  },
+  {
+   "nombre": "segundo botón con relleno suave (838,231) != vidrio",
+   "xy": [
+    838,
+    231
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 3
+  },
+  {
+   "nombre": "entre botones (825,231) vidrio",
+   "xy": [
+    825,
+    231
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 3
+  },
+  {
+   "nombre": "título [700,130,1290,165]",
+   "caja": [
+    700,
+    130,
+    1290,
+    165
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "(700,256) vidrio dentro del panel de 203 (barra 14 px más baja)",
+   "xy": [
+    700,
+    256
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  }
+ ]
+}

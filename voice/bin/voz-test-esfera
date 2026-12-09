@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+# Pruebas de voz-esfera sin ventana: estados, píldora arriba al centro, halo de "listo sin ver". Sin GTK ni pantalla.
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+l = importlib.machinery.SourceFileLoader("voz_esfera", os.path.join(BIN, "voz-esfera"))
+sp = importlib.util.spec_from_loader(l.name, l)
+e = importlib.util.module_from_spec(sp)
+l.exec_module(e)
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+for est in ("reposo", "escuchando", "pensando", "hablando", "dictando"):
+    prueba(f"estado {est} sigue valiendo", e.normalizar_estado(est) == est)
+prueba("estado listo vale", e.normalizar_estado(" LISTO ") == "listo")
+for raro in ("", None, "xyz", "listos", 5):
+    prueba(f"desconocido {raro!r} -> reposo", e.normalizar_estado(raro) == "reposo")
+prueba("ESTADOS: los 5 + listo", e.ESTADOS[:5] == ("reposo", "escuchando", "pensando", "hablando", "dictando") and e.ESTADOS[5:] == ("listo",))
+prueba("listo se dibuja como reposo", e.estado_visible("listo") == "reposo")
+
+with __import__("tempfile").TemporaryDirectory() as d:
+    p = os.path.join(d, "estado")
+    open(p, "w").write("listo\n")
+    prueba("archivo con listo", e.leer_estado_archivo(p) == "listo")
+    open(p, "w").write("basura\n")
+    prueba("archivo con basura -> reposo", e.leer_estado_archivo(p) == "reposo")
+
+prueba("posicion_default: arriba al centro", e.posicion_default(1920, 1080, 168, 192) == (876, e.MARGEN_ARRIBA_PANTALLA))
+
+# halo "listo sin ver"
+h = e.halo_listo
+prueba("halo: sin inicio, apagado", h(None, 5) == 0.0)
+prueba("halo: entra suave", 0 < h(0, 0.2) < 1 and h(0, 1.0) == 1.0)
+prueba("halo: se apaga solo tras ~8 s", h(0, e.LISTO_S - 0.1) < 1.0 and h(0, e.LISTO_S + 0.1) == 0.0)
+prueba("halo: el mouse lo apaga despacio", 0 < h(0, 3.5, 3.0) < 1 and h(0, 4.2, 3.0) == 0.0)
+
+# modos
+prueba("F12 escuchando: se queda en la píldora", not e.modo_tarjeta("escuchando", True))
+prueba("charla escuchando: crece", e.modo_tarjeta("escuchando", False))
+prueba("pensando y hablando: crece", e.modo_tarjeta("pensando", False) and e.modo_tarjeta("hablando", False))
+prueba("reposo y listo: píldora", not e.modo_tarjeta("reposo", False) and not e.modo_tarjeta("listo", False))
+r = e.rect_pildora(e.ANCHO)
+prueba("píldora chica y centrada", r[2] < e.ANCHO and abs(r[0] * 2 + r[2] - e.ANCHO) < 1e-6)
+
+# paleta: nada chillón (lavanda y grises)
+prueba("paleta lavanda #CDBEFA", tuple(round(c * 255) for c in e.LAVANDA_OSCURO) == (0xCD, 0xBE, 0xFA))
+prueba("paleta lavanda claro #2A2145", tuple(round(c * 255) for c in e.LAVANDA_CLARO) == (0x2A, 0x21, 0x45))
+
+# dibujo sin ventana, si hay cairo
+try:
+    import cairo
+    for est, vis, alto in (("reposo", {"cre": 0}, 58), ("reposo", {"cre": 0, "charla": "on"}, 58),
+                           ("reposo", {"cre": 0, "charla": "pausa"}, 58), ("reposo", {"cre": 0, "halo": 1.0}, 58),
+                           ("escuchando", {"cre": 0, "lab": 1, "etiqueta": "escuchando"}, 58),
+                           ("hablando", {"cre": 0.5}, e.ALTO), ("hablando", {"cre": 1}, e.ALTO)):
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, e.ANCHO, alto)
+        e.dibujar_frame(cairo.Context(s), e.ANCHO, alto, cairo, 1.0, est, None, vis)
+    prueba("dibuja píldora/tarjeta sin error", True)
+except ImportError:
+    print("(sin cairo: se salta el dibujo)")
+except Exception as ex:  # noqa: BLE001
+    prueba(f"dibuja píldora/tarjeta sin error ({ex})", False)
+
+out = subprocess.run([sys.executable, os.path.join(BIN, "voz-esfera"), "--prueba"], capture_output=True, text=True)
+try:
+    j = json.loads(out.stdout)
+    prueba("--prueba devuelve JSON con listo", "listo" in j["estados"])
+except ValueError:
+    prueba("--prueba devuelve JSON", False)
+
+# VOZ_ESFERA_CLIC: sin shell, con argumentos, y los metacaracteres no se interpretan.
+with __import__("tempfile").TemporaryDirectory() as d:
+    marca, inyec = os.path.join(d, "marca"), os.path.join(d, "inyectado")
+    script = os.path.join(d, "clic.sh")
+    open(script, "w").write('#!/bin/sh\necho "$@" > "%s"\n' % marca)
+    os.chmod(script, 0o755)
+    llamadas = []
+    real = e.subprocess.Popen
+    e.subprocess.Popen = lambda cmd, **kw: llamadas.append((cmd, kw)) or (real(cmd, **kw) if cmd[0] == script else None)
+    try:
+        os.environ["VOZ_ESFERA_CLIC"] = script + " --f12 'dos palabras'"
+        e.ejecutar_clic()
+        os.environ["VOZ_ESFERA_CLIC"] = "true; touch " + inyec
+        e.ejecutar_clic()
+        os.environ["VOZ_ESFERA_CLIC"] = 'comillas "sin cerrar'
+        e.ejecutar_clic()  # no revienta: cae al comando por defecto
+    finally:
+        e.subprocess.Popen = real
+        os.environ.pop("VOZ_ESFERA_CLIC", None)
+    import time as _t
+    _t.sleep(0.5)
+    prueba("clic: lista de argv, sin shell", llamadas[0][0] == [script, "--f12", "dos palabras"] and not llamadas[0][1].get("shell"))
+    prueba("clic: el comando recibe sus argumentos", open(marca).read().strip() == "--f12 dos palabras")
+    prueba("clic: ';' no se interpreta como shell", not os.path.exists(inyec))
+    prueba("clic: comillas rotas -> comando por defecto", llamadas[2][0] == e.shlex.split(e.CLIC_DEFAULT))
+
+print(f"esfera {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

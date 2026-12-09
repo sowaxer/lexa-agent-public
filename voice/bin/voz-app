@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Abre una app instalada por su nombre (los .desktop del sistema), 0 tokens.
+
+  voz-app abrir [--en] NOMBRE    "abrí Firefox": busca por nombre, nombre genérico, palabras clave o ejecutable
+  voz-app navegador [--en]       el navegador por defecto del sistema (xdg-settings)
+  voz-app terminal [--en]        la terminal: $TERMINAL, xdg-terminal-exec o la primera terminal instalada
+
+Si no la encuentra dice "No encontré «X» instalada" (voz-hablar + stdout). --en responde en inglés.
+Se lanza con gtk-launch (o gio launch). Pruebas: VOZ_APP_PRUEBA=1 no habla ni lanza, solo escribe qué haría;
+XDG_DATA_DIRS / XDG_DATA_HOME apuntan a los .desktop falsos.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+import voz_apps
+
+
+def decir(msg):
+    print(msg)
+    if os.environ.get("VOZ_APP_PRUEBA") == "1":
+        return
+    hablar = shutil.which("voz-hablar") or os.path.join(BIN, "voz-hablar")
+    try:
+        subprocess.Popen([hablar, msg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def lanzar(id_):
+    if os.environ.get("VOZ_APP_PRUEBA") == "1":
+        print(f"lanzo {id_}")
+        return True
+    return voz_apps.lanzar(id_)
+
+
+def main(argv):
+    en = "--en" in argv
+    args = [a for a in argv if a != "--en"]
+    if not args or args[0] not in ("abrir", "navegador", "terminal"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    q = " ".join(args[1:]).strip()
+    if args[0] == "navegador" or voz_apps.es_navegador(q):
+        id_ = voz_apps.navegador_id()
+        if id_ and lanzar(id_):
+            return 0
+        brow = (os.environ.get("BROWSER") or "").split(":")[0].strip()
+        if brow and shutil.which(brow.split()[0]) and os.environ.get("VOZ_APP_PRUEBA") != "1":
+            subprocess.Popen(brow.split(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return 0
+        decir("I couldn't find a default browser." if en else "No encontré un navegador por defecto.")
+        return 1
+    if args[0] == "terminal" or q in ("terminal", "una terminal", "la terminal", "consola", "una consola"):
+        if os.environ.get("VOZ_APP_PRUEBA") != "1":
+            for cmd in ([os.environ["TERMINAL"].split()] if os.environ.get("TERMINAL") else []) + [["xdg-terminal-exec"]]:
+                if shutil.which(cmd[0]):
+                    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                    return 0
+        q = "terminal"
+    app = voz_apps.buscar(q)
+    if app and lanzar(app["id"]):
+        return 0
+    decir(f"I couldn't find «{q}» installed." if en else f"No encontré «{q}» instalada.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

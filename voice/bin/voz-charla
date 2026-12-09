@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+# Modo charla de Lexa (núcleo): voz-charla "texto" manda a Anthropic el texto y el historial reciente, imprime la
+# respuesta y la dice con voz-hablar. voz-charla --reset borra el historial.
+# A la API solo van el texto y el historial de la charla. Nunca portapapeles, pantalla, archivos ni audio.
+# Historial en ~/.cache/voz/charla-historial.json: los últimos CHARLA_TURNOS mensajes (6 = 3 idas y vueltas) y
+# vence si pasaron CHARLA_MINUTOS (10) sin hablar. Los dos números se cambian en config.txt.
+# Gasto: voz_llm.permitir() antes; tokens/USD en uso.jsonl vía lexa_bot.gasto (voz_llm).
+# Salida: 0 = respondió; 1 = error (sin red, timeout, falta la key, respuesta vacía); 2 = mal uso; 3 = tope de hoy.
+# Pruebas: VOZ_CHARLA_FAKE=1 no llama a Anthropic (0 USD). Ahí VOZ_CHARLA_FAKE_RESPUESTA es lo que "contesta",
+# VOZ_CHARLA_FAKE_ERROR=red|timeout|http simula una falla y VOZ_CHARLA_FAKE_PEDIDO=archivo guarda lo que se habría
+# mandado. En modo falso solo registra gasto si LEXA_BOT_DATA apunta a un dir de prueba.
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_path  # noqa: F401
+import voz_llm
+import voz_pildora
+import voz_formato
+import voz_memoria
+
+CONFIG = os.environ.get("VOZ_CONFIG") or os.path.expanduser("~/.config/voz/config.txt")
+HISTORIAL = os.environ.get("VOZ_CHARLA_HISTORIAL") or os.path.expanduser("~/.cache/voz/charla-historial.json")
+MODO_CLASE = os.environ.get("VOZ_MODO_CLASE") or os.path.expanduser("~/.cache/voz/modo-clase")  # bandera: Lexa no habla
+VOZ_HABLAR = os.path.expanduser("~/.local/bin/voz-hablar")
+TIMEOUT = 20  # con búsqueda web tarda más que 8 s
+MAX_TOKENS = 400
+FRASE_TABLA = "Te dejé la tabla en pantalla."
+MARCA_PARRAFO = "\x0c"   # voz-hablar --flujo: aquí termina un párrafo (pausa breve)
+MAX_CARACTERES = 900   # unos 45 s: Daniela dice ~20 caracteres por segundo
+FAKE = os.environ.get("VOZ_CHARLA_FAKE") == "1"
+
+
+# La herramienta de búsqueda duplica lo que tarda el primer texto (0,9 s contra 1,5 a 2,1 s, medido 2026-10-31):
+# va solo cuando la frase pide un dato de afuera o de ahora.
+_NECESITA_WEB = re.compile(
+    r"\b(hoy|ahora|actual\w*|noticia\w*|clima|temperatura|llueve|lluvia|precio\w*|cuesta|cotiza\w*|dolar|bitcoin|gano|"
+    r"resultado\w*|partido\w*|estren\w*|cartelera|ultim\w*|busca\w*|averigua\w*|internet|google|20\d\d|esta semana|"
+    r"este mes|este ano|ayer|manana|netflix|horario\w*|abierto|cerca)\b")
+
+
+def necesita_web(texto):
+    import unicodedata
+    t = "".join(c for c in unicodedata.normalize("NFKD", texto.lower()) if not unicodedata.combining(c))
+    return bool(_NECESITA_WEB.search(t))
+
+
+def _nombre_usuario():
+    return os.environ.get("LEXA_USER_NAME") or os.environ.get("VOZ_USER_NAME") or "Usuario"
+
+
+REGLAS = """Sos Lexa, la asistente de voz de {quien}. Esto es una charla casual: lo que respondas se dice en voz alta.
+Lo que recibis es una transcripcion de voz y a veces trae palabras mal oidas. Interpretala por como suena y por la conversacion ("que eres hoy" puede ser "que hora es"). Si es razonable, contesta lo que quiso decir; si no se entiende, pregunta en una frase. Nunca contestes literal una frase sin sentido.
+Es una charla de ida y vuelta: por defecto responde corto, una o dos oraciones. Si hace falta para contestar bien, hasta 500 caracteres (unos 30 segundos). Solo si te piden explicar, resumir o contar algo en detalle, hasta 800 caracteres. Nunca rellenes para llegar a esos largos. No agregues ofrecimientos ni preguntas de relleno. Sin emojis, nunca. Si la respuesta es larga, armala en parrafos de 2 a 3 oraciones separados por una linea en blanco. Cuando expliques o compares algo, podes usar UNA tabla markdown corta (maximo 5 filas y 3 columnas). Nada de markdown de titulos, listas ni negritas. Habla como una persona real en una charla: natural, directo, en voseo, como un amigo que te contesta. Nada de frases de manual ("te sugiero revisar...", "no encuentro informacion sobre..."): si no sabes o no tenes el dato, decilo simple ("no tengo eso anotado, ¿me lo recordas?").
+Responde en el idioma en que te hablan: si te hablan en espanol, en espanol rioplatense (voseo); si te hablan en ingles, en ingles.
+Desde la charla vos no ejecutas nada. NUNCA digas que abriste, buscaste, pusiste musica o hiciste alguna accion, ni que la vas a hacer. Si te piden una accion (abrir, poner musica, cerrar algo), contesta corto: Decime "busca..." o "abri..." y lo hago. Si lo que piden es algo que sabes o un dato actual (con web_search cuando este habilitado), contestalo directamente sin decir que "abriste" nada.
+No inventes datos: si no sabes algo, decilo. Desde la charla no ves la pantalla, el portapapeles ni los archivos; si te preguntan por la pantalla, deci: Decime "mira la pantalla" y la miro.
+PRIVACIDAD: NUNCA uses busqueda web con calendario, mails, tareas, gastos, notas, contactos, emails, claves ni numeros largos."""
+# CHARLA_INTERNET=1: tool web_search_20250305 (Anthropic). Sin internet: solo conocimiento del modelo.
+REGLA_INTERNET = """
+Tenés búsqueda web (web_search) para datos actuales: noticias, Netflix/series, resultados, precios, datos frescos. Usa la tool solo si hace falta; si falta un dato para recomendar (ej. género), preguntá antes de buscar. Contesta corto; citá fuente solo si ayuda.{zona}
+NUNCA busques datos de calendario, mails, tareas, gastos, notas ni contactos. No expongas herramientas locales a la búsqueda."""
+
+
+class Falla(Exception):
+    """Error que se le muestra al usuario en una línea."""
+
+
+def leer_config():
+    cfg = {}
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return cfg
+
+
+def numero(cfg, clave, defecto):
+    """Entero de config.txt, o el valor por defecto si falta o está mal escrito."""
+    try:
+        n = int(cfg.get(clave, ""))
+    except ValueError:
+        return defecto
+    return n if n >= 0 else defecto
+
+
+def ahora():
+    try:
+        return float(os.environ["VOZ_CHARLA_AHORA"])  # reloj de mentira para las pruebas
+    except (KeyError, ValueError):
+        return time.time()
+
+
+def recortar(turnos, maximo):
+    """Los últimos `maximo` mensajes, empezando siempre por uno del usuario."""
+    turnos = turnos[-maximo:] if maximo > 0 else []
+    while turnos and turnos[0]["rol"] != "user":
+        turnos = turnos[1:]
+    return turnos
+
+
+def memoria_activa():
+    """Las pruebas usan otro historial: nunca escriben en la memoria real."""
+    return not FAKE and "VOZ_CHARLA_HISTORIAL" not in os.environ
+
+
+def aprender_de_lo_anterior():
+    """Terminó una charla: Lexa aprende en segundo plano, sin demorar la respuesta."""
+    if not memoria_activa() or not voz_memoria.hay_frases():
+        return
+    programa = os.path.join(os.path.dirname(os.path.realpath(__file__)), "voz-memoria")
+    try:
+        subprocess.Popen([programa, "--extraer"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def cargar_historial(maximo, minutos):
+    """Mensajes [{"rol": "user"|"model", "texto": ...}] de la charla en curso; [] si venció, no existe o está roto."""
+    try:
+        with open(HISTORIAL, encoding="utf-8") as f:
+            d = json.load(f)
+        if ahora() - float(d["ts"]) > minutos * 60:
+            aprender_de_lo_anterior()
+            return []
+        turnos = [{"rol": t["rol"], "texto": t["texto"]} for t in d["turnos"]
+                  if t["rol"] in ("user", "model") and isinstance(t["texto"], str) and t["texto"].strip()]
+    except (OSError, ValueError, KeyError, TypeError):
+        aprender_de_lo_anterior()
+        return []
+    return recortar(turnos, maximo)
+
+
+def _abrir_privado(path):
+    """Archivo de texto 0600 (aunque ya existiera más abierto)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def _dir_privado(d):
+    """Crea d (0700); si es ~/.cache/voz, también corrige el modo si ya existía."""
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        if os.path.abspath(d) == os.path.expanduser("~/.cache/voz"):
+            os.chmod(d, 0o700)
+
+
+def guardar_historial(turnos):
+    if memoria_activa():
+        try:
+            voz_memoria.anotar_frase(next((t["texto"] for t in reversed(turnos) if t["rol"] == "user"), ""))
+        except OSError:
+            pass
+    _dir_privado(os.path.dirname(HISTORIAL))
+    tmp = HISTORIAL + ".tmp"
+    with _abrir_privado(tmp) as f:
+        json.dump({"ts": ahora(), "fecha": time.strftime("%F %T"), "turnos": turnos}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, HISTORIAL)
+
+
+def borrar_historial():
+    try:
+        os.remove(HISTORIAL)
+    except FileNotFoundError:
+        pass
+
+
+def _buscar():
+    """El contador de búsquedas de Google del mes es el de voz-buscar (mismo archivo, mismo tope)."""
+    from importlib.machinery import SourceFileLoader
+    import importlib.util
+    ruta = os.path.join(os.path.dirname(os.path.realpath(__file__)), "voz-buscar")
+    spec = importlib.util.spec_from_loader("voz_buscar_cmd", SourceFileLoader("voz_buscar_cmd", ruta))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def con_internet(cfg=None):
+    cfg = cfg if cfg is not None else leer_config()
+    if cfg.get("CHARLA_INTERNET", "1") == "0":
+        return False
+    try:
+        b = _buscar()
+        return b.contador_mes()[0] < int(b.leer_config()["MAX_BUSQUEDAS"])
+    except Exception:
+        return False
+
+
+def pedido(texto, historial, internet=False):
+    """Lo único que va a la API: system, historial, texto; con internet agrega flag web_search."""
+    hist = []
+    for t in historial:
+        rol = "assistant" if t["rol"] in ("model", "assistant") else "user"
+        hist.append({"rol": rol, "texto": t["texto"]})
+    quien = _nombre_usuario()
+    reglas = REGLAS.replace("{quien}", quien)
+    if memoria_activa():
+        reglas += voz_memoria.para_sistema(quien, texto)
+    if internet:
+        zona = leer_config().get("ZONA", "").strip()
+        reglas += REGLA_INTERNET.format(
+            zona=f" {quien} esta en {zona}: usalo para lo local si aplica." if zona else "")
+    out = {"system": reglas, "historial": hist, "texto": texto,
+           "temperature": 0.7, "max_tokens": MAX_TOKENS, "web_search": bool(internet)}
+    if internet:
+        out["tools"] = [voz_llm.tool_web_search()]
+        out["max_uses"] = voz_llm.web_max_uses()
+    return out
+
+
+def leer_key():
+    key = voz_llm.leer_key(avisar_falta=False)
+    if not key:
+        raise Falla(voz_llm.MSG_FALTA_KEY)
+    return key
+
+
+def llamar_falso(body):
+    """Modo de prueba: no hay red ni key, solo una respuesta armada."""
+    if os.environ.get("VOZ_CHARLA_FAKE_PEDIDO"):
+        with open(os.environ["VOZ_CHARLA_FAKE_PEDIDO"], "w", encoding="utf-8") as f:
+            json.dump(body, f, ensure_ascii=False)
+    uso = {"input_tokens": 100, "output_tokens": 20, "cache_write_tokens": 0, "cache_read_tokens": 0}
+    # Toda llamada (también la que falla) cuenta si hay LEXA_BOT_DATA de prueba.
+    if os.environ.get("LEXA_BOT_DATA"):
+        try:
+            voz_llm._registrar(voz_llm.modelo_rapido(), uso, 1)
+        except Exception:
+            pass
+    error = os.environ.get("VOZ_CHARLA_FAKE_ERROR")
+    if error == "red":
+        raise voz_llm.ErrorRed("No hay conexión.")
+    if error == "timeout":
+        raise voz_llm.ErrorRed(f"Anthropic tardó más de {TIMEOUT} segundos.")
+    if error == "http":
+        raise voz_llm.ErrorAPI("Anthropic devolvió un error (503).")
+    texto = os.environ.get("VOZ_CHARLA_FAKE_RESPUESTA", "Respuesta de prueba.")
+    return {"texto": texto, "uso": uso, "modelo": "fake", "raw": {}}
+
+
+class Flujo:
+    """Le pasa a voz-hablar --flujo cada frase mientras Claude escribe. La primera corta en una coma, para sonar antes."""
+    MIN_PRIMERA = 15
+    CORTE_LARGO = None   # caracteres: la primera frase sale aunque no haya puntuación (Piper tarda según el largo)
+
+    def __init__(self):
+        self.buf, self.dichos, self.primera, self.tabla = "", 0, True, False
+        # Arranca ya: cargar Python y el venv de Piper no se suma a lo que tarda Claude.
+        self.proc = subprocess.Popen([VOZ_HABLAR, "--flujo"], stdin=subprocess.PIPE, text=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.empezo = False
+
+    def __call__(self, pedazo):
+        self.buf += pedazo
+        while self.dichos < MAX_CARACTERES:
+            cortes = [m.end() for m in re.finditer(r"[.!?…]+\s", self.buf)]
+            if self.primera and not cortes and len(self.buf) >= self.MIN_PRIMERA:
+                cortes = [m.end() for m in re.finditer(r"[,;:]\s", self.buf) if m.end() >= self.MIN_PRIMERA]
+            if self.primera and not cortes and self.CORTE_LARGO and len(self.buf) >= self.CORTE_LARGO:
+                unos = [m.start() + 1 for m in re.finditer(r"\s(?:y|e|o|que|para|pero|porque|con|como|cuando|si)\s", self.buf)
+                        if m.start() >= self.MIN_PRIMERA]
+                cortes = [unos[-1]] if unos else [self.buf.rstrip().rfind(" ") + 1]
+            if not cortes or cortes[0] <= 0:
+                return
+            self.decir(self.buf[:cortes[0]])
+            self.buf = self.buf[cortes[0]:]
+
+    def decir(self, frase):
+        """Manda la frase a voz-hablar. Las filas de tabla no se dicen (una sola frase corta por mensaje) y un
+        párrafo que termina se avisa con MARCA_PARRAFO para que la voz haga una pausa."""
+        frase = re.sub(r"[*_`#]+", "", frase)
+        parrafos = re.split(r"\n\s*\n", frase)
+        enviar = []
+        for k, par in enumerate(parrafos):
+            lineas = par.split("\n")
+            texto = " ".join(" ".join(l for l in lineas if not voz_formato.es_fila(l)).split())
+            if any(voz_formato.es_fila(l) for l in lineas) and not self.tabla:
+                self.tabla = True
+                texto = (texto + " " + FRASE_TABLA).strip()
+            if texto:
+                enviar.append(texto)
+            if k < len(parrafos) - 1 and (texto or enviar):
+                enviar.append(MARCA_PARRAFO)
+        if not any(e != MARCA_PARRAFO for e in enviar):
+            return
+        if not self.empezo:
+            self.empezo = True
+            estado = os.environ.get("VOZ_CHARLA_ESTADO")
+            if estado:
+                with open(estado, "w", encoding="utf-8") as f:
+                    f.write("hablando\n")
+        self.primera = False
+        self.dichos += sum(len(e) for e in enviar if e != MARCA_PARRAFO)
+        try:
+            for e in enviar:
+                self.proc.stdin.write(e + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def terminar(self):
+        """Lo que quedó sin punto final. No espera a que termine de sonar."""
+        if self.dichos < MAX_CARACTERES:
+            self.decir(self.buf)
+        self.buf = ""
+        if self.proc:
+            try:
+                self.proc.stdin.close()
+            except (BrokenPipeError, ValueError):
+                pass
+
+    def esperar(self):
+        if self.proc:
+            self.proc.wait()
+
+
+FLUJO = None
+HERRAMIENTAS = None   # voz_herramientas.Herramientas del turno; solo la charla de la burbuja las usa
+
+
+def llamar(body, key):
+    # La hora va en el mensaje y no en el system: no rompe el caché y Lexa no la adivina.
+    ahora = time.strftime("%A %d/%m/%Y, %H:%M")
+    sistema = body["system"] + (HERRAMIENTAS.regla() if HERRAMIENTAS else "")
+    return voz_llm.consultar_texto(
+        sistema, f"(Fecha y hora local: {ahora})\n{body['texto']}", historial=body["historial"],
+        modelo=voz_llm.modelo_charla(), max_tokens=body.get("max_tokens", MAX_TOKENS),
+        temperature=body.get("temperature"), sin_pensar=True, timeout=TIMEOUT, nivel=1, key=key,
+        web_search=bool(body.get("web_search")),
+        max_uses=body.get("max_uses"), al_texto=FLUJO, herramientas=HERRAMIENTAS,
+    )
+
+
+def limpiar(texto):
+    """Texto sin markdown de títulos/listas/negritas, de hasta MAX_CARACTERES, cortado en una oración completa.
+    Conserva los párrafos (línea en blanco) y la tabla corta."""
+    return voz_formato.recortar(voz_formato.compactar(texto), MAX_CARACTERES)
+
+
+def preguntar(texto, historial):
+    """Respuesta de Anthropic ya limpia. El gasto lo registra voz_llm (salvo FAKE sin LEXA_BOT_DATA)."""
+    internet = os.environ.get("VOZ_CHARLA_FAKE_INTERNET") == "1" if FAKE else (con_internet() if HERRAMIENTAS else (necesita_web(texto) and con_internet()))
+    if internet and not FAKE:
+        aviso = voz_llm.bloquear_si_personal(texto)
+        if aviso and HERRAMIENTAS:   # lo personal va por las herramientas, sin buscarlo en la web
+            internet = False
+        elif aviso:
+            raise Falla(aviso)
+    body = pedido(texto, historial, internet)
+    try:
+        if FAKE:
+            # Suite de pruebas: VOZ_CHARLA_KEY=ruta exige que ese archivo tenga una key no vacía.
+            ruta_key = os.environ.get("VOZ_CHARLA_KEY")
+            if ruta_key is not None:
+                try:
+                    with open(ruta_key, encoding="utf-8") as f:
+                        k = f.read().strip()
+                except OSError:
+                    k = ""
+                if not k:
+                    raise Falla(voz_llm.MSG_FALTA_KEY)
+            r = llamar_falso(body)
+        else:
+            r = llamar(body, leer_key())
+    except Falla:
+        raise
+    except voz_llm.FaltaKey as e:
+        raise Falla(str(e)) from e
+    except voz_llm.ErrorAPI as e:
+        raise Falla(str(e)) from e
+    except voz_llm.ErrorRed as e:
+        raise Falla(str(e)) from e
+    except (OSError, ValueError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as e:
+        if isinstance(e, TimeoutError) or "tardó" in str(e).lower():
+            raise Falla(f"Anthropic tardó más de {TIMEOUT} segundos.") from e
+        if isinstance(e, urllib.error.HTTPError):
+            raise Falla(f"Anthropic devolvió un error ({e.code}).") from e
+        if isinstance(e, urllib.error.URLError):
+            raise Falla("No hay conexión.") from e
+        raise Falla("No pude hablar con Anthropic.") from e
+    respuesta = limpiar(r.get("texto") or "")
+    if not respuesta:
+        raise Falla("Anthropic no contestó nada.")
+    return respuesta
+
+
+def hablar(texto):
+    """Dice la respuesta con voz-hablar (Piper local), sin esperar. VOZ_HABLA_PRUEBA=1 solo lo anota;
+    VOZ_HABLA=0 en config.txt la apaga; en modo clase no habla."""
+    if not texto or os.path.exists(MODO_CLASE):
+        return
+    if os.environ.get("VOZ_HABLA_PRUEBA") == "1":
+        print(f"[hablaría] {texto}", file=sys.stderr)
+        return
+    if leer_config().get("VOZ_HABLA") == "0":
+        return
+    programa = os.environ.get("VOZ_CHARLA_HABLAR") or VOZ_HABLAR
+    try:
+        subprocess.Popen([programa, texto], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def paso_pildora(paso):
+    """Avanza la escena Pensando de la barra (solo si la charla la lanzó voz-modo-charla: VOZ_PILDORA_PASOS=1)."""
+    if os.environ.get("VOZ_PILDORA_PASOS") == "1" and not FAKE and not voz_pildora.silencio():
+        voz_pildora.pensando(paso)
+
+
+def main():
+    global FLUJO
+    args = sys.argv[1:]
+    if not FAKE and os.environ.get("VOZ_CHARLA_FLUJO") == "1" and not os.path.exists(MODO_CLASE) \
+            and leer_config().get("VOZ_HABLA") != "0":
+        FLUJO = Flujo()
+    if args == ["--reset"]:
+        borrar_historial()
+        print("Historial de la charla borrado.")
+        return 0
+    texto = " ".join(args).strip()
+    if not texto or texto.startswith("--"):
+        print('Uso: voz-charla "texto"  |  voz-charla --reset', file=sys.stderr)
+        return 2
+    cfg = leer_config()
+    maximo, minutos = numero(cfg, "CHARLA_TURNOS", 6), numero(cfg, "CHARLA_MINUTOS", 10)
+    historial = cargar_historial(maximo, minutos)
+    if not voz_llm.permitir("charla"):  # ya avisó con cartel y voz
+        print(voz_llm.MSG_TOPE)
+        return 3
+    paso_pildora(1)   # ya leí la charla anterior
+    try:
+        paso_pildora(2)   # "Calculando…": se la mando al modelo
+        respuesta = preguntar(texto, historial)
+    except Falla as e:
+        print(f"voz-charla: {e}", file=sys.stderr)
+        if FLUJO:
+            FLUJO.terminar()
+        return 1
+    guardar_historial(recortar(historial + [{"rol": "user", "texto": texto}, {"rol": "model", "texto": respuesta}], maximo))
+    print(respuesta, flush=True)
+    if FLUJO:
+        FLUJO.terminar()
+        try:
+            if not voz_pildora.silencio():  # se lee en el panel Charla de la barra mientras se escucha
+                voz_pildora.charla(respuesta, texto)
+        except Exception:
+            pass
+        FLUJO.esperar()
+        return 0
+    hablar(respuesta)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

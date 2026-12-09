@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+# Reescucha automática (J16): sin micrófono, sin red, sin F12 real.
+# El script voz-reescuchar se prueba con fakes (VOZ_REESCUCHAR_FAKE, VOZ_AUDIO_FALSO,
+# PIDFILE de mentira). La apertura de escucha se stubbea o se marca FAKE.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from importlib.machinery import SourceFileLoader
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+LOCAL = os.path.expanduser("~/.local/bin")
+TMP = tempfile.mkdtemp(prefix="voz-test-reescuchar.")
+STUB = os.path.join(TMP, "stub")
+STUB_LOG = os.path.join(TMP, "stub.log")
+RUN = os.path.join(TMP, "run")
+HOME = os.path.join(TMP, "home")
+os.makedirs(STUB)
+os.makedirs(os.path.join(RUN, "voz"))
+os.makedirs(os.path.join(HOME, ".cache", "voz"))
+os.makedirs(os.path.join(HOME, ".config", "voz"))
+
+CONFIG = os.path.join(TMP, "config.txt")
+STATUS = os.path.join(TMP, "recording_status")
+LOCK = os.path.join(HOME, ".cache", "voz", "modo-charla.lock")
+HABLAR = os.path.join(HOME, ".cache", "voz", "hablar.pid")
+TAREA_PEND = os.path.join(TMP, "tarea-pendiente.json")
+AGENDA_PEND = os.path.join(TMP, "agenda-pendiente.json")
+FLOW_LOG = os.path.join(TMP, "flow.log")
+
+for p in ("notify-send", "voz-hablar", "voz-tarjeta", "voz-indicador", "wpctl", "pw-record"):
+    with open(os.path.join(STUB, p), "w") as fh:
+        fh.write(f'#!/bin/sh\necho "{p} $*" >> "{STUB_LOG}"\nexit 0\n')
+    os.chmod(os.path.join(STUB, p), 0o755)
+# voz de mentira: no graba
+with open(os.path.join(STUB, "voz"), "w") as fh:
+    fh.write(f'#!/bin/sh\necho "voz $*" >> "{STUB_LOG}"\nexit 0\n')
+os.chmod(os.path.join(STUB, "voz"), 0o755)
+
+open(CONFIG, "w").write("VOZ_HABLA=1\nreescuchar=1\n")
+open(STATUS, "w").write("false\n")
+
+ENV = {
+    **os.environ,
+    "HOME": HOME,
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "PYTHONPATH": BIN + os.pathsep + LOCAL + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_CONFIG": CONFIG,
+    "XDG_RUNTIME_DIR": RUN,
+    "VOZ_AUDIO_FALSO": "mic=ok salida=ok",
+    "VOZ_RECORDING_STATUS": STATUS,
+    "VOZ_CHARLA_LOCK": LOCK,
+    "VOZ_HABLAR_PID": HABLAR,
+    "VOZ_HABLAR_TOPE_S": "0.3",
+    "VOZ_TAREA_PENDIENTE": TAREA_PEND,
+    "VOZ_AGENDA_PENDIENTE": AGENDA_PEND,
+    "VOZ_FLOW_PRUEBA": "1",
+    "VOZ_FLOW_LOG": FLOW_LOG,
+    "VOZ_HABLA_PRUEBA": "1",
+}
+for k in ("VOZ_IA", "VOZ_REESCUCHAR", "VOZ_REESCUCHANDO", "VOZ_FLOW_EN_CHARLA",
+          "VOZ_REESCUCHAR_FAKE"):
+    ENV.pop(k, None)
+
+os.environ.update({k: v for k, v in ENV.items() if k != "PATH"})
+# PATH del proceso de prueba: stub primero
+os.environ["PATH"] = ENV["PATH"]
+
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+vr = _cargar_fuente("voz_reescuchar", os.path.join(BIN, "voz-reescuchar"))
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def reset_env():
+    os.environ.pop("VOZ_REESCUCHAR", None)
+    os.environ.pop("VOZ_REESCUCHANDO", None)
+    os.environ.pop("VOZ_FLOW_EN_CHARLA", None)
+    os.environ.pop("VOZ_REESCUCHAR_FAKE", None)
+    os.environ["VOZ_AUDIO_FALSO"] = "mic=ok salida=ok"
+    os.environ["VOZ_CONFIG"] = CONFIG
+    open(CONFIG, "w").write("VOZ_HABLA=1\nreescuchar=1\n")
+    open(STATUS, "w").write("false\n")
+    for p in (HABLAR, LOCK, os.path.join(RUN, "voz", "voz.pid"),
+              os.path.join(RUN, "voz", "reescuchando"), TAREA_PEND, AGENDA_PEND):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def chequeo():
+    return vr.puede_abrir()
+
+
+print("--- puede_abrir: sí ---")
+reset_env()
+ok1, mot = chequeo()
+prueba("default reescuchar=1: abre", True, ok1)
+prueba("default motivo ok", "ok", mot)
+
+open(CONFIG, "w").write("VOZ_HABLA=1\n")
+ok1, mot = chequeo()
+prueba("sin clave reescuchar: default 1", True, ok1)
+
+print("--- puede_abrir: no ---")
+reset_env()
+open(CONFIG, "w").write("VOZ_HABLA=1\nreescuchar=0\n")
+ok1, mot = chequeo()
+prueba("reescuchar=0: no abre", False, ok1)
+prueba("reescuchar=0: motivo apagado", "apagado", mot)
+
+reset_env()
+os.environ["VOZ_REESCUCHAR"] = "0"
+ok1, mot = chequeo()
+prueba("VOZ_REESCUCHAR=0: no abre", False, ok1)
+
+reset_env()
+os.environ["VOZ_FLOW_EN_CHARLA"] = "1"
+ok1, mot = chequeo()
+prueba("modo charla: no abre", False, ok1)
+prueba("modo charla: motivo charla", "charla", mot)
+
+reset_env()
+os.environ["VOZ_REESCUCHANDO"] = "1"
+ok1, mot = chequeo()
+prueba("ya reescuchando (env): no abre", False, ok1)
+prueba("ya reescuchando: motivo anidado", "anidado", mot)
+
+reset_env()
+open(STATUS, "w").write("true\n")
+ok1, mot = chequeo()
+prueba("dictado hyprwhspr: no abre", False, ok1)
+prueba("dictado: motivo dictado", "dictado", mot)
+
+reset_env()
+os.environ["VOZ_AUDIO_FALSO"] = "mic=mute salida=ok"
+ok1, mot = chequeo()
+prueba("mic mute: no abre", False, ok1)
+prueba("mic mute: motivo mute", "mute", mot)
+
+reset_env()
+pidf = os.path.join(RUN, "voz", "voz.pid")
+open(pidf, "w").write(str(os.getpid()) + "\n")
+ok1, mot = chequeo()
+prueba("grabación Lexa en curso: no abre", False, ok1)
+prueba("grabación: motivo grabando", "grabando", mot)
+
+reset_env()
+flag = os.path.join(RUN, "voz", "reescuchando")
+open(flag, "w").write(str(os.getpid()) + "\n")
+ok1, mot = chequeo()
+prueba("flag reescuchando vivo: no abre", False, ok1)
+prueba("flag: motivo reescuchando", "reescuchando", mot)
+
+print("--- silencio inicial ---")
+prueba("SILENCIO_INICIAL_S es 6", 6, vr.SILENCIO_INICIAL_S)
+prueba("abandono a los 6 s sin voz", True, vr.abandono_silencio(False, 6))
+prueba("no abandono a los 5 s sin voz", False, vr.abandono_silencio(False, 5))
+prueba("no abandono si hubo voz a los 6 s", False, vr.abandono_silencio(True, 6))
+prueba("no abandono a los 0 s", False, vr.abandono_silencio(False, 0))
+prueba("abandono a los 6.5 s sin voz", True, vr.abandono_silencio(False, 6.5))
+
+print("--- esperar hablar / F12 gana ---")
+reset_env()
+prueba("esperar hablar: sin pid → ok", "ok", vr.esperar_hablar(tope=0.2))
+
+reset_env()
+open(pidf, "w").write(str(os.getpid()) + "\n")
+prueba("esperar hablar: F12/grabación gana", "f12", vr.esperar_hablar(tope=0.2))
+
+reset_env()
+open(STATUS, "w").write("true\n")
+prueba("esperar hablar: dictado = F12 gana", "f12", vr.esperar_hablar(tope=0.2))
+
+print("--- main --chequeo y fake (sin mic) ---")
+SCRIPT = os.path.join(BIN, "voz-reescuchar")
+
+
+def run_script(*args, extra=None, timeout=4):
+    e = {**ENV, **(extra or {})}
+    return subprocess.run([sys.executable, SCRIPT, *args], env=e,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+reset_env()
+r = run_script("--chequeo")
+prueba("--chequeo ok: sale 0", 0, r.returncode)
+prueba("--chequeo ok: imprime ok", True, "ok" in (r.stdout or ""))
+
+r = run_script("--chequeo", extra={"VOZ_REESCUCHAR": "0"})
+prueba("--chequeo apagado: sale 2", 2, r.returncode)
+
+r = run_script("--chequeo", extra={"VOZ_AUDIO_FALSO": "mic=mute salida=ok"})
+prueba("--chequeo mute: sale 2", 2, r.returncode)
+
+r = run_script("--chequeo", extra={"VOZ_FLOW_EN_CHARLA": "1"})
+prueba("--chequeo charla: sale 2", 2, r.returncode)
+
+r = run_script(extra={"VOZ_REESCUCHAR_FAKE": "silencio"})
+prueba("fake silencio: sale 0 (sin molestar)", 0, r.returncode)
+prueba("fake silencio: no dice No pude", True, "No pude" not in (r.stdout or "") + (r.stderr or ""))
+
+r = run_script(extra={"VOZ_REESCUCHAR_FAKE": "fallo"})
+prueba("fake fallo: sale 1", 1, r.returncode)
+prueba("fake fallo: dice corto", True, "No pude escucharte" in (r.stdout or "") + (r.stderr or ""))
+
+r = run_script(extra={"VOZ_REESCUCHAR": "0"})
+prueba("abrir con reescuchar=0: skip 2", 2, r.returncode)
+
+r = run_script(extra={"VOZ_REESCUCHANDO": "1"})
+prueba("abrir anidado: skip 2 (sin bucle)", 2, r.returncode)
+
+print("--- fake pasa la respuesta al resolver ---")
+# stub flow-lexa para que voz-flow responder anote
+STUB_FLOW = os.path.join(STUB, "flow-lexa")
+with open(STUB_FLOW, "w") as fh:
+    fh.write('''#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"ok": True, "n": 1, "texto": " ".join(sys.argv[1:]),
+                  "tareas": [{"texto": "llamar a Ana"}]}))
+''')
+os.chmod(STUB_FLOW, 0o755)
+open(TAREA_PEND, "w").write(json.dumps({
+    "tipo": "dia", "texto": "llamar a ana", "dia": "", "hora": "",
+    "preguntas": 1, "t": time.time(),
+}))
+r = run_script(extra={
+    "VOZ_REESCUCHAR_FAKE": "el lunes a las 4",
+    "VOZ_FLOW_PRUEBA": "1",
+    "VOZ_FLOW_LOG": FLOW_LOG,
+    "PATH": ENV["PATH"],
+})
+prueba("fake texto: sale 0", 0, r.returncode)
+prueba("fake texto: resolvió el pendiente", False, os.path.exists(TAREA_PEND))
+
+print("--- preguntar() lanza PATH stub / no lanza ---")
+reset_env()
+# stub voz-reescuchar that logs
+REE_LOG = os.path.join(TMP, "ree.log")
+with open(os.path.join(STUB, "voz-reescuchar"), "w") as fh:
+    fh.write(f'#!/bin/sh\necho "$*" >> "{REE_LOG}"\nexit 0\n')
+os.chmod(os.path.join(STUB, "voz-reescuchar"), 0o755)
+
+hablados = []
+
+
+def decir(m):
+    hablados.append(m)
+
+
+def leer():
+    try:
+        with open(TAREA_PEND, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def guardar(d):
+    d = dict(d)
+    d["t"] = time.time()
+    with open(TAREA_PEND, "w") as f:
+        json.dump(d, f)
+
+
+open(TAREA_PEND, "w").write(json.dumps({
+    "tipo": "dia", "texto": "x", "preguntas": 1, "t": time.time(),
+}))
+hablados.clear()
+if os.path.exists(REE_LOG):
+    os.remove(REE_LOG)
+mot = vr.preguntar("¿Para qué día?", decir, leer, guardar)
+prueba("preguntar día: ok", "ok", mot)
+prueba("preguntar día: sin hint F12", True, hablados == ["¿Para qué día?"])
+prueba("preguntar día: invocó stub", True, os.path.exists(REE_LOG))
+
+hablados.clear()
+if os.path.exists(REE_LOG):
+    os.remove(REE_LOG)
+os.environ["VOZ_FLOW_EN_CHARLA"] = "1"
+mot = vr.preguntar("¿Para qué día?", decir, leer, guardar)
+prueba("preguntar en charla: no lanza", False, os.path.exists(REE_LOG))
+prueba("preguntar en charla: sin hint", True, "Apretá F12" not in "".join(hablados))
+os.environ.pop("VOZ_FLOW_EN_CHARLA", None)
+
+hablados.clear()
+if os.path.exists(REE_LOG):
+    os.remove(REE_LOG)
+os.environ["VOZ_REESCUCHAR"] = "0"
+mot = vr.preguntar("¿A qué hora?", decir, leer, guardar)
+prueba("preguntar reescuchar=0: no lanza", False, os.path.exists(REE_LOG))
+prueba("preguntar reescuchar=0: hint F12", True, any("Apretá F12" in x for x in hablados))
+os.environ.pop("VOZ_REESCUCHAR", None)
+
+print()
+print(f"{ok}/{total} OK")
+if ok != total:
+    sys.exit(1)
+if total < 25:
+    print(f"hacen falta 25 casos, hay {total}", file=sys.stderr)
+    sys.exit(1)

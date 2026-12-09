@@ -1,0 +1,23 @@
+{
+  "fuente": "https://platform.claude.com/docs/en/about-claude/pricing (efectivo 2026-10-07)",
+  "unidad": "USD por millón de tokens (MTok)",
+  "web_search_usd_per_1000": 10.0,
+  "web_search_usd_cada": 0.01,
+  "nota_web_search": "Anthropic Messages API tool web_search (type web_search_20250305): USD 10 / 1000 búsquedas + tokens",
+  "modelos": {
+    "claude-haiku-5-5": {
+      "input_per_mtok": 0.10,
+      "output_per_mtok": 0.50,
+      "cache_write_5m_per_mtok": 0.125,
+      "cache_read_per_mtok": 0.01,
+      "nota": "Tarifa ≤100K tokens de prompt; >100K es 0.50/2.50 input/output"
+    },
+    "claude-sonnet-5-5": {
+      "input_per_mtok": 2.0,
+      "output_per_mtok": 10.0,
+      "cache_write_5m_per_mtok": 2.50,
+      "cache_read_per_mtok": 0.10,
+      "nota": "Tarifa global Claude API"
+    }
+  }
+}

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# Pruebas de voz-hyprwhspr-config: solo en carpetas temporales, nunca toca ~/.config real.
+import glob
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(AQUI, "voz-hyprwhspr-config")
+EJ = os.path.join(AQUI, "..", "config", "hyprwhspr-config.ejemplo.json")
+TMP = tempfile.mkdtemp(prefix="voz-test-hwcfg.")
+BINX = os.path.join(TMP, "bin")
+ok = total = 0
+
+
+def check(nombre, cond):
+    global ok, total
+    total += 1
+    ok += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+def run(cfg, *extra):
+    return subprocess.run([sys.executable, SCRIPT, "--config", cfg, "--bin", BINX, "--ejemplo", EJ, *extra],
+                          capture_output=True, text=True)
+
+
+def baks(cfg):
+    return glob.glob(cfg + ".bak-*")
+
+
+def leer(p):
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+# 1. archivo nuevo
+c1 = os.path.join(TMP, "n", "hw", "config.json")
+r = run(c1)
+d = leer(c1) if os.path.exists(c1) else {}
+check("archivo nuevo: sale 0 y se crea", r.returncode == 0 and d)
+check("archivo nuevo: claves de Lexa", d.get("post_transcription_hook") == BINX + "/voz-ia" and d.get("mic_osd_style") == "pill"
+      and d.get("audio_device_name") == "pipewire" and d.get("silence_timeout") == 0 and d.get("use_hypr_bindings") is True
+      and d.get("mic_osd_enabled") is True)
+check("archivo nuevo: trae rest_endpoint_url y whisper_prompt_es", "rest_endpoint_url" in d and "whisper_prompt_es" in d)
+check("archivo nuevo: sin backup", not baks(c1))
+txt = open(EJ, encoding="utf-8").read()
+check("ejemplo sin Noctalia/LibreWolf/Proton", not any(x in txt for x in ("Noctalia", "LibreWolf", "Proton")))
+
+# 2. fusión que respeta lo ajeno
+c2 = os.path.join(TMP, "m", "config.json")
+os.makedirs(os.path.dirname(c2))
+previo = {"transcription_backend": "pywhispercpp", "post_transcription_hook": "/opt/otro-hook",
+          "word_overrides": {"foo": "Bar"}, "clave_rara": [1, 2], "mic_osd_style": "bars", "silence_timeout": 5}
+json.dump(previo, open(c2, "w"))
+r = run(c2)
+d = leer(c2)
+check("fusión: hook ajeno intacto y avisa", d["post_transcription_hook"] == "/opt/otro-hook" and "post_transcription_hook" in r.stdout)
+check("fusión: transcription_backend intacto", d["transcription_backend"] == "pywhispercpp")
+check("fusión: word_overrides y claves ajenas intactas", d["word_overrides"] == {"foo": "Bar"} and d["clave_rara"] == [1, 2])
+check("fusión: no agrega claves rest del ejemplo", "rest_endpoint_url" not in d and "whisper_prompt_es" not in d)
+check("fusión: asegura pill/pipewire/silence 0", d["mic_osd_style"] == "pill" and d["audio_device_name"] == "pipewire" and d["silence_timeout"] == 0)
+check("fusión: un backup", len(baks(c2)) == 1)
+check("fusión: el backup es el original", leer(baks(c2)[0]) == previo)
+
+# 3. idempotente
+antes = open(c2).read()
+r = run(c2)
+check("idempotente: 2da corrida sin backup nuevo ni cambios", len(baks(c2)) == 1 and open(c2).read() == antes and r.returncode == 0)
+
+# 4. JSON inválido
+c4 = os.path.join(TMP, "bad.json")
+open(c4, "w").write("{ esto no es json")
+r = run(c4)
+check("JSON inválido: exit 1, no se toca, sin backup", r.returncode == 1 and open(c4).read() == "{ esto no es json" and not baks(c4))
+
+# 5. --mostrar
+c5 = os.path.join(TMP, "s", "config.json")
+r = run(c5, "--mostrar")
+check("--mostrar archivo nuevo: no escribe", r.returncode == 0 and not os.path.exists(c5) and "cambiaría" in r.stdout)
+c6 = os.path.join(TMP, "s6.json")
+json.dump({"x": 1}, open(c6, "w"))
+r = run(c6, "--mostrar")
+check("--mostrar existente: no escribe ni backup", leer(c6) == {"x": 1} and not baks(c6))
+
+# 6. Config que ya usa voz-ia (otra ruta): no se agrega nada
+c7 = os.path.join(TMP, "s7.json")
+json.dump({"post_transcription_hook": "/otra/casa/.local/bin/voz-ia", "transcription_backend": "rest-api"}, open(c7, "w"))
+r = run(c7)
+check("ya usa voz-ia: no cambia ni hace backup", r.returncode == 0 and leer(c7) == {"post_transcription_hook": "/otra/casa/.local/bin/voz-ia", "transcription_backend": "rest-api"} and not baks(c7))
+
+print(f"\n{ok}/{total} pruebas OK")
+sys.exit(0 if ok == total else 1)

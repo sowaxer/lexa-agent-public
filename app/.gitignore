@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+.venv/
+venv/
+
+# Secretos y entorno (nunca versionar)
+.env
+.env.*
+*.key
+ics.url
+ics-cache.ics
+agenda.json
+contactos.txt
+gcal/client.json
+gcal/tokens.json
+
+# Datos de usuario / audio / base (si se copian al repo por error)
+*.wav
+*.ogg
+*.mp3
+*.flac
+*.opus
+*.db
+*.sqlite
+*.sqlite3
+historial.jsonl
+estadisticas.jsonl
+llamadas/
+papelera/
+
+# Capturas y notas de trabajo locales
+.obrero/
+
+# Sistema
+.DS_Store
+*~
+*.swp

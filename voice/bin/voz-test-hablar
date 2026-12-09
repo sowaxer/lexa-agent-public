@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+# Pruebas de limpiar()/oraciones() de voz-hablar con párrafos y tablas, y de voz_formato. Sin voz, sin red.
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+
+
+def cargar(nombre):
+    l = importlib.machinery.SourceFileLoader(nombre.replace("-", "_"), os.path.join(BIN, nombre))
+    sp = importlib.util.spec_from_loader(l.name, l)
+    m = importlib.util.module_from_spec(sp)
+    l.exec_module(m)
+    return m
+
+
+h = cargar("voz-hablar")
+import voz_formato as vf
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+TABLA = "| Plan | Precio |\n|---|---|\n| Uno | 10 |\n| Dos | 20 |"
+t = h.limpiar("Comparo dos planes.\n\n" + TABLA + "\n\nEl segundo rinde más.")
+prueba("tabla: no se leen filas ni símbolos", "|" not in t and "Uno" not in t and "---" not in t)
+prueba("tabla: frase corta una sola vez", t.count(h.FRASE_TABLA) == 1)
+prueba("párrafos separados por línea en blanco", t.count("\n\n") == 2 and t.startswith("Comparo dos planes."))
+dos = h.limpiar(TABLA + "\n\nTexto.\n\n" + TABLA)
+prueba("dos tablas: la frase sale una vez", dos.count(h.FRASE_TABLA) == 1)
+partes = h.oraciones(t)
+prueba("pausa entre párrafos", h.PAUSA in partes and partes[0] != h.PAUSA and partes[-1] != h.PAUSA)
+prueba("recortar no deja pausa al final", h.recortar(h.oraciones("Uno.\n\nDos."))[-1] == "Dos.")
+prueba("grupos por párrafo", h.grupos(partes)[0] == ["Comparo dos planes."])
+prueba("sin tabla ni párrafos: igual que antes", h.limpiar("Hola **mundo** 😀 mira https://x.com ok.") == "Hola mundo mira ok.")
+prueba("una fila suelta es tabla", h.es_fila_tabla("| a | b |") and not h.es_fila_tabla("hola | mundo"))
+
+al = vf.tabla_alineada(TABLA)
+prueba("visible: sin | ni ---", "|" not in al and "---" not in al)
+prueba("visible: columnas alineadas", al.split("\n")[1].index("10") == al.split("\n")[2].index("20"))
+b = vf.bloques_visibles("Hola.\n\nOtro párrafo.\n\n" + TABLA)
+prueba("visible: bloques p, p, tabla", [x[0] for x in b] == ["p", "p", "tabla"])
+prueba("compactar conserva párrafos", vf.compactar("**Uno.**\nsigue\n\nDos.") == "Uno. sigue\n\nDos.")
+
+print(f"hablar {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

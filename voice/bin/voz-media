@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# Control de música y videos por voz, local (0 tokens): playerctl (MPRIS) y wpctl (volumen).
+#   voz-media ACCION [DESTINO]
+#   ACCION:  pausa | play | siguiente | anterior | adelantar | retroceder | silencio | sonido
+#            subir | bajar [DESTINO] (al paso siguiente/anterior, de 10 en 10)
+#            volumen N [DESTINO] (N = 0 a 100, volumen exacto)
+#            Volumen con destino spotify = el interno de Spotify; sin destino o youtube = el general.
+#   DESTINO: youtube | spotify | (vacío = lo que está sonando, ver "A quién le toca")
+# LibreWolf expone UN solo reproductor para todo el navegador. Por eso Spotify vive en la app oficial (voz-spotify),
+# que tiene su propio reproductor ("spotify"): así hay dos y se puede manejar uno mientras suena el otro.
+# El sitio de cada reproductor se sabe por xesam:url; "spotify" (app oficial) es Spotify por el nombre,
+# tenga o no algo cargado.
+# VOZ_MEDIA_PRUEBA=1: no ejecuta, imprime el comando (voz-test-media). Ahí los reproductores se simulan con
+# VOZ_MEDIA_JUGADORES ("nombre|estado|url;nombre|estado|url", el más reciente primero), VOZ_MEDIA_PAUSADOS,
+# VOZ_MEDIA_ULTIMO, VOZ_MEDIA_VENTANA (dirección de la ventana de YouTube) y VOZ_MEDIA_POSICION (segundos).
+set -uo pipefail
+
+ACCION="${1:-}"
+DESTINO="${2:-}"
+PRUEBA="${VOZ_MEDIA_PRUEBA:-0}"
+PASO_SEGUNDOS=10
+SALIDA="@DEFAULT_AUDIO_SINK@"
+CACHE="$HOME/.cache/voz"
+F_PAUSADOS="$CACHE/media-pausados"  # qué pausó Lexa la última vez (para "dale play" a secas)
+F_ULTIMO="$CACHE/media-ultimo"      # último reproductor que manejó Lexa
+
+correr() {
+    if [ "$PRUEBA" = 1 ]; then
+        echo "$*"
+    else
+        "$@"
+    fi
+}
+
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+aviso() {
+    if [ "$PRUEBA" = 1 ]; then
+        echo "[aviso] $1"
+    else
+        echo "$1"
+        local t
+        t=$(_tarjeta)
+        if [ -n "$t" ]; then
+            if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+                "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$1")" --segundos 4 --id lexa >/dev/null 2>&1 || true
+            else
+                "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$1")" --segundos 4 --id lexa >/dev/null 2>&1 &
+            fi
+        else
+            notify-send "Voz" "$1" 2>/dev/null || true
+        fi
+    fi
+}
+
+# --- Volumen ---
+# Con destino spotify: el volumen interno de la app (MPRIS, playerctl volume). Es el único que se mantiene entre
+# canciones: Spotify vuelve a poner su stream al valor interno en cada tema y pisa lo que se baje en el mezclador.
+# Sin destino o con youtube: el volumen general (wpctl sobre la salida por defecto).
+# "volumen N" = exacto. "subir"/"bajar" = al paso siguiente/anterior de PASOS.
+PASOS=(0 10 20 30 40 50 60 70 80 90 100)
+
+jugador_spotify() {  # nombre del reproductor MPRIS de la app oficial, o nada
+    if [ "$PRUEBA" = 1 ]; then
+        echo "${VOZ_MEDIA_SPOTIFY-spotify}"
+    else
+        playerctl -l 2>/dev/null | grep -m1 -E '^spotify(\.|$)' || true
+    fi
+}
+
+volumen_actual() {  # $1 = reproductor de Spotify, o vacío = general. Imprime 0-100.
+    if [ "$PRUEBA" = 1 ]; then
+        echo "${VOZ_MEDIA_VOLUMEN:-50}"
+    elif [ -n "$1" ]; then
+        playerctl -p "$1" volume 2>/dev/null | awk '{printf "%d\n", $1 * 100 + 0.5}'
+    else
+        wpctl get-volume "$SALIDA" 2>/dev/null | awk '{printf "%d\n", $2 * 100 + 0.5}'
+    fi
+}
+
+poner_volumen() {  # $1 = 0-100, $2 = reproductor de Spotify, o vacío = general
+    if [ -n "$2" ]; then
+        correr playerctl -p "$2" volume "$(awk -v n="$1" 'BEGIN {printf "%.2f", n / 100}')"
+    else
+        correr wpctl set-volume "$SALIDA" "$1%"
+    fi
+}
+
+case "$ACCION" in
+    subir|bajar|volumen)
+        if [ "$ACCION" = volumen ]; then
+            NIVEL="${2:-}"; DONDE="${3:-}"; MAX_ARGS=3
+        else
+            NIVEL=""; DONDE="${2:-}"; MAX_ARGS=2
+        fi
+        if [ "$ACCION" = volumen ] && [[ ! "$NIVEL" =~ ^(100|[1-9]?[0-9])$ ]]; then
+            aviso "Volumen: tiene que ser un número de 0 a 100"
+            exit 1
+        fi
+        if [ $# -gt "$MAX_ARGS" ] || [[ ! "$DONDE" =~ ^(|youtube|spotify)$ ]]; then
+            aviso "Volumen: tiene que ser un número de 0 a 100"
+            exit 1
+        fi
+        SP=""
+        if [ "$DONDE" = spotify ]; then
+            SP=$(jugador_spotify)
+            if [ -z "$SP" ]; then
+                aviso "Spotify no está abierto"
+                exit 0
+            fi
+        fi
+        if [ "$ACCION" != volumen ]; then
+            ACTUAL=$(volumen_actual "$SP")
+            if [[ ! "$ACTUAL" =~ ^[0-9]+$ ]]; then
+                aviso "No pude leer el volumen"
+                exit 1
+            fi
+            if [ "$ACCION" = subir ]; then
+                NIVEL=100
+                for p in "${PASOS[@]}"; do
+                    if [ "$p" -gt "$ACTUAL" ]; then NIVEL=$p; break; fi
+                done
+            else
+                NIVEL=0
+                for p in "${PASOS[@]}"; do
+                    [ "$p" -lt "$ACTUAL" ] && NIVEL=$p
+                done
+            fi
+        fi
+        [ "$ACCION" = volumen ] && [ -z "$SP" ] && correr wpctl set-mute "$SALIDA" 0
+        poner_volumen "$NIVEL" "$SP"
+        exit 0 ;;
+    silencio) correr wpctl set-mute "$SALIDA" 1; exit 0 ;;
+    sonido)   correr wpctl set-mute "$SALIDA" 0; exit 0 ;;
+    pausa|play|siguiente|anterior|adelantar|retroceder) ;;
+    *) aviso "voz-media: acción desconocida '$ACCION'"; exit 1 ;;
+esac
+case "$DESTINO" in
+    ""|youtube|spotify) ;;
+    *) aviso "voz-media: destino desconocido '$DESTINO'"; exit 1 ;;
+esac
+
+# --- Reproductores: líneas "nombre<TAB>estado<TAB>url", el de actividad más reciente primero ---
+jugadores() {
+    if [ "$PRUEBA" = 1 ]; then
+        [ -n "${VOZ_MEDIA_JUGADORES:-}" ] && printf '%s\n' "$VOZ_MEDIA_JUGADORES" | tr ';|' '\n\t'
+        return 0
+    fi
+    local nombres n
+    # playerctld guarda el orden de actividad; si no contesta, el orden de playerctl -l.
+    nombres=$(busctl --user get-property org.mpris.MediaPlayer2.playerctld /org/mpris/MediaPlayer2 \
+        com.github.altdesktop.playerctld PlayerNames 2>/dev/null | grep -o 'org\.mpris\.MediaPlayer2\.[^"]*' \
+        | sed 's/^org\.mpris\.MediaPlayer2\.//')
+    [ -z "$nombres" ] && nombres=$(playerctl -l 2>/dev/null | grep -v '^playerctld$')
+    for n in $nombres; do
+        printf '%s\t%s\t%s\n' "$n" "$(playerctl -p "$n" status 2>/dev/null)" \
+            "$(playerctl -p "$n" metadata xesam:url 2>/dev/null)"
+    done
+}
+
+N=(); E=(); U=(); S=(); K=()  # nombre, estado, url, sitio, clave (sitio, o nombre si no es YouTube ni Spotify)
+while IFS=$'\t' read -r n e u; do
+    [ -z "$n" ] || [ -z "$e" ] && continue
+    case "$u" in
+        *://www.youtube.com/*|*://youtube.com/*|*://m.youtube.com/*|*://music.youtube.com/*) s=youtube ;;
+        *://open.spotify.com/*) s=spotify ;;
+        *) s="" ;;
+    esac
+    case "$n" in spotify|spotify.*) s=spotify ;; esac
+    N+=("$n"); E+=("$e"); U+=("$u"); S+=("$s"); K+=("${s:-$n}")
+done < <(jugadores)
+if [ ${#N[@]} -eq 0 ]; then
+    aviso "No hay nada reproduciendo"
+    exit 0
+fi
+
+if [ "$PRUEBA" = 1 ]; then
+    PAUSADOS="${VOZ_MEDIA_PAUSADOS:-}"
+    ULTIMO="${VOZ_MEDIA_ULTIMO:-}"
+else
+    PAUSADOS=$(cat "$F_PAUSADOS" 2>/dev/null || true)
+    ULTIMO=$(cat "$F_ULTIMO" 2>/dev/null || true)
+fi
+
+indice_de() {  # índice del reproductor con esa clave, o nada
+    local i
+    for i in "${!K[@]}"; do
+        if [ "${K[$i]}" = "$1" ]; then echo "$i"; return 0; fi
+    done
+    return 0
+}
+
+# --- A quién le toca ---
+# Con destino: siempre a esa app, suene o no la otra.
+# A secas: "pausa" pausa todo lo que suena; "play" reanuda lo último que pausó Lexa; el resto va a lo único que
+# suena y, si suenan dos o ninguno, al último que manejó Lexa (si no hay, al de actividad más reciente).
+OBJ=()
+if [ -n "$DESTINO" ]; then
+    i=$(indice_de "$DESTINO")
+    if [ -z "$i" ]; then
+        case "$DESTINO" in
+            youtube) aviso "YouTube no tiene nada cargado" ;;
+            spotify) aviso "Spotify no tiene nada cargado" ;;
+        esac
+        exit 0
+    fi
+    OBJ=("$i")
+else
+    SONANDO=()
+    for i in "${!E[@]}"; do
+        [ "${E[$i]}" = Playing ] && SONANDO+=("$i")
+    done
+    case "$ACCION" in
+        pausa) OBJ=("${SONANDO[@]}") ;;
+        play)
+            for k in $PAUSADOS; do
+                i=$(indice_de "$k")
+                [ -n "$i" ] && [ "${E[$i]}" != Playing ] && OBJ+=("$i")
+            done ;;
+        *) [ ${#SONANDO[@]} -eq 1 ] && OBJ=("${SONANDO[@]}") ;;
+    esac
+    if [ ${#OBJ[@]} -eq 0 ]; then
+        i=$(indice_de "$ULTIMO")
+        OBJ=("${i:-0}")
+    fi
+fi
+
+# Dirección de la ventana de LibreWolf que tiene YouTube a la vista (por el título), o vacío.
+ventana_youtube() {
+    if [ "$PRUEBA" = 1 ]; then
+        echo "${VOZ_MEDIA_VENTANA:-}"
+        return 0
+    fi
+    command -v hyprctl >/dev/null 2>&1 || return 0   # sin Hyprland no hay ventanas que mirar
+    hyprctl clients -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    for c in json.load(sys.stdin):
+        if c.get("class", "").lower() == "librewolf" and " - YouTube" in c.get("title", ""):
+            print(c["address"])
+            break
+except Exception:
+    pass'
+}
+
+posicion() {  # segundos enteros de reproducción de ese reproductor (0 si no se puede leer)
+    if [ "$PRUEBA" = 1 ]; then
+        echo "${VOZ_MEDIA_POSICION:-0}"
+    else
+        playerctl -p "$1" position 2>/dev/null | awk '{printf "%d\n", $1} END {if (NR == 0) print 0}'
+    fi
+}
+
+for i in "${OBJ[@]}"; do
+    P=(playerctl -p "${N[$i]}")
+    # YouTube sin playlist no tiene "siguiente" ni "anterior" (CanGoNext/CanGoPrevious = false).
+    SIN_LISTA=0
+    if [ "${S[$i]}" = youtube ]; then
+        case "${U[$i]}" in *[?\&]list=*) ;; *) SIN_LISTA=1 ;; esac
+    fi
+    case "$ACCION" in
+        pausa)      correr "${P[@]}" pause ;;
+        play)       correr "${P[@]}" play ;;
+        adelantar)  correr "${P[@]}" position "$PASO_SEGUNDOS+" ;;
+        retroceder) correr "${P[@]}" position "$PASO_SEGUNDOS-" ;;
+        siguiente)
+            if [ "$SIN_LISTA" = 1 ] && ! command -v hyprctl >/dev/null 2>&1 && [ "$PRUEBA" != 1 ]; then
+                correr "${P[@]}" next   # sin Hyprland: playerctl
+            elif [ "$SIN_LISTA" = 1 ]; then
+                # Shift+N (atajo de YouTube para "siguiente video") a la ventana de YouTube, sin cambiarle el foco.
+                VENTANA=$(ventana_youtube)
+                if [[ "$VENTANA" =~ ^0x[0-9a-f]+$ ]]; then
+                    correr hyprctl dispatch "hl.dsp.send_shortcut({ mods = \"SHIFT\", key = \"N\", window = \"address:$VENTANA\" })"
+                else
+                    aviso "No encuentro la ventana de YouTube"
+                fi
+            else
+                correr "${P[@]}" next
+            fi ;;
+        anterior)
+            if [ "$SIN_LISTA" = 1 ]; then
+                correr "${P[@]}" position 0  # sin playlist: vuelve al principio del video
+            else
+                # Spotify: pasados los 3 s, "previous" solo reinicia la canción. Con dos va a la de antes.
+                POS=$(posicion "${N[$i]}")
+                VECES=1
+                if [ "${S[$i]}" = spotify ] && [ "$POS" -gt 3 ]; then
+                    VECES=2
+                    correr "${P[@]}" previous
+                    [ "$PRUEBA" = 1 ] || sleep 0.3
+                fi
+                if [ "$PRUEBA" != 1 ]; then
+                    VOZ_RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/voz/run}/voz"
+                    mkdir -p "$VOZ_RUN"
+                    chmod 700 "$VOZ_RUN" 2>/dev/null || true
+                    echo "[media] anterior ${N[$i]} posicion=${POS}s previous=$VECES" >> "$VOZ_RUN/voz-debug.log"
+                fi
+                correr "${P[@]}" previous
+            fi ;;
+    esac
+done
+
+if [ "$PRUEBA" != 1 ]; then
+    mkdir -p "$CACHE"
+    if [ "$ACCION" = pausa ]; then
+        for i in "${OBJ[@]}"; do echo "${K[$i]}"; done > "$F_PAUSADOS"
+    fi
+    echo "${K[${OBJ[0]}]}" > "$F_ULTIMO"
+fi
+exit 0

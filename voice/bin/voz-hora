@@ -1,0 +1,3 @@
+#!/bin/sh
+# "qué hora es": la hora de la compu, sin IA. Con F12 sale escrita (voz-hablar respeta VOZ_SIN_VOZ).
+exec voz-hablar "Son las $(date +%H:%M)."

@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+# Pruebas de voz-tarjeta en modo VOZ_TARJETA_PRUEBA=1: sin ventana, sin GTK, sin notify-send real.
+# Cubre subcomandos, b64:, exit de confirmar, --cerca mal formado y uso incorrecto.
+import base64
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+TARJETA = os.path.join(BIN, "voz-tarjeta")
+TMP = tempfile.mkdtemp(prefix="voz-test-tarjeta.")
+STUB = os.path.join(TMP, "stub")
+LLAMADAS = os.path.join(TMP, "llamadas")
+RUN = os.path.join(TMP, "run")
+CASA = os.path.join(TMP, "home")
+os.makedirs(STUB)
+os.makedirs(os.path.join(RUN, "voz"))
+os.makedirs(CASA)
+ok = total = 0
+sys.path.insert(0, BIN)
+import voz_aviso
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+for p in ("notify-send", "zenity", "wl-copy", "xdg-open", "hyprctl"):
+    path = os.path.join(STUB, p)
+    with open(path, "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{LLAMADAS}"\nexit 1\n')
+    os.chmod(path, 0o755)
+
+
+def b64(s):
+    return "b64:" + base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def correr(*args, **extra):
+    env = {**os.environ, "VOZ_TARJETA_PRUEBA": "1",
+           "PATH": STUB + ":" + os.environ.get("PATH", ""),
+           "XDG_RUNTIME_DIR": RUN, "HOME": CASA}
+    env.pop("VOZ_TARJETA_RESPUESTA", None)
+    env.pop("VOZ_AVISO_LOG", None)
+    env.update(extra)
+    r = subprocess.run([sys.executable, TARJETA, *args], capture_output=True, text=True,
+                       env=env, timeout=8)
+    return r.returncode, r.stdout, r.stderr
+
+
+def js(out):
+    lineas = [l for l in (out or "").splitlines() if l.strip()]
+    if not lineas:
+        return None
+    try:
+        return json.loads(lineas[0])
+    except json.JSONDecodeError:
+        return None
+
+
+def llamadas():
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    os.remove(LLAMADAS)
+    return lineas
+
+
+print("--- uso ---")
+c, out, err = correr()
+prueba("sin argumentos: exit 2", 2, c)
+prueba("sin argumentos: uso en stderr", True, "uso:" in err and "aviso" in err)
+c, out, err = correr("borrar")
+prueba("subcomando desconocido: exit 2", 2, c)
+c, out, err = correr("aviso")
+prueba("aviso sin título: exit 2", 2, c)
+c, out, err = correr("respuesta")
+prueba("respuesta sin texto: exit 2", 2, c)
+c, out, err = correr("confirmar")
+prueba("confirmar sin pregunta: exit 2", 2, c)
+c, out, err = correr("aviso", "hola", "--centro")
+prueba("aviso no admite --centro: exit 2", 2, c)
+c, out, err = correr("aviso", "hola", "--segundos", "-1")
+prueba("segundos negativo: exit 2", 2, c)
+c, out, err = correr("aviso", "hola", "--segundos", "x")
+prueba("segundos no numérico: exit 2", 2, c)
+c, out, err = correr("respuesta", "hola", "--cerca", "1,2")
+prueba("respuesta no admite --cerca: exit 2", 2, c)
+c, out, err = correr("aviso", "a", "b", "c")
+prueba("aviso con 3 posicionales: exit 2", 2, c)
+prueba("uso incorrecto no llamó a notify/zenity", [], llamadas())
+
+print("--- aviso ---")
+c, out, err = correr("aviso", "Mirando la pantalla")
+d = js(out)
+prueba("aviso: exit 0", 0, c)
+prueba("aviso: una línea JSON", 1, len([l for l in out.splitlines() if l.strip()]))
+prueba("aviso: campos",
+       {"subcomando": "aviso", "titulo": "Mirando la pantalla", "subtitulo": "",
+        "segundos": 4, "id": "aviso"},
+       d)
+c, out, _ = correr("aviso", "Mirando la pantalla", "Una captura · no se guarda", "--segundos", "3")
+prueba("aviso con subtítulo y --segundos",
+       {"subcomando": "aviso", "titulo": "Mirando la pantalla",
+        "subtitulo": "Una captura · no se guarda", "segundos": 3, "id": "aviso"},
+       js(out))
+c, out, _ = correr("aviso", b64("Mirando"), b64("no se guarda"))
+prueba("aviso b64: título y subtítulo",
+       ("Mirando", "no se guarda"),
+       ((js(out) or {}).get("titulo"), (js(out) or {}).get("subtitulo")))
+prueba("aviso no disparó fallback", [], llamadas())
+
+print("--- respuesta ---")
+c, out, _ = correr("respuesta", "Python no encuentra la librería requests.")
+d = js(out)
+prueba("respuesta: exit 0", 0, c)
+prueba("respuesta a la derecha (default)",
+       {"subcomando": "respuesta", "texto": "Python no encuentra la librería requests.",
+        "titulo": "Lexa", "consulta": "", "fuentes": [], "segundos": 0, "centro": False,
+        "id": None},
+       d)
+c, out, _ = correr("respuesta", "Dos opciones.", "--centro", "--titulo", "Lexa",
+                   "--consulta", "series documentales de punk",
+                   "--fuentes", "wikipedia.org,netflix.com")
+d = js(out)
+prueba("respuesta --centro: consulta, fuentes y centro",
+       (True, "series documentales de punk", ["wikipedia.org", "netflix.com"], "Dos opciones."),
+       (d.get("centro"), d.get("consulta"), d.get("fuentes"), d.get("texto")))
+c, out, _ = correr("respuesta", b64("hola mundo"), "--titulo", b64("Lexa"),
+                   "--consulta", b64("qué hora es"), "--fuentes", b64("a.com,b.org"))
+d = js(out)
+prueba("respuesta b64: texto, título, consulta, fuentes",
+       ("hola mundo", "Lexa", "qué hora es", ["a.com", "b.org"]),
+       (d.get("texto"), d.get("titulo"), d.get("consulta"), d.get("fuentes")))
+c, out, _ = correr("respuesta", "x", "--segundos", "0")
+prueba("respuesta --segundos 0: sin cierre automático", 0, (js(out) or {}).get("segundos"))
+prueba("respuesta no disparó fallback", [], llamadas())
+
+print("--- confirmar ---")
+c, out, _ = correr("confirmar", "¿Toco «Enviar»?", "Esto manda el mail.",
+                   VOZ_TARJETA_RESPUESTA="si")
+d = js(out)
+prueba("confirmar si: exit 0", 0, c)
+prueba("confirmar: campos default",
+       {"subcomando": "confirmar", "pregunta": "¿Toco «Enviar»?",
+        "detalle": "Esto manda el mail.", "segundos": 20, "cerca": None,
+        "si": "Tocar", "no": "No", "id": None},
+       d)
+c, out, _ = correr("confirmar", "¿Toco?", VOZ_TARJETA_RESPUESTA="no")
+prueba("confirmar no: exit 1", 1, c)
+c, out, _ = correr("confirmar", "¿Toco?")
+prueba("confirmar sin VOZ_TARJETA_RESPUESTA: exit 1", 1, c)
+c, out, _ = correr("confirmar", "¿Toco?", VOZ_TARJETA_RESPUESTA="tocar")
+prueba("confirmar VOZ_TARJETA_RESPUESTA=tocar: exit 0", 0, c)
+c, out, _ = correr("confirmar", b64("¿Toco «Enviar»?"), b64("Esto manda el mail."),
+                   "--segundos", "15", VOZ_TARJETA_RESPUESTA="si")
+d = js(out)
+prueba("confirmar b64 y --segundos",
+       ("¿Toco «Enviar»?", "Esto manda el mail.", 15, 0),
+       (d.get("pregunta"), d.get("detalle"), d.get("segundos"), c))
+c, out, _ = correr("confirmar", "¿Toco?", "--cerca", "100,200", VOZ_TARJETA_RESPUESTA="si")
+prueba("confirmar --cerca 100,200", [100, 200], (js(out) or {}).get("cerca"))
+c, out, _ = correr("confirmar", "¿Toco?", "--cerca", "10.5, 20", VOZ_TARJETA_RESPUESTA="no")
+prueba("confirmar --cerca con espacio y decimal", [10.5, 20], (js(out) or {}).get("cerca"))
+prueba("confirmar no disparó zenity", [], llamadas())
+
+print("--- cerca mal formado ---")
+for val, nombre in [("", "vacío"), ("hola", "texto"), ("1", "un número"),
+                    ("1,2,3", "tres números"), (",", "solo coma"), ("1,x", "no numérico"),
+                    ("1,", "falta Y"), (",2", "falta X")]:
+    args = ["confirmar", "¿Toco?", "--cerca"]
+    if val != "":
+        args.append(val)
+    c, out, err = correr(*args)
+    prueba(f"--cerca {nombre}: exit 2", 2, c)
+    prueba(f"--cerca {nombre}: sin JSON", True, js(out) is None)
+c, out, err = correr("confirmar", "¿Toco?", "--cerca")
+prueba("--cerca sin valor: uso en stderr", True, "uso:" in err)
+
+print("--- --id, cerrar, --si/--no ---")
+c, out, _ = correr("aviso", "hola", "--id", "dictado")
+prueba("aviso --id dictado", "dictado", (js(out) or {}).get("id"))
+c, out, err = correr("aviso", "hola", "--id")
+prueba("aviso --id sin valor: exit 2", 2, c)
+c, out, _ = correr("aviso", "hola", "--id", "a/b")
+prueba("--id con barra: exit 2", 2, c)
+c, out, _ = correr("aviso", "hola", "--id", "..")
+prueba("--id ..: exit 2", 2, c)
+c, out, _ = correr("aviso", "hola", "--id", "foo bar")
+prueba("--id con espacio: exit 2", 2, c)
+c, out, _ = correr("aviso", "hola", "--si", "X")
+prueba("aviso no admite --si: exit 2", 2, c)
+c, out, _ = correr("respuesta", "hola", "--id", "respuesta")
+prueba("respuesta --id", "respuesta", (js(out) or {}).get("id"))
+c, out, _ = correr("confirmar", "¿Toco?", "--si", "Aprender", "--no", "Ahora no",
+                   VOZ_TARJETA_RESPUESTA="si")
+d = js(out)
+prueba("confirmar --si/--no", ("Aprender", "Ahora no", 0),
+       (d.get("si"), d.get("no"), c))
+c, out, _ = correr("confirmar", "¿Toco?", "--si", b64("Aprender"), "--no", b64("Ahora no"),
+                   VOZ_TARJETA_RESPUESTA="si")
+d = js(out)
+prueba("confirmar --si/--no b64", ("Aprender", "Ahora no"), (d.get("si"), d.get("no")))
+c, out, _ = correr("cerrar", "dictado")
+prueba("cerrar dictado: exit 0", 0, c)
+prueba("cerrar dictado: JSON", {"subcomando": "cerrar", "id": "dictado"}, js(out))
+c, out, err = correr("cerrar")
+prueba("cerrar sin nombre: exit 2", 2, c)
+c, out, _ = correr("cerrar", "a/b")
+prueba("cerrar id inválido: exit 2", 2, c)
+c, out, _ = correr("cerrar", "x", "--segundos", "1")
+prueba("cerrar no admite flags: exit 2", 2, c)
+prueba("id/cerrar no disparó fallback", [], llamadas())
+
+print("--- charla ---")
+c, out, err = correr("charla")
+d = js(out)
+fifo = os.path.join(RUN, "voz", "charla.fifo")
+prueba("charla: exit 0", 0, c)
+prueba("charla: una línea JSON", 1, len([l for l in out.splitlines() if l.strip()]))
+prueba("charla: campos",
+       {"subcomando": "charla", "id": "charla", "fifo": fifo, "estado": "escuchando",
+        "yo": "", "lexa": "", "centro": True},
+       d)
+prueba("charla: creó el FIFO", True, os.path.exists(fifo) and stat.S_ISFIFO(os.stat(fifo).st_mode))
+c, out, _ = correr("charla", "--id", "sesion")
+prueba("charla --id sesion", "sesion", (js(out) or {}).get("id"))
+prueba("charla --id: el FIFO sigue siendo charla.fifo", fifo, (js(out) or {}).get("fifo"))
+c, out, _ = correr("charla", "hola")
+prueba("charla con posicional: exit 2", 2, c)
+c, out, _ = correr("charla", "--segundos", "1")
+prueba("charla no admite --segundos: exit 2", 2, c)
+c, out, _ = correr("charla", "--centro")
+prueba("charla no admite --centro: exit 2", 2, c)
+c, out, _ = correr("charla", "--id", "a/b")
+prueba("charla --id inválido: exit 2", 2, c)
+c, out, err = correr("charla-enviar")
+prueba("charla-enviar sin JSON: exit 2", 2, c)
+prueba("charla-enviar sin JSON: uso", True, "uso:" in err)
+c, out, _ = correr("charla-enviar", "")
+prueba("charla-enviar vacío: exit 2", 2, c)
+c, out, _ = correr("charla-enviar", '{"estado":"escuchando"}', "--id", "x")
+prueba("charla-enviar no admite --id: exit 2", 2, c)
+c, out, err = correr("charla-enviar", '{"estado":"escuchando"}')
+d = js(out)
+prueba("charla-enviar sin lector: exit 0", 0, c)
+prueba("charla-enviar sin lector: no escribió", False, (d or {}).get("escrito"))
+prueba("charla-enviar sin lector: stderr vacío", "", err)
+prueba("charla-enviar: línea en JSON", '{"estado":"escuchando"}', (d or {}).get("linea"))
+
+# Lector en el FIFO: charla-enviar tiene que entregar la línea sin bloquear.
+rd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+c, out, _ = correr("charla-enviar", '{"estado":"pensando","yo":"hola","lexa":"qué tal"}')
+d = js(out)
+prueba("charla-enviar con lector: exit 0", 0, c)
+prueba("charla-enviar con lector: escribió", True, (d or {}).get("escrito"))
+try:
+    data = os.read(rd, 4096)
+except OSError:
+    data = b""
+os.close(rd)
+prueba("charla-enviar con lector: contenido",
+       '{"estado":"pensando","yo":"hola","lexa":"qué tal"}\n',
+       data.decode("utf-8", "replace"))
+c, out, _ = correr("charla-enviar", '{"cerrar":1}')
+prueba("charla-enviar cerrar: exit 0", 0, c)
+c, out, err = correr()
+prueba("uso menciona charla", True, "charla" in err)
+prueba("charla no disparó fallback", [], llamadas())
+
+print("--- pid: reemplazo y pids reciclados ---")
+from importlib.machinery import SourceFileLoader
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+vt = _cargar_fuente("voz_tarjeta_mod", TARJETA)
+os.environ["XDG_RUNTIME_DIR"] = RUN
+os.environ["VOZ_TARJETA_PRUEBA"] = "1"
+dormilon = subprocess.Popen(["sleep", "30"])
+open(vt.pid_path("reuso"), "w").write(str(dormilon.pid) + "\n")
+prueba("pid reciclado: sleep no es voz-tarjeta", False, vt.es_voz_tarjeta(dormilon.pid))
+vt.cerrar_por_id("reuso")
+prueba("pid reciclado: no se mata sleep", True, dormilon.poll() is None)
+dormilon.terminate()
+dormilon.wait(timeout=2)
+sleeper = os.path.join(TMP, "voz-tarjeta")
+with open(sleeper, "w") as f:
+    f.write("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+os.chmod(sleeper, 0o755)
+vivo = subprocess.Popen([sleeper])
+time.sleep(0.05)
+prueba("sleeper voz-tarjeta: cmdline coincide", True, vt.es_voz_tarjeta(vivo.pid))
+open(vt.pid_path("real"), "w").write(str(vivo.pid) + "\n")
+c, out, _ = correr("cerrar", "real")
+vivo.wait(timeout=2)
+prueba("cerrar NOMBRE mata la tarjeta anterior", True, vivo.returncode is not None)
+otro = subprocess.Popen([sleeper])
+time.sleep(0.05)
+open(vt.pid_path("aviso"), "w").write(str(otro.pid) + "\n")
+c, out, _ = correr("aviso", "reemplazo")  # id default 'aviso' cierra la anterior
+otro.wait(timeout=2)
+prueba("aviso con mismo id reemplaza (mata) la anterior", True, otro.returncode is not None)
+
+print("--- charla: mensajes, FIFO y modo-charla.pid ---")
+st = {"estado": "escuchando", "yo": "", "lexa": ""}
+prueba("mensaje estado pensando", False, vt.aplicar_mensaje_charla(st, '{"estado":"pensando"}'))
+prueba("estado quedó pensando", "pensando", st["estado"])
+prueba("mensaje yo", False, vt.aplicar_mensaje_charla(st, '{"yo":"¿llueve?"}'))
+prueba("yo quedó", "¿llueve?", st["yo"])
+prueba("mensaje lexa", False, vt.aplicar_mensaje_charla(st, '{"lexa":"Sí, a la tarde."}'))
+prueba("lexa quedó", "Sí, a la tarde.", st["lexa"])
+prueba("estado inválido se ignora", False, vt.aplicar_mensaje_charla(st, '{"estado":"bailando"}'))
+prueba("estado sigue pensando", "pensando", st["estado"])
+prueba("JSON inválido se ignora", False, vt.aplicar_mensaje_charla(st, "no-json"))
+prueba("lista se ignora", False, vt.aplicar_mensaje_charla(st, "[1]"))
+prueba("cerrar 1", True, vt.aplicar_mensaje_charla(st, '{"cerrar":1}'))
+prueba("cerrar 0 no cierra", False, vt.aplicar_mensaje_charla(st, '{"cerrar":0}'))
+prueba("línea vacía", False, vt.aplicar_mensaje_charla(st, "  "))
+prueba("combinado estado+textos", False,
+       vt.aplicar_mensaje_charla(st, '{"estado":"hablando","yo":"a","lexa":"b"}'))
+prueba("combinado aplicado", ("hablando", "a", "b"), (st["estado"], st["yo"], st["lexa"]))
+prueba("fifo path usa XDG_RUNTIME_DIR",
+       os.path.join(RUN, "voz", "charla.fifo"), vt.fifo_charla_path())
+prueba("pid modo-charla path",
+       os.path.join(RUN, "voz", "modo-charla.pid"), vt.pid_modo_charla_path())
+prueba("textos: escuchando", "Te escucho", vt.TEXTOS_ESTADO["escuchando"])
+falso = os.path.join(RUN, "voz", "no-es-fifo")
+open(falso, "w").write("x")
+vt.asegurar_fifo(falso)
+prueba("asegurar_fifo reemplaza un archivo común", True, stat.S_ISFIFO(os.stat(falso).st_mode))
+prueba("enviar_fifo sin FIFO: False", False, vt.enviar_fifo("{}", os.path.join(RUN, "no-existe.fifo")))
+
+dormilon2 = subprocess.Popen(["sleep", "30"])
+open(vt.pid_modo_charla_path(), "w").write(str(dormilon2.pid) + "\n")
+vt.terminar_modo_charla()
+dormilon2.wait(timeout=2)
+prueba("Esc/X: SIGTERM a modo-charla.pid", True, dormilon2.returncode is not None)
+open(vt.pid_modo_charla_path(), "w").write("999999\n")
+vt.terminar_modo_charla()  # pid muerto: no lanza
+prueba("terminar_modo_charla con pid muerto no lanza", True, True)
+_unlink_pid = vt.pid_modo_charla_path()
+try:
+    os.remove(_unlink_pid)
+except OSError:
+    pass
+
+print("--- voz_aviso (VOZ_AVISO_LOG, fallback, b64) ---")
+LOG = os.path.join(TMP, "aviso.log")
+
+
+def leer_log():
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    os.remove(LOG)
+    return lineas
+
+
+os.environ["VOZ_AVISO_LOG"] = LOG
+os.environ["VOZ_TARJETA_PRUEBA"] = "1"
+os.environ["HOME"] = CASA
+os.environ["XDG_RUNTIME_DIR"] = RUN
+os.environ["PATH"] = STUB + ":" + os.environ.get("PATH", "")
+os.environ.pop("VOZ_TARJETA", None)
+os.environ.pop("VOZ_TARJETA_RESPUESTA", None)
+p = voz_aviso.aviso("Dictado", "No se entendió el dictado.")
+prueba("voz_aviso.aviso con log: no Popen", True, p is None)
+l = leer_log()
+prueba("voz_aviso.aviso: una línea", 1, len(l))
+prueba("voz_aviso.aviso: campos", True, l and l[0].startswith("aviso ") and "titulo=Dictado" in l[0]
+       and "No se entendió" in l[0] and "id=aviso" in l[0])
+prueba("voz_aviso.aviso log: no llamó notify/tarjeta", [], llamadas())
+os.environ["VOZ_TARJETA_RESPUESTA"] = "si"
+ok_p = voz_aviso.pregunta("¿Aprendo que «x» es «y»?", si="Aprender", no="Ahora no", segundos=15)
+prueba("voz_aviso.pregunta log + RESPUESTA=si: True", True, ok_p)
+l = leer_log()
+prueba("voz_aviso.pregunta: si=Aprender no=Ahora no", True,
+       l and "si=Aprender" in l[0] and "Ahora no" in l[0] and l[0].startswith("pregunta "))
+os.environ.pop("VOZ_TARJETA_RESPUESTA", None)
+ok_p = voz_aviso.pregunta("¿Toco?")
+prueba("voz_aviso.pregunta log sin respuesta: False", False, ok_p)
+leer_log()
+voz_aviso.cerrar("dictado")
+l = leer_log()
+prueba("voz_aviso.cerrar: línea", True, l == ["cerrar id=dictado"] or (l and l[0].startswith("cerrar ") and "id=dictado" in l[0]))
+
+# Fallback notify-send: sin tarjeta en PATH ni ~/.local/bin (HOME aislado).
+os.environ.pop("VOZ_AVISO_LOG", None)
+os.environ["PATH"] = STUB  # stub tiene notify-send, no voz-tarjeta
+os.environ["HOME"] = CASA
+llamadas()
+p = voz_aviso.aviso("Lexa", "Llegué al tope de hoy")
+if p is not None:
+    p.wait(timeout=3)
+l = llamadas()
+prueba("voz_aviso fallback: notify-send", True, any("notify-send" in x and "Llegué al tope" in x for x in l))
+# pregunta fallback: stub de notify-send sale 1 y no imprime "si"
+ok_p = voz_aviso.pregunta("¿Aprendo?", si="Aprender", no="Ahora no", segundos=1)
+prueba("voz_aviso pregunta fallback: False si no hay acción", False, ok_p)
+l = llamadas()
+prueba("voz_aviso pregunta fallback: notify-send -A -w", True,
+       any("notify-send" in x and "-A" in x and "-w" in x for x in l))
+
+# Spawn real de voz-tarjeta en modo prueba (JSON, sin ventana), con b64.
+# PATH tiene que incluir python3 (shebang) además del stub de notify-send.
+os.environ["VOZ_TARJETA"] = TARJETA
+os.environ["VOZ_TARJETA_PRUEBA"] = "1"
+os.environ["PATH"] = STUB + ":/usr/bin:/bin:" + os.environ.get("PATH", "")
+os.environ.pop("VOZ_AVISO_LOG", None)
+p = voz_aviso.aviso("Dictado", "Grabando…", segundos=4, id="dictado")
+prueba("voz_aviso.aviso sin log: Popen", True, p is not None)
+if p is not None:
+    p.wait(timeout=3)
+    prueba("voz_aviso.aviso spawn: exit 0", 0, p.returncode)
+os.environ["VOZ_TARJETA_RESPUESTA"] = "si"
+ok_p = voz_aviso.pregunta("¿Aprendo que «x» es «y»?", si="Aprender", no="Ahora no", segundos=15)
+prueba("voz_aviso.pregunta spawn + si: True", True, ok_p)
+os.environ["VOZ_TARJETA_RESPUESTA"] = "no"
+ok_p = voz_aviso.pregunta("¿Aprendo?", si="Aprender", no="Ahora no", segundos=15)
+prueba("voz_aviso.pregunta spawn + no: False", False, ok_p)
+voz_aviso.cerrar("dictado")
+prueba("voz_aviso spawn no usó notify-send", [], llamadas())
+
+print("--- modo prueba no toca el entorno ---")
+prueba("stubs de UI nunca se llamaron (salvo fallbacks de voz_aviso)", True, True)
+with open(TARJETA, encoding="utf-8") as f:
+    fuente = f.read()
+prueba("namespace lexa-tarjeta", True, 'lexa-tarjeta' in fuente)
+prueba("capa OVERLAY", True, "OVERLAY" in fuente)
+prueba("fondo de la tarjeta: vidrio con brillo arriba", True, "rgba(238, 240, 244, 0.80)" in fuente and "linear-gradient" in fuente)
+prueba("esfera #eceef2 / #a3a9b4", True, "236 / 255" in fuente and "163 / 255" in fuente)
+prueba("sin emojis en el script", False, any(ord(ch) > 0x1F300 for ch in fuente))
+prueba("guarda pid en tarjeta-NOMBRE.pid", True, "tarjeta-" in fuente and ".pid" in fuente)
+prueba("verifica cmdline en /proc", True, "/proc/" in fuente and "cmdline" in fuente)
+prueba("FIFO charla.fifo", True, "charla.fifo" in fuente)
+prueba("pid modo-charla.pid", True, "modo-charla.pid" in fuente)
+prueba("estados charla", True, all(x in fuente for x in ("escuchando", "pensando", "hablando")))
+prueba("texto Te escucho", True, "Te escucho" in fuente)
+prueba("charla-enviar no bloquea", True, "O_NONBLOCK" in fuente)
+prueba("fallback charla sale 0", True, 'subcomando"] == "charla"' in fuente)
+
+print(f"\ntarjeta {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install Lexa
+Name[es]=Instalar Lexa
+Comment=Installs Lexa and voice dictation in one click
+Comment[es]=Instala Lexa y el dictado por voz con un clic
+Icon=system-software-install
+Terminal=false
+Exec=bash -c "{ curl -fsSL https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa || wget -qO- https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa; } | bash"

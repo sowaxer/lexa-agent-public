@@ -1,0 +1,6 @@
+{"salidas": [
+  {"id": 46, "nombre": "Altavoces integrados", "defecto": true, "pct": 70, "mute": false},
+  {"id": 52, "nombre": "Auriculares Bluetooth", "defecto": false, "pct": 55, "mute": false},
+  {"id": 61, "nombre": "HDMI / DisplayPort", "defecto": false, "pct": 40, "mute": false}],
+ "entradas": [
+  {"id": 48, "nombre": "Micrófono integrado", "defecto": true, "pct": 80, "mute": false}]}

@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+# Manos de Lexa (nivel 1): teclado encadenado. Los campos libres llegan en base64 url-safe
+# (voz_clave.codificar); {q} llega con quote_plus. Nunca empiezan con "setsid -f" (bloqueantes).
+#   voz-manos doc-nuevo google|writer
+#   voz-manos abrir-doc Q
+#   voz-manos escribir TEXTO_BASE64
+#   voz-manos tecla NOMBRE
+#   voz-manos esperar SEGUNDOS
+#   voz-manos dictar
+# VOZ_MANOS_PRUEBA=1 no ejecuta wtype/hyprctl/librewolf/xdg-open/voz-indicador: anota en
+# VOZ_MANOS_LOG (o stdout). VOZ_MANOS_VENTANA='{"class":..,"title":..}' fija la ventana.
+# VOZ_MANOS_DOCS=carpeta reemplaza Documents/Desktop/Downloads.
+import base64
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import types
+import unicodedata
+from urllib.parse import unquote_plus
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import voz_path  # noqa: F401 — ~/.local/bin real (voz_aviso)
+import voz_aviso
+import voz_portapapeles
+import voz_extension
+
+# Misma idea que hypr-dicta/voz_dictado.TERMINALES, más xterm.
+TERMINALES = ("kitty", "alacritty", "foot", "konsole", "ghostty", "wezterm", "terminal", "term", "xterm")
+EXT = {".odt", ".docx", ".doc", ".pdf", ".txt", ".md", ".ods", ".xlsx"}
+UMBRAL_DOC = 0.6
+TECLAS = {
+    "copiar": ["-M", "ctrl", "-k", "c", "-m", "ctrl"],
+    "pegar": ["-M", "ctrl", "-k", "v", "-m", "ctrl"],
+    "cortar": ["-M", "ctrl", "-k", "x", "-m", "ctrl"],
+    "seleccionar-todo": ["-M", "ctrl", "-k", "a", "-m", "ctrl"],
+    "deshacer": ["-M", "ctrl", "-k", "z", "-m", "ctrl"],
+    "rehacer": ["-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl"],
+    "guardar": ["-M", "ctrl", "-k", "s", "-m", "ctrl"],
+    "negrita": ["-M", "ctrl", "-k", "b", "-m", "ctrl"],
+    "cursiva": ["-M", "ctrl", "-k", "i", "-m", "ctrl"],
+    "subrayado": ["-M", "ctrl", "-k", "u", "-m", "ctrl"],
+    "enter": ["-k", "Return"],
+    "tab": ["-k", "Tab"],
+    "escape": ["-k", "Escape"],
+    "nueva-pestana": ["-M", "ctrl", "-k", "t", "-m", "ctrl"],
+    "buscar": ["-M", "ctrl", "-k", "f", "-m", "ctrl"],
+    "inicio": ["-k", "Home"],
+    "fin": ["-k", "End"],
+    "arriba": ["-k", "Page_Up"],
+    "abajo": ["-k", "Page_Down"],
+}
+# enter/cortar en terminal: no. pegar: solo con confirmación (puede ejecutar lo copiado).
+TECLAS_NO_TERMINAL = {"enter", "cortar"}
+PREGUNTA_PEGAR = "¿Pego lo copiado en la terminal?"
+DETALLE_PEGAR = "En una terminal eso puede ejecutar comandos."
+STATUS_DICTADO = os.path.expanduser("~/.config/hyprwhspr/recording_status")
+
+
+def prueba():
+    return os.environ.get("VOZ_MANOS_PRUEBA") == "1"
+
+
+def anotar(msg):
+    dest = os.environ.get("VOZ_MANOS_LOG")
+    if dest:
+        with open(dest, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    else:
+        print(msg)
+
+
+def avisar(msg):
+    print(msg)
+    if prueba():
+        anotar(f"voz-tarjeta aviso Lexa {msg}")
+        return
+    voz_aviso.aviso("Lexa", msg, id="lexa")
+
+
+def decodificar(valor):
+    return base64.urlsafe_b64decode(valor.encode("ascii")).decode("utf-8")
+
+
+def normalizar(s):
+    s = unicodedata.normalize("NFKD", s.lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w\s]", " ", s).split())
+
+
+def ventana_falsa():
+    raw = os.environ.get("VOZ_MANOS_VENTANA")
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    d.setdefault("class", "")
+    d.setdefault("title", "")
+    d.setdefault("address", "0x1")
+    return d
+
+
+def clientes():
+    if prueba():
+        anotar("hyprctl clients -j")
+        if os.environ.get("VOZ_MANOS_CLIENTES"):
+            return json.loads(os.environ["VOZ_MANOS_CLIENTES"])
+        v = ventana_falsa()
+        return [v] if v else []
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2).stdout
+        data = json.loads(out) if out.strip().startswith("[") else []
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def ventana_activa():
+    v = ventana_falsa()
+    if v is not None:
+        if prueba():
+            anotar("hyprctl activewindow -j")
+        return v
+    if prueba():
+        anotar("hyprctl activewindow -j")
+        return {"class": "", "title": "", "address": ""}
+    try:
+        out = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2).stdout
+        d = json.loads(out) if out.strip().startswith("{") else {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def en_terminal(clase=None):
+    if clase is None:
+        clase = str(ventana_activa().get("class") or "")
+    return any(t in clase.lower() for t in TERMINALES)
+
+
+def sin_confirmar(ventana):
+    """True si esa terminal no necesita el Sí/No antes de pegar (la decide una extensión local opcional,
+    voz_local.terminal_sin_confirmar). Sin extensión: siempre se pide confirmación."""
+    f = voz_extension.gancho("terminal_sin_confirmar")
+    try:
+        return bool(f and f(ventana))
+    except Exception:
+        return False
+
+
+def pegar_va_a_terminal():
+    """True si el Ctrl+V caería en una terminal que pide confirmación (ventana actual o la cadena
+    acaba de abrir una)."""
+    if os.environ.get("VOZ_MANOS_EN_TERMINAL") == "1":
+        return True
+    act = ventana_activa()
+    return en_terminal(str(act.get("class") or "")) and not sin_confirmar(act)
+
+
+def confirmar_pegar_terminal():
+    """Sí/No; sin contestar = No. No lee el portapapeles ni lo manda a la IA."""
+    if prueba():
+        anotar(f"voz-tarjeta confirmar {PREGUNTA_PEGAR}")
+        v = (os.environ.get("VOZ_TARJETA_RESPUESTA") or "").strip().lower()
+        return v in ("si", "sí", "yes", "tocar", "1")
+    return voz_aviso.pregunta(
+        PREGUNTA_PEGAR, detalle=DETALLE_PEGAR, si="Sí", no="No", segundos=20, id="lexa-pegar")
+
+
+def enfocar(address):
+    if not address:
+        return
+    # Hyprland con config en Lua: "focuswindow address:" da error; va hl.dsp.focus.
+    args = ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})']
+    if prueba():
+        anotar(" ".join(args))
+        return
+    subprocess.run(args, capture_output=True, timeout=2, check=False)
+
+
+def esperar_ventana(ok, timeout, extra=1.5):
+    t0 = time.time()
+    visto = None
+    while time.time() - t0 < timeout:
+        for c in clientes():
+            if ok(c):
+                visto = c
+                break
+        if visto:
+            enfocar(visto.get("address") or "")
+            act = ventana_activa()
+            if (act.get("address") or "") == (visto.get("address") or "") or ok(act):
+                if extra and not prueba():
+                    time.sleep(extra)
+                return visto
+        if prueba():
+            break
+        time.sleep(0.2)
+    return None
+
+
+def lanzar(argv):
+    if prueba():
+        anotar(" ".join(argv))
+        return
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def wtype_args(args, stdin=None):
+    argv = ["wtype", *args]
+    if prueba():
+        extra = "" if stdin is None else " " + stdin.replace("\n", "\\n")
+        anotar(" ".join(argv) + extra)
+        return
+    voz_portapapeles.teclear(args, stdin)   # wtype, ydotool o xdotool según la sesión
+
+
+def es_google(c):
+    t = str(c.get("title") or "").casefold()
+    return "google docs" in t or "documentos de google" in t
+
+
+def es_writer(c):
+    return "libreoffice-writer" in str(c.get("class") or "").lower()
+
+
+def doc_nuevo(tipo):
+    tipo = tipo.strip().lower()
+    if tipo == "google":
+        lanzar(["librewolf", "--new-window", "https://docs.new"])
+        v = esperar_ventana(es_google, 15)
+        if not v:
+            avisar("No apareció Google Docs")
+            return 1
+        return 0
+    if tipo == "writer":
+        lanzar(["libreoffice", "--writer"])
+        v = esperar_ventana(es_writer, 15)
+        if not v:
+            avisar("No apareció Writer")
+            return 1
+        return 0
+    print("uso: voz-manos doc-nuevo google|writer", file=sys.stderr)
+    return 2
+
+
+def carpetas_docs():
+    fijo = os.environ.get("VOZ_MANOS_DOCS")
+    if fijo:
+        return [fijo]
+    return [os.path.expanduser(p) for p in ("~/Documents", "~/Desktop", "~/Downloads")]
+
+
+def iter_docs():
+    for raiz in carpetas_docs():
+        raiz = os.path.abspath(raiz)
+        if not os.path.isdir(raiz):
+            continue
+        for dirpath, dirnames, filenames in os.walk(raiz):
+            rel = os.path.relpath(dirpath, raiz)
+            profundidad = 0 if rel == "." else rel.count(os.sep) + 1
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            if profundidad >= 3:
+                dirnames.clear()
+            for n in filenames:
+                if os.path.splitext(n)[1].lower() in EXT:
+                    path = os.path.join(dirpath, n)
+                    if os.path.isfile(path):
+                        yield path
+
+
+def parecido(q, path):
+    nombre = os.path.splitext(os.path.basename(path))[0]
+    a, b, c = normalizar(q), normalizar(nombre), normalizar(os.path.basename(path))
+    if not a:
+        return 0
+    mejor = 0
+    for cand in (b, c):
+        if not cand:
+            continue
+        if a == cand:
+            return 1.0
+        if a in cand or cand in a:
+            mejor = max(mejor, 0.9)
+        mejor = max(mejor, difflib.SequenceMatcher(None, a, cand).ratio())
+    return mejor
+
+
+def abrir_doc(q):
+    q = q.strip()
+    if not q:
+        print("uso: voz-manos abrir-doc Q", file=sys.stderr)
+        return 2
+    mejor, score = None, 0
+    for path in iter_docs():
+        s = parecido(q, path)
+        if s > score:
+            mejor, score = path, s
+    if not mejor or score < UMBRAL_DOC:
+        avisar(f"No encontré el documento {q}")
+        return 1
+    if prueba():
+        anotar(f"xdg-open {mejor}")
+        v = ventana_falsa()
+        if v:
+            enfocar(v.get("address") or "")
+        return 0
+    antes = {c.get("address") for c in clientes() if c.get("address")}
+    lanzar(["xdg-open", mejor])
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        nuevos = [c for c in clientes() if c.get("address") and c.get("address") not in antes]
+        if nuevos:
+            enfocar(nuevos[0].get("address") or "")
+            return 0
+        time.sleep(0.2)
+    avisar(f"No apareció la ventana de {os.path.basename(mejor)}")
+    return 1
+
+
+def escribir(b64):
+    try:
+        texto = decodificar(b64)
+    except Exception:
+        print("voz-manos escribir: texto inválido", file=sys.stderr)
+        return 2
+    if en_terminal():
+        avisar("No escribo en una terminal")
+        return 1
+    partes = texto.split("\n")
+    for i, linea in enumerate(partes):
+        if linea:
+            wtype_args(["-"], stdin=linea)
+        if i < len(partes) - 1:
+            wtype_args(["-k", "Return"])
+    return 0
+
+
+def tecla(nombre):
+    nombre = nombre.strip().lower()
+    if nombre not in TECLAS:
+        avisar(f"No hay tecla «{nombre}»")
+        return 1
+    if nombre == "pegar" and pegar_va_a_terminal():
+        if not confirmar_pegar_terminal():
+            avisar("No pegué nada")
+            return 1
+    elif nombre in TECLAS_NO_TERMINAL and en_terminal():
+        avisar("Esa tecla no se usa en una terminal")
+        return 1
+    wtype_args(TECLAS[nombre])
+    return 0
+
+
+def esperar(valor):
+    try:
+        n = float(str(valor).replace(",", "."))
+    except ValueError:
+        print("uso: voz-manos esperar SEGUNDOS", file=sys.stderr)
+        return 2
+    if not 0.5 <= n <= 5:
+        avisar("Espera de 0,5 a 5 segundos")
+        return 1
+    if prueba():
+        anotar(f"esperar {n}")
+        return 0
+    time.sleep(n)
+    return 0
+
+
+def grabando():
+    try:
+        with open(STATUS_DICTADO, encoding="utf-8") as f:
+            return f.read().strip().lower() == "true"
+    except OSError:
+        return False
+
+
+def dictar():
+    if grabando():
+        avisar("Ya estoy dictando")
+        return 1
+    if prueba():
+        anotar("voz-indicador")
+        avisar("Dictando: tocá Copilot para terminar")
+        return 0
+    subprocess.Popen(["voz-indicador"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    avisar("Dictando: tocá Copilot para terminar")
+    return 0
+
+
+def terminales_visibles():
+    """Terminales del workspace activo, de izquierda a derecha."""
+    act = ventana_activa()
+    ws = (act.get("workspace") or {}).get("id")
+    lista = [c for c in clientes()
+             if en_terminal(str(c.get("class") or ""))
+             and (ws is None or (c.get("workspace") or {}).get("id") == ws)]
+    return sorted(lista, key=lambda c: (c.get("at") or [0, 0])[0])
+
+
+def leer_seleccion():
+    """Texto seleccionado (selección primaria). Solo local: no sale a la IA ni a la red."""
+    if prueba():
+        anotar("wl-paste -p")
+        return os.environ.get("VOZ_MANOS_SELECCION", "")
+    try:
+        datos = voz_portapapeles.leer(True)
+        return datos.decode("utf-8", "replace") if datos else ""
+    except Exception:
+        return ""
+
+
+def mover_terminal(desde, hacia):
+    """Copia lo seleccionado en una terminal y lo pega en la otra, con Sí/No antes de pegar."""
+    lado = {"izquierda": 0, "derecha": -1}
+    if desde not in lado or hacia not in lado or desde == hacia:
+        avisar("Decime de qué lado a qué lado")
+        return 2
+    terms = terminales_visibles()
+    if len(terms) < 2:
+        avisar("Necesito dos terminales en este workspace")
+        return 1
+    origen, destino = terms[lado[desde]], terms[lado[hacia]]
+    enfocar(origen.get("address") or "")
+    texto = leer_seleccion()
+    if not texto.strip():
+        avisar(f"No hay nada seleccionado en la terminal de la {desde}")
+        return 1
+    if prueba():
+        anotar("wl-copy")
+    else:
+        voz_portapapeles.escribir(texto.encode("utf-8"))
+    enfocar(destino.get("address") or "")
+    if not sin_confirmar(destino) and not confirmar_pegar_terminal():
+        avisar("No pegué nada")
+        return 1
+    wtype_args(["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"])
+    return 0
+
+
+def carpeta_proyecto(q):
+    """Carpeta que mejor se parece a q: ~ y las subcarpetas de ~/proyectos y ~/Projects. Sin q: ~."""
+    home = os.path.expanduser("~")
+    q = re.sub(r"^(la |el )?(carpeta|proyecto) (de )?", "", normalizar(q))
+    if not q:
+        return home
+    bases = [home, os.path.join(home, "proyectos"), os.path.join(home, "Projects")]
+    mejor, score = None, 0
+    for base in bases:
+        try:
+            nombres = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for n in nombres:
+            path = os.path.join(base, n)
+            if n.startswith(".") or not os.path.isdir(path):
+                continue
+            sc = parecido(q, path) + (0.05 if os.path.isdir(os.path.join(path, ".git")) else 0)
+            if sc > score:
+                mejor, score = path, sc
+    return mejor if score >= UMBRAL_DOC else None
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("uso: voz-manos doc-nuevo|abrir-doc|escribir|tecla|esperar|dictar", file=sys.stderr)
+        return 2
+    cmd = sys.argv[1]
+    if cmd == "doc-nuevo" and len(sys.argv) == 3:
+        return doc_nuevo(sys.argv[2])
+    if cmd == "abrir-doc" and len(sys.argv) >= 3:
+        return abrir_doc(unquote_plus(" ".join(sys.argv[2:])))
+    if cmd == "escribir" and len(sys.argv) == 3:
+        return escribir(sys.argv[2])
+    if cmd == "tecla" and len(sys.argv) == 3:
+        return tecla(sys.argv[2])
+    if cmd == "esperar" and len(sys.argv) == 3:
+        return esperar(sys.argv[2])
+    if cmd == "dictar" and len(sys.argv) == 2:
+        return dictar()
+    if cmd == "mover-terminal" and len(sys.argv) == 4:
+        return mover_terminal(sys.argv[2], sys.argv[3])
+    # órdenes extra de la extensión local opcional (voz_local.comando_manos); sin ella no existen
+    extra = voz_extension.gancho("comando_manos")
+    if extra:
+        r = extra(types.SimpleNamespace(**globals()), cmd, sys.argv[2:])
+        if r is not None:
+            return r
+    print("uso: voz-manos doc-nuevo|abrir-doc|escribir|tecla|esperar|dictar", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

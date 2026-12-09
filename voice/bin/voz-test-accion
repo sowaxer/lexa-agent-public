@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+# Pruebas de voz-accion (mail y documento): sin abrir navegador ni LibreOffice, sin red.
+# Por defecto usa los scripts de esta carpeta (el repo), no los instalados.
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from urllib.parse import quote, unquote, parse_qs, urlparse
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("VOZ_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.isdir(os.path.join(REPO, "config")):
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    _alt = os.path.join(_root, "voice") if _root else ""
+    if _alt and os.path.isdir(os.path.join(_alt, "config")):
+        REPO = _alt
+    else:
+        raise SystemExit("Falta VOZ_REPO o LEXA_AGENT_ROOT apuntando al módulo voice")
+CASA_REAL = os.path.expanduser("~")
+
+ok = total = 0
+TMP = tempfile.mkdtemp(prefix="voz-test-accion.")
+CASA = os.path.join(TMP, "home")
+LLAMADAS = os.path.join(TMP, "llamadas")
+NET = os.path.join(TMP, "red.log")
+PWN = os.path.join(TMP, "pwned")
+URL_FILE = os.path.join(TMP, "url")
+DOC_FILE = os.path.join(TMP, "doc")
+STUB = os.path.join(TMP, "stub")
+CONTACTOS = os.path.join(CASA, ".config", "voz", "contactos.txt")
+DOCS = os.path.join(CASA, "Documents", "Dictados")
+os.makedirs(os.path.join(CASA, ".config", "voz"))
+os.makedirs(STUB)
+# HOME temporal ANTES de importar: voz_llm.RUTA usa expanduser y no debe apuntar a la key real.
+os.environ["HOME"] = CASA
+
+sys.path.insert(0, BIN)
+from voz_clave import codificar  # noqa: E402
+
+PROTON = "https://mail.proton.me/inbox/#mailto="
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+# Stubs: solo anotan argumentos. setsid -f corre el comando (sin fork) para que quede el log.
+for p in ("notify-send", "voz-tarjeta", "librewolf", "xdg-open", "libreoffice", "soffice", "firefox",
+          "setsid", "curl", "wget", "whoami", "id", "touch", "bash", "sh"):
+    path = os.path.join(STUB, p)
+    if p == "setsid":
+        cuerpo = f'''#!/bin/sh
+echo "setsid $*" >> "{LLAMADAS}"
+if [ "$1" = "-f" ]; then shift; fi
+[ $# -eq 0 ] && exit 0
+exec "$@"
+'''
+    elif p == "librewolf" or p == "firefox" or p == "xdg-open":
+        cuerpo = f'''#!/bin/sh
+echo "{p} $*" >> "{LLAMADAS}"
+printf '%s\\n' "$*" > "{URL_FILE}"
+exit 0
+'''
+    elif p == "libreoffice" or p == "soffice":
+        cuerpo = f'''#!/bin/sh
+echo "{p} $*" >> "{LLAMADAS}"
+printf '%s\\n' "$*" > "{DOC_FILE}"
+exit 0
+'''
+    elif p in ("curl", "wget"):
+        cuerpo = f'''#!/bin/sh
+echo "RED $0 $*" >> "{NET}"
+echo "{p} $*" >> "{LLAMADAS}"
+exit 1
+'''
+    elif p in ("whoami", "id", "touch"):
+        cuerpo = f'''#!/bin/sh
+echo "INYECCION $0 $*" >> "{PWN}"
+echo "{p} $*" >> "{LLAMADAS}"
+exit 0
+'''
+    elif p in ("bash", "sh"):
+        # No reemplazar el intérprete de los stubs: solo registrar si voz-accion los llama con -c.
+        continue
+    else:
+        cuerpo = f'''#!/bin/sh
+echo "{p} $*" >> "{LLAMADAS}"
+exit 0
+'''
+    with open(path, "w") as f:
+        f.write(cuerpo)
+    os.chmod(path, 0o755)
+
+with open(CONTACTOS, "w", encoding="utf-8") as f:
+    f.write("# comentarios y mails inválidos se ignoran\n")
+    f.write("Jorge Pérez|jorge@ejemplo.com\n")
+    f.write("papá|papa@ejemplo.com\n")
+    f.write("roto|no-es-un-mail\n")
+os.chmod(CONTACTOS, 0o600)
+
+ENV = {
+    **os.environ,
+    "HOME": CASA,
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_TARJETA_PRUEBA": "1",
+    "VOZ_TARJETA": os.path.join(STUB, "voz-tarjeta"),
+}
+for k in ("VOZ_IA", "VOZ_IA_FAKE", "VOZ_IA_FAKE_TEXTO"):
+    ENV.pop(k, None)
+
+
+def llamadas():
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    try:
+        os.remove(LLAMADAS)
+    except OSError:
+        pass
+    return lineas
+
+
+def esperar_archivo(path, timeout=1.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return True
+        time.sleep(0.05)
+    return os.path.exists(path)
+
+
+def accion(*args):
+    for leftover in (URL_FILE, DOC_FILE):
+        try:
+            os.remove(leftover)
+        except OSError:
+            pass
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-accion"), *args],
+                       env=ENV, capture_output=True, text=True, timeout=15)
+    time.sleep(0.15)
+    return r.returncode, r.stdout, r.stderr, llamadas()
+
+
+def mail_args(contacto, asunto, cuerpo):
+    return ["mail", codificar(contacto), codificar(asunto), codificar(cuerpo)]
+
+
+def url_abierta(lineas):
+    if os.path.exists(URL_FILE):
+        return open(URL_FILE, encoding="utf-8").read().strip()
+    for x in lineas:
+        for pref in ("librewolf ", "firefox ", "xdg-open "):
+            if x.startswith(pref):
+                return x.split(" ", 1)[1]
+        if "librewolf " in x:
+            return x.split("librewolf ", 1)[1]
+    return ""
+
+
+def proton_url(direccion, asunto, cuerpo):
+    mailto = f"mailto:{quote(direccion, safe='@')}?subject={quote(asunto, safe='')}&body={quote(cuerpo, safe='')}"
+    return PROTON + quote(mailto, safe="")
+
+
+def parsear_mailto(url):
+    if not url.startswith(PROTON):
+        return "", "", ""
+    mailto = unquote(url[len(PROTON):])
+    u = urlparse(mailto)
+    q = parse_qs(u.query, keep_blank_values=True)
+    dest = unquote(u.path)
+    asunto = (q.get("subject") or [""])[0]
+    cuerpo = (q.get("body") or [""])[0]
+    return dest, asunto, cuerpo
+
+
+prueba("HOME de prueba ≠ casa real", True, os.path.realpath(CASA) != os.path.realpath(CASA_REAL))
+prueba("contactos.txt de prueba, no el real", True, CASA_REAL not in CONTACTOS)
+
+# --- 1) contacto conocido: URL de Proton con mailto, NUNCA envía ---
+print("--- mail conocido ---")
+asunto, cuerpo = "Reunión mañana", "Llego a las 8."
+cod, out, err, l = accion(*mail_args("Jorge Pérez", asunto, cuerpo))
+url = url_abierta(l)
+esperar_archivo(URL_FILE)
+url = url or url_abierta(l)
+dest, asu, cue = parsear_mailto(url)
+prueba("conocido: exit 0", 0, cod)
+prueba("conocido: abre Proton Mail (librewolf)", True,
+       any("librewolf" in x for x in l) or url.startswith(PROTON))
+prueba("conocido: URL es el manejador mailto de Proton", True, url.startswith(PROTON))
+prueba("conocido: destinatario de contactos.txt", "jorge@ejemplo.com", dest)
+prueba("conocido: asunto y cuerpo", (asunto, cuerpo), (asu, cue))
+prueba("conocido: URL armada como quote(mailto)", proton_url("jorge@ejemplo.com", asunto, cuerpo), url)
+prueba("conocido: no envía (no hay /send ni API)", True,
+       "/send" not in url.lower() and "api" not in url.lower())
+prueba("conocido: avisa borrador", True, any("voz-tarjeta" in x for x in l) or "Borrador" in out)
+prueba("conocido: no usó xdg-open", False, any(x.startswith("xdg-open ") for x in l))
+
+cod, _, _, l = accion(*mail_args("papá", "Hola", "Chau"))
+url = url_abierta(l)
+dest, _, _ = parsear_mailto(url)
+prueba("papá (tilde / fuzzy): mail de contactos", "papa@ejemplo.com", dest)
+
+# --- 2) contacto desconocido: tarjeta, no abre nada ---
+print("--- mail desconocido ---")
+cod, out, err, l = accion(*mail_args("Zzinventado", "Hola", "Chau"))
+url = url_abierta(l)
+prueba("desconocido: exit 1", 1, cod)
+prueba("desconocido: avisa (tarjeta)", True, any("voz-tarjeta" in x for x in l) or "No tengo" in out)
+prueba("desconocido: no abre librewolf ni xdg-open ni firefox", False,
+       any(x.startswith(("librewolf ", "xdg-open ", "firefox ", "setsid ")) and "librewolf" in x
+           for x in l) or bool(url))
+prueba("desconocido: no hay URL", "", url)
+
+# --- 3) inyección: comillas, $() y backticks no se ejecutan ---
+print("--- inyección ---")
+if os.path.exists(PWN):
+    os.remove(PWN)
+asunto_mal = 'Reunión "$(whoami)" y `id` y $HOME'
+cuerpo_mal = 'Hola $(touch %s) `touch %s` y $(whoami) y "comillas"' % (PWN, PWN)
+cod, _, _, l = accion(*mail_args("Jorge Pérez", asunto_mal, cuerpo_mal))
+url = url_abierta(l)
+dest, asu, cue = parsear_mailto(url)
+pwn = open(PWN, encoding="utf-8").read() if os.path.exists(PWN) else ""
+prueba("inyección: exit 0 (armó el borrador)", 0, cod)
+prueba("inyección: destinatario intacto", "jorge@ejemplo.com", dest)
+prueba("inyección: asunto literal (comillas, $(), backticks)", asunto_mal, asu)
+prueba("inyección: cuerpo literal", cuerpo_mal, cue)
+prueba("inyección: whoami/id/touch no corrieron", "", pwn)
+prueba("inyección: $() quedó en la URL (codificado, no ejecutado)", True,
+       "whoami" in url or quote("$(whoami)", safe="") in url or "%24" in url)
+
+# --- 4) documento nuevo y no pisar ---
+print("--- documento ---")
+texto = "Reunión con el cliente el lunes.\nHay que llevar el informe anual."
+cod, out, err, l = accion("documento", codificar(texto))
+esperar_archivo(DOC_FILE)
+docs = sorted(n for n in (os.listdir(DOCS) if os.path.isdir(DOCS) else []) if n.endswith(".odt"))
+prueba("documento: exit 0", 0, cod)
+prueba("documento: creó un .odt en ~/Documents/Dictados de la casa temporal", 1, len(docs))
+prueba("documento: no usó la carpeta real", True, CASA_REAL not in DOCS)
+path1 = os.path.join(DOCS, docs[0]) if docs else ""
+prueba("documento: el archivo existe", True, os.path.isfile(path1))
+prueba("documento: abrió Writer (libreoffice --writer)", True,
+       any("libreoffice" in x and "--writer" in x for x in l)
+       or (os.path.exists(DOC_FILE) and "--writer" in open(DOC_FILE, encoding="utf-8").read()))
+prueba("documento: avisa 'Documento nuevo'", True, "Documento nuevo" in out
+       or any("Documento nuevo" in x for x in l))
+bytes1 = open(path1, "rb").read() if path1 else b""
+with zipfile.ZipFile(path1) as z:
+    xml = z.read("content.xml").decode("utf-8")
+    tipos = z.namelist()
+prueba("documento: es un odt (mimetype + content.xml)", True,
+       "mimetype" in tipos and "content.xml" in tipos)
+prueba("documento: el texto está en content.xml", True,
+       "Reunión con el cliente el lunes." in xml and "informe anual" in xml)
+
+# segundo: si ya existe, crea (2) sin pisar
+cod, out, err, l = accion("documento", codificar(texto))
+docs2 = sorted(n for n in os.listdir(DOCS) if n.endswith(".odt"))
+prueba("ya existe: no pisa, hay 2 .odt", 2, len(docs2))
+prueba("ya existe: el primero sigue igual", bytes1, open(path1, "rb").read())
+base, ext = os.path.splitext(docs[0])
+esperado2 = f"{base} (2).odt"
+if esperado2 in docs2:
+    prueba("ya existe: el segundo se llama '(2)'", True, True)
+    path2 = os.path.join(DOCS, esperado2)
+else:
+    # si cambió el minuto entre las dos llamadas, hay otro timestamp; igual no pisó
+    prueba("ya existe: el segundo se llama '(2)' (o timestamp nuevo, sin pisar)", True, len(docs2) == 2)
+    path2 = os.path.join(DOCS, [n for n in docs2 if n != docs[0]][0])
+prueba("ya existe: avisó el nombre nuevo", True, os.path.basename(path2) in out
+       or any(os.path.basename(path2) in x for x in l) or "Documento nuevo" in out)
+
+# documento con inyección y caracteres raros: no se ejecuta, se escapa en XML
+if os.path.exists(PWN):
+    os.remove(PWN)
+texto_mal = 'Hola "$(whoami)" `id` <script> y & más'
+cod, _, _, l = accion("documento", codificar(texto_mal))
+pwn = open(PWN, encoding="utf-8").read() if os.path.exists(PWN) else ""
+docs3 = sorted(n for n in os.listdir(DOCS) if n.endswith(".odt"))
+ultimo = os.path.join(DOCS, [n for n in docs3 if n not in docs2][0]) if len(docs3) > len(docs2) else path2
+with zipfile.ZipFile(ultimo) as z:
+    xml = z.read("content.xml").decode("utf-8")
+prueba("documento inyección: whoami/id no corrieron", "", pwn)
+prueba("documento inyección: < se escapa en XML", True, "<script>" not in xml and "&lt;script&gt;" in xml)
+prueba("documento inyección: el texto literal está", True, "$(whoami)" in xml or "whoami" in xml)
+
+# uso incorrecto
+cod, _, err, _ = accion()
+prueba("sin args: exit 2", 2, cod)
+
+red = open(NET, encoding="utf-8").read() if os.path.exists(NET) else ""
+prueba("curl/wget no se usaron", "", red)
+prueba("plantilla contactos del repo existe", True,
+       os.path.isfile(os.path.join(REPO, "config", "contactos.txt.ejemplo")))
+
+os.environ.setdefault("HYPRLAND_INSTANCE_SIGNATURE", "prueba")  # planificar solo arma hyprctl dispatch en Hyprland
+# YouTube directo: sin comandos que sobran, y en otro workspace con la ruta entera (Hyprland no ve ~/.local/bin).
+import voz_clave  # noqa: E402
+CANAL, ULTIMO = 'setsid -f voz-youtube canal "la+cobra"', 'setsid -f voz-youtube ultimo "la+cobra"'
+prueba("youtube: canal + último video del mismo canal = solo el video", [ULTIMO], voz_clave.planificar([CANAL, ULTIMO], [])[0])
+prueba("youtube: abrir YouTube + poné X = solo poné X", ['setsid -f voz-youtube poner "x"'],
+       voz_clave.planificar(["setsid -f librewolf https://www.youtube.com", 'setsid -f voz-youtube poner "x"'], [])[0])
+prueba("youtube: canal de otro artista se queda", 2, len(voz_clave.sin_redundantes([CANAL, 'setsid -f voz-youtube poner "otro"'])))
+plan = voz_clave.planificar(["setsid -f librewolf https://mail.proton.me", ULTIMO], [])[0]
+prueba("youtube: en workspace nuevo va con la ruta entera", True, any("/voz-youtube ultimo" in c and "[==[/" in c for c in plan))
+
+# Lexa más inteligente: frases largas a la IA, contexto de las últimas órdenes, y si IA falla queda el local.
+import tempfile as _tf  # noqa: E402
+os.environ["VOZ_CONTEXTO"] = os.path.join(_tf.mkdtemp(prefix="voz-test-contexto."), "ultimas.json")
+voz_clave.recordar_orden("poné el último video de musica", [("pone el ultimo video de musica", "x")], ahora=1000)
+prueba("contexto: se guarda y se lee", ["pone el ultimo video de musica"], [h for o in voz_clave.leer_contexto(1010) for h in o["hizo"]])
+prueba("contexto: a los 2 minutos ya no vale", [], voz_clave.leer_contexto(1000 + voz_clave.CONTEXTO_S + 1))
+for i in range(5):
+    voz_clave.recordar_orden(f"orden {i}", [(f"o{i}", "x")], ahora=2000 + i)
+prueba("contexto: guarda solo las últimas 3", ["orden 2", "orden 3", "orden 4"], [o["dijo"] for o in voz_clave.leer_contexto(2010)])
+
+_vistas = []
+_orig_ia = voz_clave.preguntar_ia
+COMANDOS_REALES = os.path.join(_tf.mkdtemp(), "comandos.txt")
+with open(COMANDOS_REALES, "w", encoding="utf-8") as _f:
+    _f.write("abrir youtube|open youtube=setsid -f librewolf https://www.youtube.com\n"
+             "abrir spotify|open spotify=setsid -f voz-spotify https://open.spotify.com\n"
+             "abrir terminal|abrir kitty=setsid -f kitty\n"
+             "busca {q} en youtube=setsid -f librewolf \"https://www.youtube.com/results?search_query={q}\"\n")
+NOCORR = os.path.join(_tf.mkdtemp(), "nada.txt")
+voz_clave.preguntar_ia = lambda frase, path: (_vistas.append(frase), None)[1]
+larga = "abri youtube y despues abri spotify y tambien abri la terminal por favor"
+_, _, st, res, _ = voz_clave.procesar(larga, COMANDOS_REALES, NOCORR, usar_ia=True)
+prueba("larga (8+ palabras) que el local entiende entera: no va a la IA (0 tokens)", [], _vistas)
+_vistas.clear()
+larga2 = "abri youtube y despues abri spotify y tambien haceme el favor de contarme algo raro sobre las nubes"
+voz_clave.procesar(larga2, COMANDOS_REALES, NOCORR, usar_ia=True)
+prueba("larga (8+ palabras) que el local entiende a medias: va a la IA", [larga2], _vistas)
+_vistas.clear()
+prueba("larga: si IA no responde, queda lo que entendió el local", ("MATCH", 3), (st, len(res)))
+_vistas.clear()
+voz_clave.procesar("abri youtube", COMANDOS_REALES, NOCORR, usar_ia=True)
+prueba("corta: no va a la IA (local, gratis)", [], _vistas)
+voz_clave.preguntar_ia = _orig_ia
+
+_reglas = []
+_orig_ct = voz_clave.voz_llm.consultar_texto
+_orig_key, _orig_permitir = voz_clave.voz_llm.leer_key, voz_clave.voz_llm.permitir
+voz_clave.voz_llm.leer_key = lambda *a, **k: "key-de-mentira"
+voz_clave.voz_llm.permitir = lambda *a, **k: True
+
+def _fake_ct(system, user, **k):
+    _reglas.append(system)
+    return {"texto": '{"comandos": []}', "uso": {}, "modelo": "fake", "raw": {}}
+
+voz_clave.voz_llm.consultar_texto = _fake_ct
+voz_clave.recordar_orden("poné el último video de musica", [("pone el ultimo video de musica", "x")])
+voz_clave.preguntar_ia("poné otro", COMANDOS_REALES)
+prueba("contexto: IA recibe la orden anterior", True, bool(_reglas) and "pone el ultimo video de musica" in _reglas[-1])
+os.remove(os.environ["VOZ_CONTEXTO"])
+_reglas.clear()
+voz_clave.preguntar_ia("poné otro", COMANDOS_REALES)
+prueba("contexto: sin órdenes recientes no se agrega nada", True, bool(_reglas) and "Ordenes anteriores" not in _reglas[-1])
+voz_clave.voz_llm.consultar_texto, voz_clave.voz_llm.leer_key = _orig_ct, _orig_key
+voz_clave.voz_llm.permitir = _orig_permitir
+
+print(f"\naccion {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

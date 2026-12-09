@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Herramientas de la charla, sin red: flujo con tool_use, permisos por frase y bloqueo de órdenes tras leer."""
+import sys,os,json,io
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_llm as L
+def ev(*a): return [b"data: "+json.dumps(x).encode()+b"\n" for x in a]
+R=[ev({"type":"message_start","message":{"usage":{"input_tokens":5}}},
+ {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}},
+ {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}},
+ {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"S"}},
+ {"type":"content_block_stop","index":0},
+ {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}},
+ {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Miro."}},
+ {"type":"content_block_stop","index":1},
+ {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"leer_tareas","input":{}}},
+ {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":"}},
+ {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"1}"}},
+ {"type":"content_block_stop","index":2},
+ {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}),
+ ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},
+ {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Tenés dos."}},
+ {"type":"content_block_stop","index":0},{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}})]
+pedidos=[]
+class Resp:
+    status=200
+    def __init__(s,x): s.x=x
+    def __iter__(s): return iter(s.x)
+def abrir(raw,cab,t):
+    pedidos.append(json.loads(raw)); return Resp(R[len(pedidos)-1])
+L._abrir_flujo=abrir
+class H:
+    def defs(s): return [{"name":"leer_tareas","description":"x","input_schema":{"type":"object","properties":{}}}]
+    def correr(s,n,d): s.v=(n,d); return "dos tareas"
+    def marcar_lectura(s): pass
+h=H();oido=[]
+r=L.consultar_texto("sys","hola",key="k",al_texto=oido.append,herramientas=h,registrar=False,modelo="claude-sonnet-5-5",sin_pensar=True)
+ok=[r["texto"]=="Miro. Tenés dos.",oido==["Miro.","Tenés dos."],h.v==("leer_tareas",{"a":1}),
+ pedidos[1]["messages"][-1]["content"][0]["tool_use_id"]=="t1",pedidos[1]["messages"][-2]["content"][0]["signature"]=="S","_json" not in str(pedidos[1])]
+print('flujo',ok,all(ok))
+import voz_herramientas as V
+a=V.Herramientas("che, qué hora es");b=V.Herramientas("explicame qué estoy viendo");c=V.Herramientas("tengo mails nuevos?");d=V.Herramientas("y el segundo?",[{"rol":"user","texto":"tengo mails?"}])
+n=lambda h:[x["name"] for x in h.defs()]
+print(n(a),n(b),n(c),n(d),sep=' | ')
+x=V.Herramientas("hola",orden=lambda f:True);x.leyo=True;print(x.correr("ejecutar_orden",{"orden":"abri"})[:10])

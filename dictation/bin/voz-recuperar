@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Recupera un dictado perdido: vuelve a transcribir la copia de audio que guarda voz-indicador (en RAM, las últimas 3
+y de menos de 30 min) con la misma transcripción del dictado (hyprwhspr transcribe), la limpia como un dictado
+(voz-ia) y la deja en el portapapeles. No pega sola: vos elegís dónde (Ctrl+V).
+Uso: voz-recuperar [N]   (1 = el último, 2 = el anterior, 3)
+VOZ_RECUPERAR_PRUEBA=1: en vez de transcribir usa VOZ_RECUPERAR_TEXTO y no toca el portapapeles (imprime).
+"""
+import glob
+import os
+import subprocess
+import sys
+import wave
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_aviso
+
+RUN = os.environ.get("VOZ_INDICADOR_DIR") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "voz")
+CARPETA = os.path.join(RUN, "dictados")
+PRUEBA = os.environ.get("VOZ_RECUPERAR_PRUEBA") == "1"
+
+
+def avisar(msg):
+    if PRUEBA:
+        print(f"[aviso] {msg}")
+        return
+    voz_aviso.aviso("Dictado", msg)
+
+
+def copias():
+    return sorted(glob.glob(os.path.join(CARPETA, "*.raw")), key=os.path.getmtime, reverse=True)
+
+
+def a_wav(raw, wav):
+    with open(raw, "rb") as f:
+        datos = f.read()
+    with wave.open(wav, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(datos[: len(datos) // 2 * 2])
+    return len(datos) / 32000
+
+
+def transcribir(wav):
+    if PRUEBA:
+        return os.environ.get("VOZ_RECUPERAR_TEXTO", "")
+    try:
+        r = subprocess.run(["hyprwhspr", "transcribe", wav], capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    lineas = [l for l in (r.stdout or "").splitlines() if "Configuration loaded" not in l]
+    texto = " ".join(" ".join(lineas).split())
+    return "" if texto.lower().startswith("error") else texto
+
+
+def limpiar(texto):
+    """Misma limpieza que un dictado (voz-ia). Si no devuelve nada, queda lo transcripto."""
+    ia = os.path.join(os.path.dirname(os.path.realpath(__file__)), "voz-ia")
+    try:
+        r = subprocess.run([sys.executable, ia], input=texto, capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() or texto
+    except (OSError, subprocess.TimeoutExpired):
+        return texto
+
+
+def main():
+    n = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 1
+    lista = copias()
+    if not 1 <= n <= len(lista):
+        avisar("No hay dictados guardados para recuperar (se guardan los últimos 3, por 30 minutos).")
+        return 1
+    wav = os.path.join(RUN, "voz-recuperar.wav")
+    try:
+        segundos = a_wav(lista[n - 1], wav)
+        texto = transcribir(wav)
+    finally:
+        if os.path.exists(wav):
+            os.remove(wav)
+    if not texto:
+        avisar(f"No pude transcribir el dictado guardado ({segundos:.0f} s): parece que no se oye voz.")
+        return 1
+    final = texto if PRUEBA else limpiar(texto)
+    if PRUEBA:
+        print(final)
+    else:
+        subprocess.run(["wl-copy"], input=final, text=True, check=False)
+    avisar(f"Recuperé el dictado ({len(final.split())} palabras): está copiado, pegalo con Ctrl+V.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

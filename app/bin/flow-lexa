@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+# Lo que Lexa abra después (voz, órdenes) lo pediste vos, aunque un agente haya reiniciado Lexa.
+os.environ.pop("CLAUDECODE", None)
+
+# Hyprland abre la app sin ~/.local/bin en el PATH y entonces no encuentra voz-esfera y compañía.
+_local_bin = str(Path.home() / ".local" / "bin")
+if _local_bin not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = _local_bin + os.pathsep + os.environ.get("PATH", "")
+
+# Sin GPU (/dev/dri/renderD*: máquinas virtuales, algunas compus viejas) GTK 4.18+ dibuja con Vulkan por software
+# y se cae (SIGSEGV) al actualizar texto seguido; lo vimos con zenity en Ubuntu 26.04. Ahí, Cairo.
+if not os.environ.get("GSK_RENDERER") and not any(Path("/dev/dri").glob("renderD*")):
+    os.environ["GSK_RENDERER"] = "cairo"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from flow_lexa.__main__ import main
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

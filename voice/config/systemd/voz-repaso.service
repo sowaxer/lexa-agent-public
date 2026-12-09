@@ -1,0 +1,7 @@
+[Unit]
+Description=Lexa repasa las órdenes del día y aprende de los errores
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/voz-repaso

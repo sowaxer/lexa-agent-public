@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+# Agenda de Lexa por voz (J5): lee y escribe el calendario con `flow-lexa cal` / `flow-lexa hoy`.
+# 0 tokens. Nunca llama a la IA. El match local de voz_clave arma:
+#   voz-agenda hoy|manana|semana|proximo
+#   voz-agenda agregar|mover|hora|borrar Q          (Q = quote_plus del dictado)
+#   voz-agenda deshacer|ordenar
+#   voz-agenda confirmar si|no
+#   voz-agenda responder Q
+# Alta: tarjeta con título/día/hora y guarda a los 3 s o con Sí (CAL_CONFIRMAR_AGREGAR=si|no, defecto si).
+# Mover/borrar: siempre Sí/No (sin contestar = No). Si falta la hora, pregunta "¿A qué hora?".
+# Si hay varios eventos, lista y pide cuál. VOZ_AGENDA_PRUEBA=1 no habla ni espera: anota en VOZ_AGENDA_LOG.
+# J16: después de preguntar la hora, voz-reescuchar abre la escucha sola (como F12). No en Sí/No ni "cuál".
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import unquote_plus
+from importlib.machinery import SourceFileLoader
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.expanduser("~/.local/bin"))  # voz_aviso vive ahí, no en el repo
+import voz_aviso
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+_vr = _cargar_fuente(
+    "voz_reescuchar",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "voz-reescuchar"),
+)
+
+PENDIENTE_S = 120
+PREGUNTA_HORA = "¿A qué hora?"
+SI = {"si", "sí", "yes", "ok", "dale", "confirmo", "agendalo", "anotalo"}
+NO = {"no", "nop", "nope", "cancelar", "cancelalo", "mejor no"}
+
+
+def prueba():
+    return os.environ.get("VOZ_AGENDA_PRUEBA") == "1"
+
+
+def anotar(msg):
+    dest = os.environ.get("VOZ_AGENDA_LOG")
+    if dest:
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        with open(dest, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    else:
+        print(msg)
+
+
+def _config(clave, default=""):
+    path = os.environ.get("VOZ_CONFIG") or os.path.expanduser("~/.config/voz/config.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() in (clave, "DICTADO_" + clave):
+                    return v.strip()
+    except OSError:
+        pass
+    return os.environ.get(clave) or os.environ.get("DICTADO_" + clave) or default
+
+
+def confirmar_agregar():
+    v = (_config("CAL_CONFIRMAR_AGREGAR", "si") or "si").strip().lower()
+    return v not in ("no", "0", "off", "false")
+
+
+def _ahora():
+    raw = os.environ.get("VOZ_AGENDA_AHORA")
+    if raw:
+        try:
+            d = datetime.datetime.fromisoformat(raw)
+            return d if d.tzinfo else d.astimezone()
+        except ValueError:
+            pass
+    return datetime.datetime.now().astimezone()
+
+
+def pendiente_path():
+    env = os.environ.get("VOZ_AGENDA_PENDIENTE")
+    if env:
+        return env
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    d = os.path.join(run, "voz")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "agenda-pendiente.json")
+
+
+def leer_pendiente():
+    path = pendiente_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not d.get("tipo"):
+        return None
+    try:
+        t = float(d.get("t") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - t > PENDIENTE_S:
+        borrar_pendiente()
+        return None
+    return d
+
+
+def guardar_pendiente(d):
+    d = dict(d)
+    d["t"] = time.time()
+    path = pendiente_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def borrar_pendiente():
+    try:
+        os.remove(pendiente_path())
+    except OSError:
+        pass
+
+
+def hablar(msg):
+    msg = (msg or "").strip()
+    if not msg:
+        return
+    print(msg)
+    if prueba():
+        anotar(f"voz-hablar {msg}")
+        return
+    try:
+        subprocess.run(["voz-hablar", msg], timeout=30, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def avisar(msg, segs=8):
+    msg = (msg or "").strip()
+    if not msg:
+        return
+    if prueba():
+        anotar(f"voz-tarjeta aviso Lexa {msg}")
+        return
+    voz_aviso.aviso("Lexa", msg, segundos=segs, id="lexa")
+
+
+def decir(msg, segs=8):
+    avisar(msg, segs=segs)
+    hablar(msg)
+
+
+def _pregunta_hora():
+    """¿A qué hora? y, si corresponde, lanza voz-reescuchar. No en Sí/No ni 'cuál'."""
+    return _vr.preguntar(PREGUNTA_HORA, decir, leer_pendiente, guardar_pendiente)
+
+
+def confirmar(pregunta, detalle="", segs=15, default_si=False, ident="lexa"):
+    """Sí/No por tarjeta. En pruebas: VOZ_TARJETA_RESPUESTA (vacío/timeout = default_si)."""
+    if prueba():
+        anotar(f"voz-tarjeta confirmar {pregunta}")
+        v = (os.environ.get("VOZ_TARJETA_RESPUESTA") or "").strip().lower()
+        if v in ("", "timeout"):
+            return default_si
+        return v in SI or v in ("tocar", "1", "aprender")
+    t0 = time.monotonic()
+    ok = voz_aviso.pregunta(
+        pregunta, detalle=detalle, si="Sí", no="No", segundos=segs, id=ident)
+    if ok:
+        return True
+    if default_si and (time.monotonic() - t0) >= max(0.5, float(segs) - 0.5):
+        return True
+    return False
+
+
+def _flow(args, timeout=20):
+    """Corre flow-lexa. Devuelve (codigo, stdout, stderr). En pruebas el stub está primero en PATH."""
+    cmd = ["flow-lexa", *[str(a) for a in args]]
+    if prueba():
+        anotar("flow-lexa " + " ".join(str(a) for a in args))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except FileNotFoundError:
+        return 127, "", "No encuentro flow-lexa."
+    except subprocess.TimeoutExpired:
+        return 124, "", "flow-lexa tardó demasiado."
+
+
+def _flow_json(args):
+    args = list(args)
+    if "--json" not in args:
+        args.append("--json")
+    rc, out, err = _flow(args)
+    data = None
+    texto = (out or "").strip()
+    if texto:
+        try:
+            data = json.loads(texto)
+        except ValueError:
+            data = None
+    return rc, data, (err or out or "").strip()
+
+
+def _hora_habla(iso):
+    dt = _parse_iso(iso)
+    if dt is None:
+        return ""
+    if dt.minute:
+        return f"{dt.hour}:{dt.minute:02d}"
+    return str(dt.hour)
+
+
+def _parse_iso(iso):
+    if iso is None:
+        return None
+    if isinstance(iso, datetime.datetime):
+        return iso if iso.tzinfo else iso.astimezone()
+    s = str(iso).strip()
+    if not s:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=_ahora().tzinfo)
+
+
+def _titulo(e):
+    return (e.get("titulo") or e.get("summary") or "evento").strip() or "evento"
+
+
+def frase_eventos(evs, etiqueta):
+    evs = [e for e in (evs or []) if isinstance(e, dict)]
+    if not evs:
+        return f"{etiqueta} no tenés nada"
+    n = len(evs)
+    cosa = "cosa" if n == 1 else "cosas"
+    bits = []
+    for e in evs:
+        h = _hora_habla(e.get("inicio") or e.get("start") or "")
+        tit = _titulo(e)
+        bits.append(f"a las {h} {tit}" if h else tit)
+    if len(bits) == 1:
+        cuerpo = bits[0]
+    else:
+        cuerpo = ", ".join(bits[:-1]) + " y " + bits[-1]
+    return f"{etiqueta} tenés {n} {cosa}: {cuerpo}"
+
+
+def frase_proximo(ev, ahora=None):
+    if not ev:
+        return "No tenés ningún evento próximo"
+    ahora = ahora or _ahora()
+    tit = _titulo(ev)
+    ini = _parse_iso(ev.get("inicio") or ev.get("start") or "")
+    if ini is None:
+        return f"Tu próximo evento es {tit}"
+    mins = int((ini - ahora).total_seconds() // 60)
+    if mins < 1:
+        cuando = "ahora"
+    elif mins == 1:
+        cuando = "en 1 minuto"
+    elif mins < 60:
+        cuando = f"en {mins} minutos"
+    else:
+        h, r = divmod(mins, 60)
+        if r == 0:
+            cuando = "en 1 hora" if h == 1 else f"en {h} horas"
+        else:
+            cuando = f"en {h} h {r} min"
+    return f"Tu próximo evento es {tit} {cuando}"
+
+
+def _eventos_cal(vista):
+    rc, data, err = _flow_json(["cal", vista])
+    if isinstance(data, list):
+        return data, ""
+    if rc == 3 or "cuenta" in (err or "").lower() or "login" in (err or "").lower():
+        return [], "No hay cuenta de Google Calendar."
+    return [], err or "No pude leer el calendario."
+
+
+SINONIMOS = {"gimnasio": "gym", "gym": "gimnasio"}
+DIAS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+
+
+def cmd_buscar(q):
+    """"¿A qué hora tengo X?": dice el próximo evento que coincide. Solo lee."""
+    consultas = [q]
+    consultas += [q.replace(a, b) for a, b in SINONIMOS.items() if a in q]
+    ahora = datetime.datetime.now().astimezone()
+    for consulta in consultas:
+        rc, data, err = _flow_json(["cal", "buscar", consulta])
+        if not isinstance(data, list):
+            decir(err or "No pude leer el calendario.")
+            return 1
+        futuros = []
+        for e in data:
+            try:
+                inicio = datetime.datetime.fromisoformat(e.get("inicio") or "")
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if inicio.tzinfo is None:
+                inicio = inicio.astimezone()
+            if inicio >= ahora:
+                futuros.append((inicio, e))
+        if futuros:
+            inicio, e = min(futuros, key=lambda x: x[0])
+            dias = (inicio.date() - ahora.date()).days
+            dia = "hoy" if dias == 0 else "mañana" if dias == 1 else f"el {DIAS[inicio.weekday()]} {inicio.day}"
+            hora = _hora_habla(e.get("inicio") or "")
+            decir(f"{_titulo(e)}: {dia}" + (f" a las {hora}" if hora else ""))
+            return 0
+    decir(f"No encontré {q} en tu calendario.")
+    return 0
+
+
+def cmd_resumen():
+    """El día completo en voz alta, con mails y noticias: solo cuando la persona lo pide."""
+    avisar("Reviso tus mails y las noticias", segs=8)
+    rc, _, err = _flow(["hoy", "--leer"], timeout=300)
+    if rc != 0:
+        decir("No pude leer tu día.")
+        return 1
+    return 0
+
+
+def cmd_hoy():
+    evs, err = _eventos_cal("hoy")
+    rc, briefing, err2 = _flow_json(["hoy"])
+    if not evs and isinstance(briefing, dict):
+        evs = briefing.get("eventos") or []
+    if not evs and (err or err2):
+        decir(err or err2)
+        return 1
+    decir(frase_eventos(evs, "Hoy"))
+    return 0
+
+
+def cmd_manana():
+    evs, err = _eventos_cal("manana")
+    if err and not evs:
+        decir(err)
+        return 1
+    decir(frase_eventos(evs, "Mañana"))
+    return 0
+
+
+def cmd_semana():
+    evs, err = _eventos_cal("semana")
+    if err and not evs:
+        decir(err)
+        return 1
+    decir(frase_eventos(evs, "Esta semana"))
+    return 0
+
+
+def cmd_proximo():
+    evs, err = _eventos_cal("proximo")
+    if err and not evs:
+        decir(err)
+        return 1
+    decir(frase_proximo(evs[0] if evs else None))
+    return 0
+
+
+_DIAS = {
+    "hoy": 0, "today": 0,
+    "manana": 1, "mañana": 1, "tomorrow": 1,
+    "pasado": 2, "pasado manana": 2,
+}
+_DOW = {
+    "lunes": 0, "martes": 1, "miercoles": 2, "jueves": 3,
+    "viernes": 4, "sabado": 5, "domingo": 6,
+}
+_HORA_PAL = {
+    "una": 1, "un": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5,
+    "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10, "once": 11,
+    "doce": 12, "mediodia": 12, "medianoche": 0,
+}
+_RE_HORA = re.compile(
+    r"\b(?:a\s+las?|a\s+la)\s+(\d{1,2})(?:[:h](\d{2}))?\b|"
+    r"\b(\d{1,2})[:h](\d{2})\b|"
+    r"\b(\d{1,2})\s*(?:hs|horas?)\b|"
+    r"\b(una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|mediodia|medianoche)\b",
+    re.I,
+)
+_RE_SUCIO_TITULO = re.compile(
+    r"\b(?:agend\w*|anot\w*|agreg\w*|pone(?:me|le)?|en\s+(?:el|mi)\s+(?:calendario|agenda)|"
+    r"tengo|tenes|tiene|cita|evento|reunion|el|la|los|las|un|una|de|del|con)\b",
+    re.I,
+)
+
+
+def _norm(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w\s:]", " ", s).split())
+
+
+def entender(texto, ahora=None):
+    """Preview local (título, día, hora) para la tarjeta. flow-lexa parsea de verdad al guardar."""
+    ahora = ahora or _ahora()
+    t = _norm(texto)
+    dia = 0
+    etiqueta_dia = "hoy"
+    if re.search(r"\bpasado\s+manana\b", t):
+        dia, etiqueta_dia = 2, "pasado mañana"
+    elif re.search(r"\bmanana\b", t):
+        dia, etiqueta_dia = 1, "mañana"
+    elif re.search(r"\bhoy\b", t):
+        dia, etiqueta_dia = 0, "hoy"
+    else:
+        for nom, i in _DOW.items():
+            if re.search(rf"\b{nom}\b", t):
+                delta = (i - ahora.weekday()) % 7
+                dia, etiqueta_dia = delta, nom
+                break
+    hora = minuto = None
+    m = _RE_HORA.search(t)
+    if m:
+        if m.group(1) is not None:
+            hora, minuto = int(m.group(1)), int(m.group(2) or 0)
+        elif m.group(3) is not None:
+            hora, minuto = int(m.group(3)), int(m.group(4) or 0)
+        elif m.group(5) is not None:
+            hora, minuto = int(m.group(5)), 0
+        elif m.group(6):
+            hora, minuto = _HORA_PAL.get(_norm(m.group(6)), None), 0
+        if hora is not None and hora > 23:
+            hora = None
+    falta_hora = hora is None
+    inicio = None
+    if hora is not None:
+        inicio = (ahora + datetime.timedelta(days=dia)).replace(
+            hour=hora, minute=minuto or 0, second=0, microsecond=0)
+    titulo = _RE_SUCIO_TITULO.sub(" ", t)
+    titulo = re.sub(
+        r"\b(?:hoy|manana|pasado|lunes|martes|miercoles|jueves|viernes|sabado|domingo|"
+        r"a las|a la|\d{1,2}(?::\d{2})?|hs|horas?|una|dos|tres|cuatro|cinco|seis|"
+        r"siete|ocho|nueve|diez|once|doce)\b", " ", titulo)
+    titulo = " ".join(titulo.split()).strip() or "Evento"
+    titulo = titulo[:1].upper() + titulo[1:]
+    hora_txt = "" if falta_hora else (_hora_habla(inicio.isoformat()) if inicio else str(hora))
+    return {
+        "titulo": titulo,
+        "dia": etiqueta_dia,
+        "hora": hora_txt,
+        "falta_hora": falta_hora,
+        "inicio": inicio.isoformat() if inicio else "",
+        "texto": texto,
+    }
+
+
+def _detalle(p):
+    hora = p.get("hora") or "¿hora?"
+    return f"Título: {p.get('titulo') or 'Evento'} · {p.get('dia') or 'hoy'} · {hora}"
+
+
+def _agregar_real(texto):
+    rc, data, err = _flow_json(["cal", "agregar", texto])
+    if rc == 2 and isinstance(data, dict) and data.get("falta_hora"):
+        guardar_pendiente({"tipo": "hora", "accion": "agregar", "texto": texto,
+                           "titulo": data.get("titulo") or entender(texto)["titulo"]})
+        _pregunta_hora()
+        return 0
+    if rc != 0:
+        decir(err or "No pude agendarlo.")
+        return 1
+    tit = ""
+    if isinstance(data, dict):
+        tit = data.get("titulo") or ""
+    decir("Listo, lo agendé" + (f": {tit}" if tit else "."))
+    borrar_pendiente()
+    return 0
+
+
+def cmd_agregar(texto):
+    texto = (texto or "").strip()
+    if not texto:
+        decir("No entendí qué agendar.")
+        return 1
+    p = entender(texto)
+    if p["falta_hora"]:
+        guardar_pendiente({"tipo": "hora", "accion": "agregar", "texto": texto, "titulo": p["titulo"]})
+        _pregunta_hora()
+        return 0
+    if confirmar_agregar():
+        guardar_pendiente({"tipo": "agregar", "accion": "agregar", "texto": texto, **p})
+        pregunta = f"¿Agendo {p['titulo']} {p['dia']} a las {p['hora']}?"
+        if not confirmar(pregunta, detalle=_detalle(p), segs=3, default_si=True, ident="lexa"):
+            borrar_pendiente()
+            decir("Cancelado.")
+            return 0
+        borrar_pendiente()
+    return _agregar_real(texto)
+
+
+def _buscar(q):
+    q = (q or "").strip()
+    if not q:
+        return []
+    rc, data, _ = _flow_json(["cal", "buscar", q])
+    return data if isinstance(data, list) else []
+
+
+def _partir_cuando(texto):
+    t = (texto or "").strip()
+    m = re.search(r"\s+para\s+", t, re.I)
+    if m:
+        return t[:m.start()].strip(), t[m.end():].strip()
+    m = re.search(r"\s+a\s+las?\s+", t, re.I)
+    if m:
+        return t[:m.start()].strip(), t[m.start():].strip()
+    return t, ""
+
+
+def _limpiar_query(q):
+    q = _norm(q)
+    q = re.sub(r"^(?:el|la|los|las|un|una|mi)\s+", "", q)
+    q = re.sub(r"\b(?:del|en el|de la|de mi)\s+(?:calendario|agenda)\b", " ", q)
+    q = re.sub(r"\b(?:move\w*|pasa\w*|cambia\w*|hora)\b", " ", q)
+    return " ".join(q.split())
+
+
+def _elegir_eventos(evs, pregunta):
+    if not evs:
+        decir("No encontré ese evento.")
+        return None
+    if len(evs) == 1:
+        return evs[0]
+    lineas = []
+    for i, e in enumerate(evs[:5], 1):
+        h = _hora_habla(e.get("inicio") or "")
+        lineas.append(f"{i} {h} {_titulo(e)}".strip())
+    guardar_pendiente({
+        "tipo": "ambiguo", "accion": pregunta, "eventos": evs[:5],
+        "pregunta": pregunta,
+    })
+    decir("Hay varios: " + ", ".join(lineas) + ". ¿Cuál?")
+    return None
+
+
+def _inicio_mover(cuando, base=None):
+    p = entender((cuando or "") or "a las 0", ahora=base or _ahora())
+    if p.get("inicio") and not p.get("falta_hora"):
+        return p["inicio"]
+    if base and cuando:
+        p2 = entender(cuando, ahora=base)
+        if p2.get("inicio") and not p2.get("falta_hora"):
+            return p2["inicio"]
+    return ""
+
+
+def cmd_mover(texto, es_hora=False):
+    query, cuando = _partir_cuando(texto)
+    query = _limpiar_query(query) or _limpiar_query(texto)
+    if not query:
+        decir("¿Qué evento muevo?")
+        return 1
+    evs = _buscar(query)
+    ev = _elegir_eventos(evs, "mover" if not es_hora else "hora")
+    if ev is None:
+        if evs and len(evs) > 1:
+            p = leer_pendiente() or {}
+            p["cuando"] = cuando
+            p["texto"] = texto
+            guardar_pendiente(p)
+        return 0 if evs else 1
+    return _mover_uno(ev, cuando, texto)
+
+
+def _mover_uno(ev, cuando, texto):
+    base = _parse_iso(ev.get("inicio") or "") or _ahora()
+    ini = _inicio_mover(cuando, base=base)
+    if not ini:
+        guardar_pendiente({
+            "tipo": "hora", "accion": "mover", "texto": texto,
+            "id": ev.get("id") or "", "titulo": _titulo(ev), "cuando": cuando,
+        })
+        _pregunta_hora()
+        return 0
+    tit = _titulo(ev)
+    h = _hora_habla(ini)
+    pregunta = f"¿Muevo {tit} a las {h}?"
+    guardar_pendiente({"tipo": "mover", "id": ev.get("id"), "inicio": ini, "titulo": tit})
+    if not confirmar(pregunta, detalle=tit, segs=15, default_si=False, ident="lexa"):
+        borrar_pendiente()
+        decir("Cancelado.")
+        return 0
+    borrar_pendiente()
+    rc, _, err = _flow_json(["cal", "mover", ev.get("id") or "", "--inicio", ini])
+    if rc != 0:
+        decir(err or "No pude moverlo.")
+        return 1
+    decir(f"Listo, {tit} a las {h}.")
+    return 0
+
+
+def cmd_borrar(texto):
+    query = _limpiar_query(texto)
+    if not query:
+        decir("¿Qué evento cancelo?")
+        return 1
+    evs = _buscar(query)
+    ev = _elegir_eventos(evs, "borrar")
+    if ev is None:
+        return 0 if evs else 1
+    return _borrar_uno(ev)
+
+
+def _borrar_uno(ev):
+    tit = _titulo(ev)
+    eid = ev.get("id") or ""
+    guardar_pendiente({"tipo": "borrar", "id": eid, "titulo": tit})
+    if not confirmar(f"¿Cancelo {tit}?", detalle="Se borra del calendario.",
+                     segs=15, default_si=False, ident="lexa"):
+        borrar_pendiente()
+        decir("Cancelado.")
+        return 0
+    borrar_pendiente()
+    rc, _, err = _flow_json(["cal", "borrar", eid, "--si"])
+    if rc != 0:
+        decir(err or "No pude cancelarlo.")
+        return 1
+    decir(f"Cancelé {tit}.")
+    return 0
+
+
+def cmd_deshacer():
+    rc, data, err = _flow_json(["cal", "deshacer"])
+    if rc != 0:
+        decir(err or "Nada para deshacer.")
+        return 1
+    decir("Deshecho.")
+    return 0
+
+
+def cmd_ordenar():
+    rc, data, err = _flow_json(["cal", "ordenar"])
+    props = []
+    if isinstance(data, dict):
+        props = data.get("propuestas") or []
+    if not props:
+        decir((data or {}).get("aviso") if isinstance(data, dict) else None or "Nada para ordenar.")
+        return 0
+    ids = [p.get("id") for p in props if p.get("id")]
+    textos = [p.get("texto") or p.get("id") for p in props]
+    guardar_pendiente({"tipo": "ordenar", "ids": ids})
+    pregunta = f"¿Aplico {len(props)} cambio(s) en el calendario?"
+    if not confirmar(pregunta, detalle="; ".join(textos)[:200], segs=15,
+                     default_si=False, ident="lexa"):
+        borrar_pendiente()
+        decir("Cancelado.")
+        return 0
+    borrar_pendiente()
+    rc, _, err = _flow_json(["cal", "ordenar", "--aplicar", ",".join(ids), "--si"])
+    if rc != 0:
+        decir(err or "No pude ordenarlo.")
+        return 1
+    decir(f"Listo, {len(ids)} cambio(s).")
+    return 0
+
+
+def cmd_confirmar(valor):
+    p = leer_pendiente()
+    if not p:
+        decir("No hay nada pendiente en el calendario.")
+        return 1
+    si = _norm(valor) in SI or _norm(valor) in ("tocar", "1")
+    if not si:
+        borrar_pendiente()
+        decir("Cancelado.")
+        return 0
+    tipo = p.get("tipo")
+    if tipo == "agregar":
+        borrar_pendiente()
+        return _agregar_real(p.get("texto") or "")
+    if tipo == "mover":
+        eid, ini = p.get("id") or "", p.get("inicio") or ""
+        borrar_pendiente()
+        rc, _, err = _flow_json(["cal", "mover", eid, "--inicio", ini])
+        decir("Listo." if rc == 0 else (err or "No pude moverlo."))
+        return 0 if rc == 0 else 1
+    if tipo == "borrar":
+        eid = p.get("id") or ""
+        borrar_pendiente()
+        rc, _, err = _flow_json(["cal", "borrar", eid, "--si"])
+        decir("Cancelé el evento." if rc == 0 else (err or "No pude cancelarlo."))
+        return 0 if rc == 0 else 1
+    if tipo == "ordenar":
+        ids = p.get("ids") or []
+        borrar_pendiente()
+        rc, _, err = _flow_json(["cal", "ordenar", "--aplicar", ",".join(ids), "--si"])
+        decir("Listo." if rc == 0 else (err or "No pude ordenarlo."))
+        return 0 if rc == 0 else 1
+    decir("No hay nada que confirmar.")
+    return 1
+
+
+def _pick_ambiguo(p, texto):
+    evs = p.get("eventos") or []
+    t = _norm(texto)
+    nums = {"primero": 1, "segunda": 2, "segundo": 2, "tercero": 3, "uno": 1, "dos": 2, "tres": 3,
+            "1": 1, "2": 2, "3": 3, "el 1": 1, "el 2": 2, "el 3": 3, "el primero": 1, "el segundo": 2}
+    if t in nums and 1 <= nums[t] <= len(evs):
+        return evs[nums[t] - 1]
+    m = re.search(r"\b(\d+)\b", t)
+    if m and 1 <= int(m.group(1)) <= len(evs):
+        return evs[int(m.group(1)) - 1]
+    for e in evs:
+        tit = _norm(_titulo(e))
+        if tit and (tit in t or t in tit):
+            return e
+    return None
+
+
+def cmd_responder(texto):
+    p = leer_pendiente()
+    if not p:
+        decir("No hay nada pendiente en el calendario.")
+        return 1
+    tipo = p.get("tipo")
+    if tipo == "hora":
+        hora = (texto or "").strip()
+        if not _RE_HORA.search(_norm(hora)) and not re.search(r"\d", hora):
+            borrar_pendiente()  # no contestó la hora: se cancela, nunca se vuelve a preguntar en bucle
+            decir("Listo, no agendé nada.")
+            return 0
+        borrar_pendiente()
+        if p.get("accion") == "agregar":
+            return cmd_agregar((p.get("texto") or "") + " " + hora)
+        if p.get("accion") == "mover" and p.get("id"):
+            fake = {"id": p.get("id"), "titulo": p.get("titulo"), "inicio": p.get("inicio") or ""}
+            return _mover_uno(fake, hora, hora)
+        return cmd_mover((p.get("texto") or "") + " " + hora)
+    if tipo == "ambiguo":
+        ev = _pick_ambiguo(p, texto)
+        if ev is None:
+            decir("¿Cuál? Decime el número o el nombre.")
+            return 0
+        acc = p.get("accion") or p.get("pregunta") or ""
+        cuando = p.get("cuando") or ""
+        borrar_pendiente()
+        if acc == "borrar":
+            return _borrar_uno(ev)
+        return _mover_uno(ev, cuando, cuando)
+    # sí/no sueltos
+    return cmd_confirmar(texto)
+
+
+LINK_CLAVES = ("link", "url", "hangoutLink", "meet", "conferencia", "enlace", "location", "lugar")
+
+
+def _link_reunion(e):
+    """Primer link de Meet/Zoom/Teams que traiga el evento (en cualquier campo de texto), o ''."""
+    for k in LINK_CLAVES + ("descripcion", "description", "notas"):
+        v = e.get(k)
+        if isinstance(v, str):
+            m = re.search(r"https?://[^\s<>\"')]+", v)
+            if m and any(h in m.group(0) for h in ("meet.google", "zoom.us", "teams.microsoft", "teams.live", "whereby", "webex")):
+                return m.group(0)
+    return ""
+
+
+def evento_json(e):
+    """Evento del calendario -> {titulo, inicio, fin, lugar, link} (campos estables para la barra)."""
+    lugar = e.get("lugar") or e.get("location") or ""
+    return {"titulo": _titulo(e), "inicio": e.get("inicio") or e.get("start") or "", "fin": e.get("fin") or e.get("end") or "",
+            "lugar": "" if lugar.startswith("http") else lugar, "link": _link_reunion(e)}
+
+
+def cmd_json(acc, rest):
+    """voz-agenda hoy --json | mes AAAA-MM --json: solo lee, imprime JSON y no habla ni avisa."""
+    if acc == "mes":
+        ym = rest.strip() or _ahora().strftime("%Y-%m")
+        if not re.fullmatch(r"\d{4}-\d{2}", ym):
+            print("uso: voz-agenda mes AAAA-MM --json", file=sys.stderr)
+            return 2
+        # flow-lexa cal no tiene "mes": se usa la ventana que sí entrega (semana) filtrada a ese mes
+        rc, data, err = _flow_json(["cal", "semana"])
+        evs = data if isinstance(data, list) else (data.get("eventos") if isinstance(data, dict) else None)
+        clave = {"mes": ym}
+    elif acc == "tira":
+        evs, err = _eventos_cal("tira")
+        clave = {"hoy": _ahora().strftime("%Y-%m-%d")}
+    else:
+        evs, err = _eventos_cal("hoy")
+        clave = {"fecha": _ahora().strftime("%Y-%m-%d")}
+    if evs is None or (not evs and err):
+        print(json.dumps(dict(clave, eventos=[], error=err or "No pude leer el calendario."), ensure_ascii=False))
+        return 1
+    print(json.dumps(dict(clave, eventos=[evento_json(e) for e in evs if isinstance(e, dict)]), ensure_ascii=False))
+    return 0
+
+
+def _arg(argv):
+    return unquote_plus(" ".join(argv).strip().strip('"'))
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print("uso: voz-agenda hoy|manana|semana|proximo|agregar|mover|hora|borrar|"
+              "deshacer|ordenar|confirmar|responder ...", file=sys.stderr)
+        return 2
+    acc = argv[0]
+    como_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    rest = _arg(argv[1:])
+    if como_json and acc in ("hoy", "mes", "tira"):
+        return cmd_json(acc, rest)
+    if acc == "hoy":
+        return cmd_hoy()
+    if acc == "resumen":
+        return cmd_resumen()
+    if acc == "buscar":
+        return cmd_buscar(rest)
+    if acc in ("manana", "mañana"):
+        return cmd_manana()
+    if acc == "semana":
+        return cmd_semana()
+    if acc in ("proximo", "próximo"):
+        return cmd_proximo()
+    if acc == "agregar":
+        return cmd_agregar(rest)
+    if acc == "mover":
+        return cmd_mover(rest)
+    if acc == "hora":
+        return cmd_mover(rest, es_hora=True)
+    if acc == "borrar":
+        return cmd_borrar(rest)
+    if acc == "deshacer":
+        return cmd_deshacer()
+    if acc == "ordenar":
+        return cmd_ordenar()
+    if acc == "confirmar":
+        return cmd_confirmar(rest or "si")
+    if acc == "responder":
+        return cmd_responder(rest)
+    print(f"subcomando desconocido: {acc}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

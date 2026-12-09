@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+# Pruebas de voz-charla y voz-modo-charla (modo charla): con VOZ_CHARLA_FAKE=1 y VOZ_CHARLA_FAKE_OIR, sin llamar a
+# IA (0 USD), sin micrófono ni Parakeet.
+# Historial, contador de gasto y config son temporales: no toca la charla, el gasto ni la key reales.
+# VOZ_BIN permite probar una copia (por defecto, lo instalado).
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__)))
+import voz_clave
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__))
+CHARLA = os.path.join(BIN, "voz-charla")
+TMP = tempfile.mkdtemp(prefix="voz-test-charla.")
+HIST = os.path.join(TMP, "cache", "charla-historial.json")
+DATA = os.path.join(TMP, "lexa-bot")
+USO = os.path.join(DATA, "uso.jsonl")
+CONFIG = os.path.join(TMP, "config.txt")
+PEDIDO = os.path.join(TMP, "pedido.json")
+LLAMADAS = os.path.join(TMP, "llamadas")
+KEY = os.path.join(TMP, "fake.key")
+ENVF = os.path.join(TMP, "voz.env")
+T0 = 1_800_000_000  # reloj de mentira
+HOY = "2026-01-01"
+
+os.makedirs(os.path.join(TMP, "stub"))
+# Lo que el modo charla no tiene que tocar (micrófono, dictado, comandos de comandos.txt) también queda anotado.
+ESPIAS = ("pw-record", "hyprwhspr", "setsid", "librewolf", "voz-media", "wpctl", "hyprctl", "playerctl")
+for p in ("notify-send", "voz-tarjeta", "voz-hablar") + ESPIAS:
+    with open(os.path.join(TMP, "stub", p), "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{LLAMADAS}"\n')
+    os.chmod(os.path.join(TMP, "stub", p), 0o755)
+os.makedirs(DATA, exist_ok=True)
+with open(KEY, "w") as f:
+    f.write("clave-de-mentira\n")
+with open(ENVF, "w") as f:
+    f.write("LEXA_ANTHROPIC_KEY=clave-de-mentira\n")
+AGENT_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", ".."))
+BASE = {**os.environ, "VOZ_CHARLA_FAKE": "1", "VOZ_CHARLA_HISTORIAL": HIST,
+        "LEXA_BOT_DATA": DATA, "LEXA_ENV": ENVF, "VOZ_ENV": ENVF, "LEXA_AGENT_ROOT": AGENT_ROOT,
+        "LEXA_BOT_BUDGET_USD": "0.15", "LEXA_BOT_HOY": HOY,
+        "VOZ_CONFIG": CONFIG, "VOZ_MODO_CLASE": os.path.join(TMP, "modo-clase"), "VOZ_CHARLA_FAKE_PEDIDO": PEDIDO,
+        "VOZ_CHARLA_HABLAR": os.path.join(TMP, "stub", "voz-hablar"), "VOZ_CHARLA_AHORA": str(T0),
+        "VOZ_TARJETA_PRUEBA": "1",
+        "VOZ_TARJETA": os.path.join(TMP, "stub", "voz-tarjeta"),
+        "PATH": os.path.join(TMP, "stub") + ":" + BIN + ":" + os.environ["PATH"]}
+for k in ("VOZ_IA", "VOZ_HABLA_PRUEBA", "VOZ_CHARLA_KEY", "VOZ_CHARLA_FAKE_ERROR", "VOZ_CHARLA_FAKE_RESPUESTA"):
+    BASE.pop(k, None)
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def config(texto=""):
+    with open(CONFIG, "w", encoding="utf-8") as f:
+        f.write(texto)
+
+
+def charla(*args, t=0, respuesta=None, **env):
+    """Corre voz-charla en el segundo t del reloj de mentira. Devuelve (stdout, código, stderr)."""
+    if os.path.exists(PEDIDO):
+        os.remove(PEDIDO)
+    e = {**BASE, "VOZ_CHARLA_AHORA": str(T0 + t), **env}
+    if respuesta is not None:
+        e["VOZ_CHARLA_FAKE_RESPUESTA"] = respuesta
+    r = subprocess.run([CHARLA, *args], capture_output=True, text=True, timeout=30, env=e)
+    return r.stdout.strip(), r.returncode, r.stderr.strip()
+
+
+def pedido():
+    """Lo que se habría mandado a la IA en la última corrida, o None si no se llamó."""
+    try:
+        with open(PEDIDO, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def mandado():
+    p = pedido()
+    if p is None:
+        return None
+    out = []
+    for h in p.get("historial") or []:
+        rol = h.get("rol") or h.get("role")
+        if rol == "assistant":
+            rol = "model"  # historial en disco usa model; API usa assistant
+        out.append((rol, h.get("texto") or h.get("content")))
+    out.append(("user", p.get("texto")))
+    return out
+
+
+def historial():
+    try:
+        with open(HIST, encoding="utf-8") as f:
+            return [(t["rol"], t["texto"]) for t in json.load(f)["turnos"]]
+    except FileNotFoundError:
+        return None
+
+
+def gasto():
+    try:
+        with open(USO, encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f if l.strip()]
+    except FileNotFoundError:
+        return 0, 0.0
+    return len(rows), round(sum(float(r.get("usd") or 0) for r in rows), 8)
+
+
+def poner_gasto(usd, **extra):
+    os.makedirs(DATA, exist_ok=True)
+    with open(USO, "w") as f:
+        f.write(json.dumps({
+            "ts": f"{HOY}T12:00:00",
+            "modelo": "claude-haiku-5-5",
+            "nivel": 1,
+            "input_tokens": 0, "output_tokens": 0,
+            "cache_write_tokens": 0, "cache_read_tokens": 0,
+            "usd": usd, "usd_ok": True, **{k: v for k, v in extra.items() if k != "aviso80"},
+        }, ensure_ascii=False) + "\n")
+
+
+def dec_b64(s):
+    if not isinstance(s, str) or not s.startswith("b64:"):
+        return s
+    bruto = s[4:]
+    pad = "=" * ((4 - len(bruto) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(bruto + pad).decode()
+    except Exception:
+        return s
+
+
+def norm_linea(x):
+    """voz-tarjeta aviso b64:TITULO b64:TEXTO → 'aviso TEXTO' (mismo texto que el notify-send de antes)."""
+    parts = x.split()
+    if parts[:2] == ["voz-tarjeta", "aviso"]:
+        b64s = [dec_b64(p) for p in parts if p.startswith("b64:")]
+        cuerpo = b64s[1] if len(b64s) > 1 else (b64s[0] if b64s else "")
+        return "aviso " + cuerpo
+    if x.startswith("notify-send Voz "):
+        return "aviso " + x[len("notify-send Voz "):]
+    return x
+
+
+def llamadas():
+    time.sleep(0.4)  # voz-hablar sale sin esperar
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    os.remove(LLAMADAS)
+    return [norm_linea(x) for x in lineas]
+
+
+def cuantas_aviso(lineas):
+    return sum(1 for x in lineas if x.startswith("aviso ") or x.startswith("notify-send") or x.startswith("voz-tarjeta"))
+
+
+def limpiar():
+    for p in (HIST, USO, LLAMADAS, PEDIDO):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+PRECIOS = "IA_USD_M_ENTRADA_UNUSED=0.30\nIA_USD_M_SALIDA_UNUSED=2.50\n"
+config(PRECIOS)
+
+# --- 1) Respuesta normal ---
+print("--- respuesta normal ---")
+out, cod, err = charla("hola Lexa, ¿cómo estás?", respuesta="Todo bien, ¿y vos?")
+prueba("imprime la respuesta y sale con 0", ("Todo bien, ¿y vos?", 0, ""), (out, cod, err))
+prueba("la dice con voz-hablar", ["voz-hablar Todo bien, ¿y vos?"], llamadas())
+prueba("a la IA va solo el texto (sin historial todavía)", [("user", "hola Lexa, ¿cómo estás?")], mandado())
+prueba("guarda la ida y la vuelta", [("user", "hola Lexa, ¿cómo estás?"), ("model", "Todo bien, ¿y vos?")], historial())
+n, u = gasto()
+prueba("gasto: 1 llamada registrada en uso.jsonl", 1, n)
+prueba("gasto: usd > 0", True, u > 0)
+out, cod, _ = charla("contame", "un", "chiste", t=30, respuesta="Uno corto.")
+prueba("varias palabras sin comillas: se juntan", ("Uno corto.", 0), (out, cod))
+prueba("el segundo pedido lleva el historial",
+       [("user", "hola Lexa, ¿cómo estás?"), ("model", "Todo bien, ¿y vos?"), ("user", "contame un chiste")], mandado())
+llamadas()
+out, cod, _ = charla("otra", t=40, respuesta="**Hola**, _che_.\n\n# Título\n- `uno`")
+prueba("saca el markdown y deja una sola línea", ("Hola, che.\n\nTítulo - uno", 0), (out, cod))
+largo = "Esta oración tiene exactamente unas cuantas palabras para llenar. " * 8
+out, cod, _ = charla("otra más", t=50, respuesta=largo)
+prueba("respuesta larga: se corta en una oración entera, hasta 900 caracteres", (True, True, 0), (len(out) <= 900, out.endswith("llenar."), cod))
+llamadas()
+open(BASE["VOZ_MODO_CLASE"], "w").close()
+out, cod, _ = charla("hola", t=60, respuesta="Shh.")
+prueba("modo clase: responde por escrito pero no habla", ("Shh.", 0, []), (out, cod, llamadas()))
+os.remove(BASE["VOZ_MODO_CLASE"])
+config(PRECIOS + "VOZ_HABLA=0\n")
+out, cod, _ = charla("hola", t=70, respuesta="Mudo.")
+prueba("VOZ_HABLA=0: no habla", ("Mudo.", 0, []), (out, cod, llamadas()))
+config(PRECIOS)
+
+# --- 2) Recorte a 6 turnos ---
+print("--- recorte del historial ---")
+limpiar()
+for i in range(1, 6):
+    charla(f"pregunta {i}", t=i * 10, respuesta=f"respuesta {i}")
+    if i == 4:
+        prueba("el 4.º pedido lleva los 6 mensajes anteriores y el nuevo", 7, len(mandado()))
+prueba("5 idas y vueltas: quedan los últimos 6 mensajes (3 idas y vueltas)",
+       [("user", "pregunta 3"), ("model", "respuesta 3"), ("user", "pregunta 4"), ("model", "respuesta 4"),
+        ("user", "pregunta 5"), ("model", "respuesta 5")], historial())
+prueba("el 5.º pedido llevó 6 de historial y el nuevo, no más", (7, ("user", "pregunta 2")), (len(mandado()), mandado()[0]))
+config(PRECIOS + "CHARLA_TURNOS=2\n")
+charla("pregunta 6", t=60, respuesta="respuesta 6")
+prueba("CHARLA_TURNOS=2: manda solo la última ida y vuelta",
+       [("user", "pregunta 5"), ("model", "respuesta 5"), ("user", "pregunta 6")], mandado())
+prueba("CHARLA_TURNOS=2: guarda 2 mensajes", [("user", "pregunta 6"), ("model", "respuesta 6")], historial())
+config(PRECIOS + "CHARLA_TURNOS=3\n")
+charla("pregunta 7", t=70, respuesta="respuesta 7")
+charla("pregunta 8", t=80, respuesta="respuesta 8")
+prueba("número impar: el historial siempre empieza por un mensaje de el usuario", "user", mandado()[0][0])
+config(PRECIOS + "CHARLA_TURNOS=0\n")
+charla("pregunta 9", t=90, respuesta="respuesta 9")
+prueba("CHARLA_TURNOS=0: sin memoria", ([("user", "pregunta 9")], []), (mandado(), historial()))
+config(PRECIOS + "CHARLA_TURNOS=muchos\nCHARLA_MINUTOS=\n")
+limpiar()
+for i in range(1, 6):
+    charla(f"p{i}", t=i, respuesta=f"r{i}")
+prueba("números mal escritos en config: valen los de fábrica (6)", 6, len(historial()))
+config(PRECIOS)
+
+# --- 3) Vencimiento a los 10 minutos ---
+print("--- vencimiento ---")
+limpiar()
+charla("me llamo Usuario", t=0, respuesta="Hola, Usuario.")
+charla("¿cómo me llamo?", t=599, respuesta="Usuario.")
+prueba("a los 9:59 la charla sigue", 3, len(mandado()))
+charla("¿y ahora?", t=599 + 601, respuesta="No sé.")
+prueba("pasados 10 min sin hablar: empieza de cero", [("user", "¿y ahora?")], mandado())
+prueba("y el historial viejo no queda guardado", [("user", "¿y ahora?"), ("model", "No sé.")], historial())
+config(PRECIOS + "CHARLA_MINUTOS=1\n")
+charla("sigo", t=1200 + 59, respuesta="Sí.")
+prueba("CHARLA_MINUTOS=1: a los 59 s sigue", 3, len(mandado()))
+charla("sigo", t=1259 + 61, respuesta="Sí.")
+prueba("CHARLA_MINUTOS=1: a los 61 s venció", 1, len(mandado()))
+config(PRECIOS)
+
+# --- 4) --reset ---
+print("--- reset ---")
+out, cod, _ = charla("--reset")
+prueba("--reset borra el historial", (0, None, None), (cod, historial(), pedido()))
+out, cod, _ = charla("--reset")
+prueba("--reset sin historial: no rompe", 0, cod)
+charla("hola de nuevo", t=1330, respuesta="Hola.")
+prueba("después del reset la charla arranca de cero", [("user", "hola de nuevo")], mandado())
+os.makedirs(os.path.dirname(HIST), exist_ok=True)
+for nombre, roto in {"vacío": "", "texto suelto": "hola", "una lista": "[1]", "sin turnos": '{"ts": 1}',
+                     "turnos raros": json.dumps({"ts": T0, "turnos": [1, {"rol": "x"}, {"rol": "user", "texto": 5}]})}.items():
+    with open(HIST, "w") as f:
+        f.write(roto)
+    out, cod, err = charla("hola", respuesta="Hola.")
+    prueba(f"historial roto ({nombre}): arranca de cero sin romper", ("Hola.", 0, [("user", "hola")]), (out, cod, mandado()))
+out, cod, err = charla()
+prueba("sin texto: explica el uso y sale con 2", (2, True, None), (cod, "Uso:" in err, pedido()))
+out, cod, err = charla("--borrar")
+prueba("opción desconocida: no se manda a la IA", (2, None), (cod, pedido()))
+
+# --- 5) Tope de gasto ---
+print("--- tope de gasto ---")
+limpiar()
+charla("antes del tope", respuesta="Sí.")
+antes = historial()
+poner_gasto(0.15, aviso80=True)
+llamadas()
+out, cod, err = charla("hola", t=5, respuesta="NO DEBERÍA SALIR")
+prueba('al 100 %: imprime tope y sale distinto de 0', ("Llegué al presupuesto mensual de la API.", 3), (out, cod))
+prueba("al 100 %: NO llama a la IA", None, pedido())
+prueba("al 100 %: no suma al gasto ni toca el historial", ((1, 0.15), antes), (gasto(), historial()))
+l = llamadas()
+prueba("al 100 %: lo avisa (cartel y/o voz)", True,
+       cuantas_aviso(l) >= 1 or any("presupuesto mensual" in x for x in l))
+# Avisos 50/80 % mensuales los maneja lexa_bot.gasto.evaluar_avisos (service); acá solo el corte al 100 %.
+poner_gasto(0.10)
+out, cod, _ = charla("hola", t=6, respuesta="Hola.")
+prueba("bajo el tope: responde normal", ("Hola.", 0), (out, cod))
+config()
+limpiar()
+charla("hola", respuesta="Hola.")
+n, u = gasto()
+prueba("sin precios config: igual registra en uso.jsonl", True, n >= 1 and u >= 0)
+config(PRECIOS)
+
+# --- 6) El prompt ---
+print("--- prompt y privacidad ---")
+limpiar()
+charla("hola", respuesta="Hola.")
+p = pedido()
+reglas = p["system"]
+prueba("ya no hay regla de trabajo en el prompt", [],
+       [x for x in ("jfs", "cliente", "trabajo", "laburo", "laboral", "no lo charlas") if x in reglas.lower()])
+for nombre, frase in (("clima", "¿Cómo va a estar el clima mañana?"),
+                      ("laburo", "Contame algo de mi laburo de contador")):
+    out, cod, _ = charla(frase, respuesta="Dale, charlemos.")
+    prueba(f"{nombre}: no se rechaza, llega a la IA tal cual y sale su respuesta",
+           ("Dale, charlemos.", 0, frase), (out, cod, pedido().get("texto")))
+prueba("el prompt prohíbe decir que hizo una acción y manda a pedirla como orden",
+       (True, True, True), ("vos no ejecutas nada" in reglas, "NUNCA digas que abriste, buscaste, pusiste musica" in reglas,
+                            'Decime "busca..." o "abri..." y lo hago' in reglas))
+prueba("pide respuestas cortas, sin markdown y en el idioma en que le hablan",
+       (True, True, True, True), ("una o dos oraciones" in reglas, "500 caracteres" in reglas, "Nada de markdown de titulos" in reglas, "idioma en que te hablan" in reglas))
+prueba("tope de tokens de salida: 400", 400, p.get("max_tokens"))
+prueba("el pedido lleva system, historial y texto (sin tools)",
+       True, set(p) >= {"system", "historial", "texto", "max_tokens"} and "tools" not in p)
+prueba("historial es lista de roles texto", True, isinstance(p.get("historial"), list))
+fuente = open(CHARLA, encoding="utf-8").read()
+# Desde el 2026-10-23 la charla puede buscar en Google (pedido del usuario); lo demás sigue prohibido.
+prohibido = [x for x in ("wl-paste", "wl-copy", "grim", "hyprctl", "hyprshot", "inline_data", "inlineData", "contactos.txt")
+             if x in fuente]
+prueba("el script no usa portapapeles, pantalla ni contactos", [], prohibido)
+
+# --- 7) Errores ---
+print("--- errores ---")
+limpiar()
+charla("antes del error", respuesta="Sí.")
+antes, llamadas_antes = historial(), gasto()[0]
+llamadas()
+for nombre, error, texto in (("sin red", "red", "No hay conexión."), ("timeout", "timeout", "Anthropic tardó más de 20 segundos."),
+                             ("error de la API", "http", "Anthropic devolvió un error (503).")):
+    out, cod, err = charla("hola", t=5, VOZ_CHARLA_FAKE_ERROR=error)
+    prueba(f"{nombre}: mensaje corto, sin traceback, exit distinto de 0", ("", 1, f"voz-charla: {texto}"), (out, cod, err))
+prueba("los errores no tocan el historial ni hablan", (antes, []), (historial(), llamadas()))
+prueba("las llamadas que fallan también cuentan en el gasto", llamadas_antes + 3, gasto()[0])
+out, cod, err = charla("hola", t=6, VOZ_CHARLA_KEY=os.path.join(TMP, "no-existe.key"))
+prueba("key ausente: mensaje corto, exit 1 y no se llama", ("", 1, True, None, True),
+       (out, cod, err.startswith("voz-charla: No hay proveedor de IA configurado") and "Traceback" not in err, pedido(),
+        gasto()[0] == llamadas_antes + 3))
+open(os.path.join(TMP, "vacia.key"), "w").close()
+out, cod, err = charla("hola", t=6, VOZ_CHARLA_KEY=os.path.join(TMP, "vacia.key"))
+prueba("key vacía: igual que ausente", (1, None), (cod, pedido()))
+out, cod, err = charla("hola", t=6, VOZ_CHARLA_KEY=KEY, respuesta="Con key.")
+prueba("con key (de mentira): responde", ("Con key.", 0), (out, cod))
+out, cod, err = charla("hola", t=7, respuesta="   ")
+prueba("respuesta vacía de la IA: error corto y no se guarda", (1, "voz-charla: Anthropic no contestó nada.", False),
+       (cod, err, ("model", "") in (historial() or [])))
+prueba("la key de mentira quedó intacta", "clave-de-mentira\n", open(KEY).read())
+
+# --- 8) Modo charla (voz-modo-charla): micrófono y Parakeet de mentira ---
+print("--- modo charla ---")
+MODO = os.path.join(BIN, "voz-modo-charla")
+VOZ = os.path.join(BIN, "voz")
+OIR = os.path.join(TMP, "oir.txt")
+LOCK = os.path.join(TMP, "cache", "modo-charla.lock")
+# Whisper de mentira: cada llamada devuelve la línea siguiente de whisper.txt (nada si no hay) y queda anotada aparte.
+WHISPER_OUT = os.path.join(TMP, "whisper.txt")
+WHISPER_LLAMADAS = os.path.join(TMP, "whisper-llamadas")
+WHISPER = os.path.join(TMP, "whisper-falso")
+with open(WHISPER, "w") as f:
+    f.write(f'#!/bin/sh\necho x >> "{WHISPER_LLAMADAS}"\nsed -n "$(wc -l < "{WHISPER_LLAMADAS}")p" "{WHISPER_OUT}" 2>/dev/null\n')
+os.chmod(WHISPER, 0o755)
+ENV_MODO = {**BASE, "VOZ_AUDIO_FALSO": "mic=ok salida=ok", "VOZ_CHARLA_FAKE_OIR": OIR, "VOZ_CHARLA_LOCK": LOCK,
+            "VOZ_CHARLA_DEBUG": os.path.join(TMP, "debug.log"), "VOZ_CHARLA_WHISPER": WHISPER}
+ENTRA = ["aviso Modo charla", "voz-hablar Te escucho"]
+
+
+def sale(motivo):
+    return []
+
+
+def oir(lineas):
+    with open(OIR, "w", encoding="utf-8") as f:
+        f.write("".join(l + "\n" for l in lineas))
+
+
+def modo(lineas, respuesta="Respuesta.", whisper=(), **env):
+    """Corre el modo charla entero con esas frases "transcriptas" (y lo que devolvería Whisper en cada segundo intento).
+    Devuelve (código, lo que llamó, en orden)."""
+    limpiar()
+    oir(lineas)
+    for f in (WHISPER_LLAMADAS, WHISPER_OUT):
+        if os.path.exists(f):
+            os.remove(f)
+    with open(WHISPER_OUT, "w", encoding="utf-8") as f:
+        f.write("".join(l + "\n" for l in whisper))
+    r = subprocess.run([MODO], capture_output=True, text=True, timeout=120,
+                       env={**ENV_MODO, "VOZ_CHARLA_FAKE_RESPUESTA": respuesta, **env})
+    return r.returncode, llamadas()
+
+
+def dichos():
+    """Lo que el usuario dijo y llegó a la charla."""
+    return [t for rol, t in (historial() or []) if rol == "user"]
+
+
+def espera(condicion, seg=10):
+    fin = time.time() + seg
+    while time.time() < fin and not condicion():
+        time.sleep(0.05)
+    return condicion()
+
+
+cod, l = modo(["contame algo", "Chau, Lexa."], respuesta="Algo corto.")
+prueba("entra (cartel + Te escucho), contesta el turno y sale con chau Lexa (cartel + Chau), en ese orden",
+       (0, ENTRA + ["voz-hablar Algo corto."] + sale("chau")), (cod, l))
+prueba("turno normal: a la IA fue lo dicho, una sola llamada", ([("user", "contame algo")], 1), (mandado(), gasto()[0]))
+prueba("al salir no queda el lock", False, os.path.exists(LOCK))
+cod, l = modo(["hola", "¿y vos cómo andás?", "chau lexa"], respuesta="Bien.")
+prueba("sin decir Lexa en cada turno: los dos turnos van a la charla", (["hola", "¿y vos cómo andás?"], 2), (dichos(), gasto()[0]))
+prueba("el segundo turno lleva el historial del primero", 3, len(mandado()))
+
+cod, l = modo(["", "Eh... gracias", "Lexa", "por favor", "Error: The daemon is already processing audio", "привет", "hola", "chao lexa"])
+prueba("vacío, muletillas, Lexa sola, error del dictado y otro alfabeto: no llaman a la IA y sigue escuchando",
+       (0, ["hola"], 1, ENTRA + ["voz-hablar Respuesta."] + sale("chau")), (cod, dichos(), gasto()[0], l))
+
+
+
+def whisper_llamadas():
+    try:
+        with open(WHISPER_LLAMADAS) as f:
+            return len(f.readlines())
+    except FileNotFoundError:
+        return 0
+
+
+prueba("error del dictado y otro alfabeto sin nada de Whisper: un segundo intento por turno", 2, whisper_llamadas())
+cod, l = modo(["привет как дела", "Error: The daemon is already processing audio", "chau lexa"],
+              whisper=["contame un chiste", "Chau, Lexa."])
+prueba("otro alfabeto: Whisper en español lo rescata y va a la charla; el error del dictado rescatado como chau sale",
+       (0, ["contame un chiste"], 1, 2, ENTRA + ["voz-hablar Respuesta."] + sale("chau")),
+       (cod, dichos(), gasto()[0], whisper_llamadas(), l))
+cod, l = modo(["Ошибка", "hola", "chau lexa"], whisper=["Ωμέγα"])
+prueba("Whisper también en otro alfabeto: el turno queda vacío, sin IA, y sigue escuchando",
+       (0, ["hola"], 1, 1), (cod, dichos(), gasto()[0], whisper_llamadas()))
+cod, l = modo(["hola", "chau lexa"])
+prueba("frase normal: no llama a Whisper", 0, whisper_llamadas())
+
+for frase in ("chau Lexa", "Chao, Lexa.", "Bye, Lexa", "bye bye Alexa", "Bueno, chau Lexa", "Chau", "adiós Lexa", "chau lexa, gracias"):
+    cod, l = modo([frase, "esto no se tiene que escuchar"])
+    prueba(f'"{frase}": sale sin gastar tokens', (0, 0, None, ENTRA + sale("chau")), (cod, gasto()[0], pedido(), l))
+cod, l = modo(["chau, me voy a dormir, pero antes contame un chiste", "chau lexa"])
+prueba("una frase larga que empieza con chau no sale: va a la charla", (1, ["chau, me voy a dormir, pero antes contame un chiste"]), (gasto()[0], dichos()))
+
+cod, l = modo(["hola"])
+prueba("20 segundos sin hablar: sale solo, con cartel y Chau",
+       (0, ENTRA + ["voz-hablar Respuesta."] + sale("20 segundos de silencio"), 1), (cod, l, gasto()[0]))
+cod, l = modo(["SILENCIO", "hola"])
+prueba("silencio desde el principio: sale sin llamar a la IA", (ENTRA + sale("20 segundos de silencio"), 0), (l, gasto()[0]))
+config(PRECIOS + "CHARLA_SILENCIO=7\n")
+cod, l = modo([])
+prueba("CHARLA_SILENCIO=7 en config.txt: se usa ese número", ENTRA + sale("7 segundos de silencio"), l)
+
+config(PRECIOS + "CHARLA_MAX_TURNOS=3\n")
+cod, l = modo([f"turno {i}" for i in range(1, 7)])
+prueba("CHARLA_MAX_TURNOS=3: contesta 3 y sale", (3, ["turno 1", "turno 2", "turno 3"], sale("máximo de 3 turnos")),
+       (gasto()[0], dichos(), [x for x in l if "terminado" in x or x == "voz-hablar Chau"]))
+config(PRECIOS + "CHARLA_SILENCIO=nada\nCHARLA_MAX_TURNOS=0\n")
+cod, l = modo([f"turno {i}" for i in range(1, 36)])
+prueba("sin número válido en config: máximo de fábrica, 30 turnos por sesión", (30, sale("máximo de 30 turnos")), (gasto()[0], [x for x in l if "terminado" in x or x == "voz-hablar Chau"]))
+config(PRECIOS)
+
+# Órdenes adentro del modo charla: camino normal de comandos (acá solo el match local), y la charla sigue.
+TESTIGO = os.path.join(TMP, "testigo")
+COMANDOS_PRUEBA = os.path.join(TMP, "comandos.txt")
+CMDS_EJ = os.environ.get("VOZ_COMANDOS") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "comandos.txt.ejemplo")
+with open(CMDS_EJ, encoding="utf-8") as f:
+    reales = f.read()
+with open(COMANDOS_PRUEBA, "w", encoding="utf-8") as f:
+    f.write(reales + f"cerra el testigo|borra el testigo=rm -f {TESTIGO}\n")
+ENV_MODO.update(VOZ_CHARLA_COMANDOS=COMANDOS_PRUEBA, VOZ_CHARLA_LOG=os.path.join(TMP, "log.txt"))
+NAV = "setsid -f xdg-open "  # el navegador del sistema (ya no LibreWolf fijo)
+GOOGLE = NAV + "https://www.google.com/search?q="
+
+
+def ejecutado(l):
+    """Lo que se ejecutó de verdad (sin carteles, voz ni la consulta de workspaces del plan)."""
+    return [x for x in l if x.split()[0] in ESPIAS and not x.startswith("hyprctl workspaces")]
+
+
+cod, l = modo(["Buscá cómo hacer un té.", "¿y con leche queda bien?", "chau lexa"], respuesta="Queda bien.")
+prueba('"buscá cómo hacer un té": abre LibreWolf con la búsqueda de Google, 0 llamadas a la IA por la orden',
+       ([GOOGLE + "como+hacer+un+te"], None), (ejecutado(l), "voz-buscar" in " ".join(l) or None))
+prueba("después de la orden la charla sigue: la pregunta siguiente va a la IA y sale recién con chau",
+       (0, ["¿y con leche queda bien?"], 1, "voz-hablar Queda bien." in l, sale("chau")), (cod, dichos(), gasto()[0], "voz-hablar Queda bien." in l, [x for x in l if "terminado" in x or x == "voz-hablar Chau"]))
+prueba("la orden se confirma corto y con cartel", (True, True),
+       (any(x.startswith("aviso Entendí: busca") for x in l), any(x.startswith("voz-hablar Listo") for x in l)))
+for frase, q in (("buscá cómo hacer un té en Google", "como+hacer+un+te"), ("Buscá recetas de pan en internet.", "recetas+de+pan"),
+                 ("Ok, ahora búscame en Google. ¿Cómo hacer un té?", "como+hacer+un+te"),
+                 ("Bueno, buscame en LibreWolf. ¿Cómo hacer un té?", "como+hacer+un+te"), ("Lexa, buscame el clima de mañana", "el+clima+de+manana")):
+    cod, l = modo([frase, "chau lexa"])
+    prueba(f'"{frase}": Google en el navegador del sistema, sin IA', ([GOOGLE + q], 0, None), (ejecutado(l), gasto()[0], pedido()))
+cod, l = modo(["buscá soda stereo en YouTube", "chau lexa"])
+prueba('"buscá X en YouTube" sigue yendo a YouTube', [NAV + "https://www.youtube.com/results?search_query=soda+stereo"], ejecutado(l))
+
+cod, l = modo(["Abrí Spotify.", "hola", "chau lexa"], respuesta="Hola.")
+prueba('"abrí Spotify": lo ejecuta, confirma "Listo, abrí spotify." y la charla sigue',
+       (["setsid -f voz-spotify https://open.spotify.com"], True, ["hola"], 1, sale("chau")),
+       (ejecutado(l), any(x.lower().startswith("voz-hablar listo, abrí spotify") for x in l), dichos(), gasto()[0], [x for x in l if "terminado" in x or x == "voz-hablar Chau"]))
+cod, l = modo(["Pues abrir Spotify.", "¿podés abrir YouTube?", "Lexa, volumen 50", "chau lexa"])
+prueba("órdenes con relleno adelante (pues, podés, Lexa): se ejecutan y no van a la IA",
+       (["setsid -f voz-spotify https://open.spotify.com", NAV + "https://www.youtube.com", "voz-media volumen 50"], 0),
+       (ejecutado(l), gasto()[0]))
+log = open(ENV_MODO["VOZ_CHARLA_LOG"], encoding="utf-8").read()
+prueba("las órdenes quedan en el log como OK-CHARLA", [True] * 3, ["| OK-CHARLA: " in x for x in log.splitlines()[-3:]])
+
+open(TESTIGO, "w").close()
+cod, l = modo(["cerrá el testigo", "hola", "chau lexa"])
+prueba("comando bloqueado (rm): no se ejecuta, lo dice y la charla sigue",
+       (True, [], True, ["hola"], sale("chau")),
+       (os.path.exists(TESTIGO), ejecutado(l), "voz-hablar Eso no lo hago." in l, dichos(), [x for x in l if "terminado" in x or x == "voz-hablar Chau"]))
+fuente = open(MODO, encoding="utf-8").read()
+prueba("el modo charla frena lo peligroso con la lista de voz_clave (rm, kill, shutdown...)",
+       (True, True), ("_RE_PELIGROSO" in fuente, all(voz_clave._RE_PELIGROSO.search(c) for c in ("rm -rf x", "kill 1", "shutdown now", "pkill librewolf", "systemctl poweroff"))))
+
+cod, l = modo(["¿Cómo se hace un té?", "me gusta Spotify, ¿a vos?", "ayer abrí YouTube y me colgué", "chau lexa"])
+prueba("una pregunta común (aunque nombre apps) va a la charla y no ejecuta nada",
+       (["¿Cómo se hace un té?", "me gusta Spotify, ¿a vos?", "ayer abrí YouTube y me colgué"], 3, []), (dichos(), gasto()[0], ejecutado(l)))
+cod, l = modo(["abrí la ventana que hace calor", "chau lexa"])
+prueba("una orden que no matchea nada va a la charla (no se pierde)", (["abrí la ventana que hace calor"], []), (dichos(), ejecutado(l)))
+cod, l = modo(["hola", "chau lexa"])
+prueba("sin órdenes: ni comandos, ni micrófono ni dictado reales: solo carteles y voz", [], [x for x in l if x.split()[0] in ESPIAS])
+
+limpiar()
+poner_gasto(0.15, aviso80=True)
+oir(["hola", "otra pregunta"])
+r = subprocess.run([MODO], capture_output=True, text=True, timeout=60, env=ENV_MODO)
+l = llamadas()
+prueba("tope de gasto: no llama a la IA, lo dice y sale del modo",
+       (0, None, (1, 0.15), True),
+       (r.returncode, pedido(), gasto(),
+        "voz-hablar Llegué al presupuesto mensual de la API." in l or any("presupuesto mensual" in x for x in l)))
+prueba("tope de gasto: no sigue con el turno siguiente", None, historial())
+
+cod, l = modo(["hola", "chau lexa"], VOZ_CHARLA_FAKE_ERROR="red")
+prueba("IA falla: lo dice, no rompe y sigue hasta el chau",
+       (0, ENTRA + ["aviso Modo charla: no pude contestar", "voz-hablar No pude contestar."] + sale("chau")), (cod, l))
+
+open(BASE["VOZ_MODO_CLASE"], "w").close()
+cod, l = modo(["hola", "chau lexa"])
+prueba("modo clase: charla sin hablar (solo carteles)", (1, [x for x in ENTRA + sale("chau") if x.startswith("aviso")]), (gasto()[0], l))
+os.remove(BASE["VOZ_MODO_CLASE"])
+
+# Lock y F12
+limpiar()
+oir(["ESPERA"])
+primero = subprocess.Popen([MODO], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV_MODO)
+prueba("el modo abierto deja el lock con su pid", True, espera(lambda: os.path.exists(LOCK) and open(LOCK).read().strip() == str(primero.pid)))
+espera(lambda: os.path.exists(LLAMADAS) and "Te escucho" in open(LLAMADAS).read())
+llamadas()
+r = subprocess.run([MODO], capture_output=True, text=True, timeout=30, env=ENV_MODO)
+prueba("lock: un segundo modo charla no entra y avisa", (0, "Ya hay un modo charla abierto", ["aviso Ya estoy en modo charla"], None),
+       (r.returncode, r.stdout.strip(), llamadas(), primero.poll()))
+if primero.poll() is None and open(LOCK).read().strip() == str(primero.pid):
+    r = subprocess.run([VOZ], capture_output=True, text=True, timeout=30, env=ENV_MODO)  # F12
+    try:
+        primero.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        primero.kill()
+    l = llamadas()
+    prueba("F12 con el modo abierto: sale del modo (cartel + Chau) y no graba una orden",
+           (0, 0, sale("F12"), False, []), (r.returncode, primero.returncode, [x for x in l if "terminado" in x or x == "voz-hablar Chau"], os.path.exists(LOCK), [x for x in l if x.split()[0] in ESPIAS]))
+else:
+    prueba("F12 con el modo abierto: sale del modo", "modo abierto", "no quedó abierto")
+with open(LOCK, "w") as f:
+    f.write("999999999\n")
+oir(["chau lexa"])
+r = subprocess.run([MODO], capture_output=True, text=True, timeout=30, env=ENV_MODO)
+prueba("lock viejo (de un modo que ya no corre): entra igual", (0, ENTRA + sale("chau"), False), (r.returncode, llamadas(), os.path.exists(LOCK)))
+linea = [x for x in open(CMDS_EJ, encoding="utf-8") if x.rstrip().endswith("=setsid -f voz-modo-charla")]
+prueba('comandos.txt: "hablar con Lexa" abre el modo charla (match local)', (1, True), (len(linea), "hablar con|" in "".join(linea)))
+
+# --- 9) Entrar con "modo charla Lexa", tolerante al dictado (regla local de voz_clave, 0 tokens) ---
+print("--- entrada tolerante ---")
+CORRECCIONES_REALES = os.environ.get("VOZ_CORRECCIONES") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "dictation", "config", "correcciones.txt.ejemplo")  # las del repo, no las del autor
+ia_real = voz_clave._preguntar_ia
+
+
+def no_ia(*a, **k):
+    raise AssertionError("se llamó a la IA")
+
+
+voz_clave._preguntar_ia = no_ia  # si la regla fallara, la prueba falla en vez de gastar
+for frase in ("modo charla Lexa", "Modo charla, Lexa.", "modo charla alexa", "modo charlas", "modo charlo", "modo chala", "modo char la",
+              "mudo charla", "modos charla", "modo charla axa", "Móch Charlie", "Lexa modo charlas"):
+    try:
+        _, _, st, res, _ = voz_clave.procesar(frase, COMANDOS_PRUEBA, CORRECCIONES_REALES, usar_ia=True)
+        obtenido = (st, [c for _, c in res], voz_clave.ultima_fuente)
+    except AssertionError as e:
+        obtenido = str(e)
+    prueba(f'"{frase}": entra al modo charla, local y sin IA', ("MATCH", ["setsid -f voz-modo-charla"], "local"), obtenido)
+for frase in ("modo Lexa", "Modo, Lexa.", "modo alexa", "Lexa, modo", "Modestla.", "Modolexa"):
+    try:
+        _, _, st, res, _ = voz_clave.procesar(frase, COMANDOS_PRUEBA, CORRECCIONES_REALES, usar_ia=True)
+        obtenido = (st, [c for _, c in res], voz_clave.ultima_fuente)
+    except AssertionError as e:
+        obtenido = str(e)
+    prueba(f'"{frase}": entra al modo charla, local y sin IA', ("MATCH", ["setsid -f voz-modo-charla"], "local"), obtenido)
+voz_clave._preguntar_ia = ia_real
+for frase in ("modo", "modo avion lexa", "modo oscuro lexa", "pone modo oscuro"):
+    _, _, st, res, _ = voz_clave.procesar(frase, COMANDOS_PRUEBA, CORRECCIONES_REALES, usar_ia=False)
+    prueba(f'"{frase}": NO entra al modo charla', False, any("voz-modo-charla" in c for _, c in res))
+_, _, st, res, _ = voz_clave.procesar("modo clase lexa", COMANDOS_PRUEBA, CORRECCIONES_REALES, usar_ia=False)
+prueba('"modo clase Lexa" sigue siendo el modo clase', ["voz-modo-clase on"], [c for _, c in res])
+for frase in ("modo avion", "pone modo oscuro", "tuve una charla", "una charla con mi papa", "modo clase", "modo claro", "modo",
+              "charla", "ayer en la facultad pusieron el modo charla y nadie entendio nada"):
+    prueba(f'"{frase}": la regla tolerante NO se activa', False, voz_clave.es_modo_charla(frase))
+
+# --- 10) Audio: micrófono o salida en mute, con estado de mentira (no toca el audio real) ---
+print("--- chequeo de audio ---")
+CHEQUEO = os.path.join(BIN, "voz-chequeo-audio")
+
+
+def chequeo(estado):
+    limpiar()
+    r = subprocess.run([CHEQUEO], capture_output=True, text=True, timeout=30, env={**ENV_MODO, "VOZ_AUDIO_FALSO": estado})
+    return r.returncode, llamadas()
+
+
+prueba("micrófono y salida bien: no avisa nada y deja grabar", (0, []), chequeo("mic=ok salida=ok"))
+prueba("micrófono en mute: cartel + voz y no se graba (sale con 1)",
+       (1, ["aviso El micrófono está apagado (en mute): no grabo", "voz-hablar El micrófono está apagado."]), chequeo("mic=mute salida=ok"))
+prueba('salida en mute: solo el cartel "Parlante en mute" y sigue', (0, ["aviso Parlante en mute"]), chequeo("mic=ok salida=mute"))
+prueba('salida en volumen 0: el mismo cartel y sigue', (0, ["aviso Parlante en mute"]), chequeo("mic=ok salida=cero"))
+cod, l = chequeo("mic=mute salida=mute")
+prueba("los dos en mute: los dos carteles y no se graba", (1, 2), (cod, cuantas_aviso(l)))
+prueba("el chequeo no cambia el audio: nunca llama a wpctl set-*", False, "wpctl set" in open(CHEQUEO, encoding="utf-8").read())
+open(BASE["VOZ_MODO_CLASE"], "w").close()
+prueba("micrófono en mute en modo clase: solo el cartel", (1, ["aviso El micrófono está apagado (en mute): no grabo"]), chequeo("mic=mute salida=ok"))
+os.remove(BASE["VOZ_MODO_CLASE"])
+cod, l = modo(["hola", "chau lexa"], VOZ_AUDIO_FALSO="mic=mute salida=ok")
+prueba("modo charla con el micrófono en mute: avisa, no entra, no llama a la IA y no deja el lock",
+       (0, True, False, 0, False), (cod, "voz-hablar El micrófono está apagado." in l, "voz-hablar Te escucho" in l, gasto()[0], os.path.exists(LOCK)))
+cod, l = modo(["hola", "chau lexa"], VOZ_AUDIO_FALSO="mic=ok salida=mute")
+prueba("modo charla con la salida en mute: cartel y la charla anda igual",
+       (0, "aviso Parlante en mute", 1, sale("chau")), (cod, l[0], gasto()[0], [x for x in l if "terminado" in x or x == "voz-hablar Chau"]))
+# F12 (voz) con el micrófono en mute: no llega a grabar.
+limpiar()
+r = subprocess.run([VOZ], capture_output=True, text=True, timeout=30, env={**ENV_MODO, "VOZ_AUDIO_FALSO": "mic=mute salida=ok", "VOZ_HABLA_PRUEBA": "1"})
+l = llamadas()
+prueba("F12 con el micrófono en mute: avisa (cartel + voz) y no graba", (0, True, True, []),
+       (r.returncode, "[hablaría] El micrófono está apagado." in r.stdout, "aviso El micrófono está apagado (en mute): no grabo" in l,
+        [x for x in l if x.startswith(("pw-record", "hyprwhspr"))]))
+
+# --- 8b) Internet en la charla y despedidas con "gracias" ---
+print("--- internet y despedidas ---")
+charla("¿cómo está el clima?", t=500)
+pd = pedido() or {}
+prueba("sin internet: no manda tools", True, "tools" not in pd and not pd.get("web_search"))
+charla("¿cómo está el clima?", t=600, VOZ_CHARLA_FAKE_INTERNET="1")
+pd = pedido() or {}
+prueba("con internet flag: manda web_search", True,
+       bool(pd.get("web_search")) and isinstance(pd.get("tools"), list) and any(
+           isinstance(t, dict) and t.get("name") == "web_search" for t in (pd.get("tools") or [])))
+prueba("con internet: reglas hablan de búsqueda web", True,
+       "web_search" in (pd.get("system") or "").lower() or "búsqueda web" in (pd.get("system") or "").lower()
+       or "busqueda web" in (pd.get("system") or "").lower())
+for frase in ("Bueno, listo, gracias, chao.", "Gracias, nos vemos.", "ok dale chau"):
+    cod, l = modo([frase])
+    prueba(f"despedida: {frase!r} cierra la charla", ENTRA + sale("chau"), l)
+cod, l = modo(["chao que te vaya bien con el examen", "chau lexa"], respuesta="Gracias.")
+prueba("despedida: 'chao que te vaya bien con el examen' sigue charlando", ENTRA + ["voz-hablar Gracias."] + sale("chau"), l)
+
+# --- 9) Modo charla con la escucha del dictado (voz-indicador de mentira, HOME y runtime de prueba) ---
+print("--- modo charla con el dictado ---")
+CASA, RUN_D, STUB_D = os.path.join(TMP, "casa"), os.path.join(TMP, "run"), os.path.join(TMP, "stub-dictado")
+for d in (os.path.join(CASA, ".config", "hyprwhspr"), os.path.join(RUN_D, "voz"), STUB_D):
+    os.makedirs(d, exist_ok=True)
+ESTADO_D = os.path.join(CASA, ".config", "hyprwhspr", "recording_status")
+IND_LOG = os.path.join(TMP, "indicador.log")
+with open(ESTADO_D, "w") as f:
+    f.write("false\n")
+with open(os.path.join(STUB_D, "voz-indicador"), "w") as f:
+    f.write(f"""#!/bin/sh
+echo "$1 ${{VOZ_ORDEN_SILENCIO_MS:-}}" >> "{IND_LOG}"
+case "$1" in
+  orden) n=$(cat "{TMP}/turnos-d" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "{TMP}/turnos-d"; echo true > "{ESTADO_D}"
+         if [ $n = 1 ]; then ( sleep 0.6; : > "{RUN_D}/voz/orden.voz"; sleep 0.4; echo false > "{ESTADO_D}"
+                               echo "che, contame algo" > "{RUN_D}/voz/charla.turno" ) & fi ;;
+  descartar) echo false > "{ESTADO_D}" ;;
+esac
+""")
+os.chmod(os.path.join(STUB_D, "voz-indicador"), 0o755)
+config(PRECIOS + "CHARLA_SILENCIO=2\n")
+limpiar()
+env_d = {**ENV_MODO, "HOME": CASA, "XDG_RUNTIME_DIR": RUN_D, "PATH": STUB_D + ":" + ENV_MODO["PATH"],
+         "VOZ_CHARLA_FAKE_RESPUESTA": "Te cuento."}
+env_d.pop("VOZ_CHARLA_FAKE_OIR", None)
+r = subprocess.run([MODO], capture_output=True, text=True, timeout=60, env=env_d)
+l = llamadas()
+ind = open(IND_LOG).read().split("\n") if os.path.exists(IND_LOG) else []
+prueba("dictado: el turno llega por charla.turno y va a la charla", ["che, contame algo"], dichos())
+prueba("dictado: contesta y sale solo tras CHARLA_SILENCIO sin hablar",
+       ENTRA + ["voz-hablar Te cuento."] + sale("2 segundos de silencio"), l)
+prueba("dictado: graba con pausa de 1,3 s, y el turno sin voz se descarta", ["orden 1300", "orden 1300", "descartar ", "esc-off "], [x for x in ind if x])
+prueba("dictado: no usó la escucha propia (pw-record / hyprwhspr transcribe)", [],
+       [x for x in l if x.startswith(("pw-record", "hyprwhspr"))])
+prueba("dictado: al salir no queda el lock ni el turno", (False, False),
+       (os.path.exists(LOCK), os.path.exists(os.path.join(RUN_D, "voz", "charla.turno"))))
+config(PRECIOS)
+
+print("--- convivencia modo_audio (charla) ---")
+_root = os.environ.get("LEXA_AGENT_ROOT") or next((r for r in (os.path.abspath(os.path.join(BIN, "..", "..")), ) if os.path.isdir(os.path.join(r, "app", "flow_lexa"))), "")
+_app = os.path.join(_root, "app")
+if os.path.isdir(os.path.join(_app, "flow_lexa")):
+    sys.path.insert(0, _app)
+    os.environ["FLOW_LEXA_TEST"] = "1"
+    os.environ["FLOW_LEXA_IDIOMA"] = "es"  # la píldora se compara en español aunque el sistema esté en inglés
+    os.environ["FLOW_LEXA_MODO_AUDIO"] = os.path.join(TMP, "lexa-modo-audio-charla.json")
+    from flow_lexa import modo_audio as ma
+    ma.tomar(ma.MODO_LLAMADA, pid=os.getpid())
+    ok_x, _ = ma.puede_tomar(ma.MODO_LEXA, pid=os.getpid())
+    prueba("charla: llamada+Lexa OK", True, ok_x)
+    ma.tomar(ma.MODO_LEXA, pid=os.getpid(), fase=ma.FASE_HABLANDO)
+    r = ma.resumen_ui()
+    prueba("charla: píldora muestra Lexa hablando", True, any("hablando" in p.lower() for p in r["partes"]))
+    ma.soltar(ma.MODO_LEXA)
+    ma.soltar(ma.MODO_LLAMADA)
+else:
+    prueba("charla: modo_audio en monorepo", True, False)
+
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"\ncharla {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

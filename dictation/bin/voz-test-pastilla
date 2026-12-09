@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# Pruebas de la píldora (sitecustomize): 3 estados, tiempo, palabras. Sin GTK ni ventanas.
+# Dibuja sobre cairo.ImageSurface. Genera .obrero/pastilla-*.png para mirar.
+import math
+import os
+import sys
+import tempfile
+import time
+import types
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_root = os.environ.get("LEXA_AGENT_ROOT", "")
+if _root and os.path.isdir(os.path.join(_root, "dictation", "config", "pill")):
+    REPO = os.path.join(_root, "dictation")
+elif os.environ.get("VOZ_REPO") and os.path.isdir(
+    os.path.join(os.environ["VOZ_REPO"], "config", "pill")
+):
+    REPO = os.environ["VOZ_REPO"]
+sys.path.insert(0, BIN)
+sys.path.insert(0, os.path.join(REPO, "config", "pill"))
+
+import cairo
+import sitecustomize as sc
+import voz_dictado as d
+
+ok = total = 0
+TMP = tempfile.mkdtemp(prefix="voz-test-pastilla.")
+RUN = os.path.join(TMP, "run")
+os.makedirs(os.path.join(RUN, "voz"))
+os.environ["XDG_RUNTIME_DIR"] = RUN
+OBRERO = os.path.join(REPO, ".obrero")
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+class _SM:
+    def __init__(self):
+        self.current_state = "recording"
+        self.state_changed_at = time.time()
+        self.animation_phase = 0.8
+
+    def set_state_from_string(self, state_str):
+        nuevo = (state_str or "recording").lower()
+        if nuevo != self.current_state:
+            self.current_state = nuevo
+            self.state_changed_at = time.time()
+            self.animation_phase = 0.0
+
+
+class FakePill:
+    """Suficiente de PillVisualization para _ajustar, sin hyprwhspr ni GTK."""
+
+    PILL_WIDTH = 126
+    PILL_HEIGHT = 42
+    PREVIEW_HEIGHT_THRESHOLD = 76
+    BAR_WIDTH = 3.0
+    BAR_GAP = 3.0
+    MIN_HEIGHT = 3.0
+    MAX_HEIGHT = 22.0
+
+    def __init__(self):
+        self.num_bars = 13
+        self.bar_heights = [0.15, 0.35, 0.55, 0.45, 0.85, 0.65, 1.0, 0.6, 0.4, 0.5, 0.3, 0.2, 0.12]
+        self.state_manager = _SM()
+        self._last_update = time.monotonic()
+
+    def update(self, level, samples=None):
+        self._last_update = time.monotonic()
+
+    def set_state(self, state_str):
+        self.state_manager.set_state_from_string(state_str or "recording")
+
+    def _success_fade(self):
+        return 1.0
+
+    @staticmethod
+    def _rounded_rect(cr, x, y, width, height, radius):
+        radius = min(radius, width / 2.0, height / 2.0)
+        cr.new_sub_path()
+        cr.arc(x + width - radius, y + radius, radius, -math.pi / 2, 0)
+        cr.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2)
+        cr.arc(x + radius, y + height - radius, radius, math.pi / 2, math.pi)
+        cr.arc(x + radius, y + radius, radius, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def _pill_geometry(self, width, height):
+        pill_w = min(self.PILL_WIDTH, width - 4)
+        pill_h = min(self.PILL_HEIGHT, height - 4)
+        x = (width - pill_w) / 2.0
+        if height >= self.PREVIEW_HEIGHT_THRESHOLD:
+            y = height - pill_h - 4.0
+        else:
+            y = (height - pill_h) / 2.0
+        return x, y, pill_w, pill_h
+
+    def draw_background(self, cr, width, height):
+        pass
+
+    def draw(self, cr, width, height):
+        pass
+
+
+mod = types.ModuleType("pill_falso")
+mod.PillVisualization = FakePill
+mod.time = time
+sc._ajustar(mod)
+
+
+def superficie(w=400, h=100):
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surf)
+    cr.set_source_rgb(232 / 255, 233 / 255, 237 / 255)  # #e8e9ed, como el diseño
+    cr.paint()
+    return surf, cr
+
+
+def dibujar(viz, estado, w=400, h=100):
+    viz.set_state(estado)
+    surf, cr = superficie(w, h)
+    viz.draw_background(cr, w, h)
+    viz.draw(cr, w, h)
+    return surf
+
+
+print("--- formato del tiempo ---")
+prueba("0 s → 0:00", "0:00", sc.formato_tiempo(0))
+prueba("5 s → 0:05", "0:05", sc.formato_tiempo(5))
+prueba("5.9 s → 0:05", "0:05", sc.formato_tiempo(5.9))
+prueba("72 s → 1:12", "1:12", sc.formato_tiempo(72))
+prueba("600 s → 10:00", "10:00", sc.formato_tiempo(600))
+prueba("negativo → 0:00", "0:00", sc.formato_tiempo(-3))
+
+print("--- archivo de palabras (lectura) ---")
+ruta = os.path.join(RUN, "voz", "ultimo-dictado-palabras")
+prueba("falta el archivo → None", None, sc.leer_palabras(path=ruta))
+open(ruta, "w", encoding="utf-8").write("42\n")
+prueba("válido → 42", 42, sc.leer_palabras(path=ruta))
+os.utime(ruta, (time.time() - 30, time.time() - 30))
+prueba("viejo >10 s → None", None, sc.leer_palabras(path=ruta, ahora=time.time()))
+os.utime(ruta, None)
+open(ruta, "w", encoding="utf-8").write("no-es-numero\n")
+prueba("contenido inválido → None", None, sc.leer_palabras(path=ruta))
+open(ruta, "w", encoding="utf-8").write("7\n")
+prueba("vuelve a ser válido → 7", 7, sc.leer_palabras(path=ruta))
+
+print("--- voz_dictado escribe el archivo ---")
+try:
+    os.remove(ruta)
+except OSError:
+    pass
+d.escribir_palabras_pegadas("hola che qué tal")
+escrito = open(d.palabras_pegadas_path(), encoding="utf-8").read().strip()
+prueba("escribir_palabras_pegadas: 4 palabras", "4", escrito)
+d.guardar_ultimo_pegado("una dos tres cuatro cinco")
+escrito = open(d.palabras_pegadas_path(), encoding="utf-8").read().strip()
+prueba("guardar_ultimo_pegado también escribe", "5", escrito)
+d.escribir_palabras_pegadas("")
+prueba("texto vacío → 0", "0", open(d.palabras_pegadas_path(), encoding="utf-8").read().strip())
+
+print("--- dibujo de los 3 estados ---")
+viz = FakePill()
+viz._lexa_grabando_desde = time.time() - 12
+for estado, nombre in (
+    ("recording", "ESCUCHANDO"),
+    ("processing", "ESCRIBIENDO"),
+    ("success", "PEGADO"),
+    ("error", "ERROR"),
+):
+    fallo = None
+    try:
+        dibujar(viz, estado)
+    except Exception as e:
+        fallo = f"{type(e).__name__}: {e}"
+    prueba(f"dibuja {nombre} sin excepciones", None, fallo)
+
+print("--- timer al entrar a RECORDING ---")
+viz.set_state("processing")
+viz.set_state("recording")
+desde = getattr(viz, "_lexa_grabando_desde", None)
+prueba("al entrar a RECORDING guarda el instante", True, desde is not None and abs(time.time() - desde) < 1)
+viz._lexa_grabando_desde = time.time() - 5
+prueba("5 s grabando → 0:05", "0:05", sc.formato_tiempo(sc._segundos_grabando(viz)))
+viz._lexa_grabando_desde = time.time() - 72
+prueba("72 s grabando → 1:12", "1:12", sc.formato_tiempo(sc._segundos_grabando(viz)))
+viz._lexa_grabando_desde = time.time() - 600
+prueba("600 s grabando → 10:00", "10:00", sc.formato_tiempo(sc._segundos_grabando(viz)))
+
+print("--- PNG de muestra ---")
+os.makedirs(OBRERO, exist_ok=True)
+open(d.palabras_pegadas_path(), "w", encoding="utf-8").write("42\n")
+muestras = [
+    ("recording", "pastilla-escuchando.png", time.time() - 12),
+    ("processing", "pastilla-escribiendo.png", None),
+    ("success", "pastilla-pegado.png", None),
+]
+viz = FakePill()
+viz.state_manager.animation_phase = 0.9
+for estado, nombre, t0 in muestras:
+    if t0 is not None:
+        viz._lexa_grabando_desde = t0
+    path = os.path.join(OBRERO, nombre)
+    try:
+        surf = dibujar(viz, estado)
+        surf.write_to_png(path)
+        with open(path, "rb") as f:
+            magia = f.read(8)
+        prueba(f"PNG {nombre} existe y es PNG", True,
+               os.path.isfile(path) and os.path.getsize(path) > 100 and magia[:4] == b"\x89PNG")
+    except Exception as e:
+        prueba(f"PNG {nombre} existe y es PNG", True, f"{type(e).__name__}: {e}")
+
+print(f"\npastilla {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

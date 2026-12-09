@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ar.lexa.flow</id>
+  <name>Lexa Agent</name>
+  <summary>Local and private voice assistant</summary>
+  <summary xml:lang="es">Asistente de voz local y privado</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.sowaxer">
+    <name>Vurix Research</name>
+  </developer>
+  <description>
+    <p>Voice dictation, call notes and a voice assistant that runs on your own computer. Your voice and your notes stay local.</p>
+    <p xml:lang="es">Dictado por voz, notas de llamadas y un asistente de voz que corre en tu propia computadora. Tu voz y tus notas se quedan en local.</p>
+    <p>The first time you open it, Lexa prepares everything in your account. New versions arrive through the system updater.</p>
+    <p xml:lang="es">La primera vez que la abrís, Lexa prepara todo en tu cuenta. Las versiones nuevas llegan por el actualizador del sistema.</p>
+  </description>
+  <launchable type="desktop-id">flow-lexa.desktop</launchable>
+  <icon type="stock">flow-lexa</icon>
+  <url type="homepage">https://github.com/sowaxer/lexa-agent-public</url>
+  <url type="bugtracker">https://github.com/sowaxer/lexa-agent-public/issues</url>
+  <categories>
+    <category>Utility</category>
+    <category>AudioVideo</category>
+  </categories>
+  <keywords>
+    <keyword>voice</keyword>
+    <keyword>dictation</keyword>
+    <keyword>assistant</keyword>
+    <keyword>voz</keyword>
+    <keyword>dictado</keyword>
+  </keywords>
+  <provides>
+    <id>flow-lexa.desktop</id>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@FECHA@"/>
+  </releases>
+</component>

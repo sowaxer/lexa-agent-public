@@ -1,0 +1,13 @@
+# Estilo del dictado según la ventana activa (clase o título, regex sin distinguir mayúsculas).
+# Primera línea que coincide gana. Estilos: mail | chat | terminal | codigo | normal
+# Prefijo class: o title: para mirar solo eso; sin prefijo, mira los dos.
+# nvim en la terminal va antes que la clase kitty, para no aplastar el código a una línea.
+
+title:nvim|neovim|(^| )vim( |$)=codigo
+class:code|cursor|codium|code-oss|vscodium=codigo
+class:thunderbird|evolution|geary=mail
+title:proton\.me|mail\.google|gmail|outlook\.live|mail\.proton=mail
+class:discord|telegram|slack|signal|element=chat
+title:whatsapp|web\.whatsapp=chat
+class:kitty|alacritty|foot|konsole|ghostty|wezterm|terminal|xterm=terminal
+*=normal

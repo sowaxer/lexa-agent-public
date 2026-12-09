@@ -1,0 +1,91 @@
+{
+ "reglas": [
+  {
+   "nombre": "menú de 536 anclado a la campana: x 1308..1844; (1320,300) vidrio",
+   "xy": [
+    1320,
+    300
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "(1300,300) fuera del panel",
+   "xy": [
+    1300,
+    300
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "título 'Avisos' [1325,95,1420,130]",
+   "caja": [
+    1325,
+    95,
+    1420,
+    130
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "no leído (aviso 5): punto claro tras el nombre de la app (1464,247)",
+   "xy": [
+    1464,
+    247
+   ],
+   "rgb": [
+    242,
+    242,
+    244
+   ],
+   "tol": 30
+  },
+  {
+   "nombre": "leído (aviso 2): sin punto (1328,550)",
+   "xy": [
+    1328,
+    550
+   ],
+   "no_rgb": [
+    205,
+    190,
+    250
+   ],
+   "tol": 12
+  },
+  {
+   "nombre": "botón 'Borrar todo' (texto) [1673,85,1821,125] con letra clara",
+   "caja": [
+    1673,
+    85,
+    1821,
+    125
+   ],
+   "brillo_min": 150,
+   "cuenta_min": 20
+  },
+  {
+   "nombre": "interruptor No molestar apagado (1795,170) gris",
+   "xy": [
+    1795,
+    170
+   ],
+   "rgb": [
+    60,
+    60,
+    62
+   ],
+   "tol": 8
+  }
+ ]
+}

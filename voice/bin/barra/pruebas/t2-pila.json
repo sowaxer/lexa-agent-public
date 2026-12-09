@@ -1,0 +1,67 @@
+{
+ "reglas": [
+  {
+   "nombre": "tarjeta con fondo card_aviso (1200,150)",
+   "xy": [
+    1200,
+    150
+   ],
+   "rgb": [
+    28,
+    28,
+    30
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "labio 1 asoma bajo la tarjeta (960,200) != vidrio (barra 14 px más baja)",
+   "xy": [
+    960,
+    200
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "labio 2 asoma (960,210) != vidrio (barra 14 px más baja)",
+   "xy": [
+    960,
+    210
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "bajo los labios, dentro del panel (960,231) vidrio (barra 14 px más baja)",
+   "xy": [
+    960,
+    231
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "título de la tarjeta [740,100,1240,140]",
+   "caja": [
+    740,
+    100,
+    1240,
+    140
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  }
+ ]
+}

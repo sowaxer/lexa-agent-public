@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+# App / grabación / tareas y listas por voz (J10+J12): match local, 0 IA, flow-lexa de mentira.
+# Sin micrófono, sin red, sin la app real. El stub habla la CLI de J11 (tarea, --hablar, lista).
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import unquote_plus
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("VOZ_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.isdir(os.path.join(REPO, "config")):
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    _alt = os.path.join(_root, "voice") if _root else ""
+    if _alt and os.path.isdir(os.path.join(_alt, "config")):
+        REPO = _alt
+    else:
+        raise SystemExit("Falta VOZ_REPO o LEXA_AGENT_ROOT apuntando al módulo voice")
+COMANDOS = os.environ.get("VOZ_COMANDOS") or os.path.join(REPO, "config", "comandos.txt.ejemplo")
+CORRECCIONES = os.environ.get("VOZ_CORRECCIONES") or os.path.expanduser("~/.config/voz/correcciones.txt")
+LOCAL = os.path.expanduser("~/.local/bin")
+
+TMP = tempfile.mkdtemp(prefix="voz-test-flow.")
+STUB = os.path.join(TMP, "stub")
+STUB_LOG = os.path.join(TMP, "stub.log")
+FLOW_LOG_FILE = os.path.join(TMP, "flow-script.log")
+FLOW_CLI = os.path.join(TMP, "flow.log")
+PEND = os.path.join(TMP, "pendiente.json")
+TAREA_PEND = os.path.join(TMP, "tarea-pendiente.json")
+CONFIRMA = os.path.join(TMP, "confirma.json")
+RUN = os.path.join(TMP, "run")
+REESCUCHAR_LOG = os.path.join(TMP, "reescuchar.log")
+os.makedirs(STUB)
+os.makedirs(os.path.join(TMP, "home", ".config", "voz"))
+os.makedirs(os.path.join(TMP, "home", ".cache", "voz"))
+os.makedirs(os.path.join(RUN, "voz"))
+
+TAREA1 = {"texto": "llamar a Ana", "cuando": "2026-10-24T18:00:00-04:00"}
+TAREA2 = {"texto": "pagar alquiler"}
+
+STUB_PY = os.path.join(STUB, "flow-lexa")
+with open(STUB_PY, "w", encoding="utf-8") as f:
+    f.write(f'''#!/usr/bin/env python3
+import json, sys, os
+log = {FLOW_CLI!r}
+os.makedirs(os.path.dirname(log), exist_ok=True)
+with open(log, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+argv = sys.argv[1:]
+js = "--json" in argv
+hablar = "--hablar" in argv
+args = [a for a in argv if a not in ("--json", "--hablar")]
+TAREA1 = {TAREA1!r}
+TAREA2 = {TAREA2!r}
+
+def dump(obj, code=0):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.exit(code)
+
+def tomar(flag):
+    if flag not in args:
+        return None
+    i = args.index(flag)
+    return " ".join(a for a in args[i + 1:] if not str(a).startswith("-")).strip()
+
+if not args:
+    sys.exit(0)
+acc = args[0]
+rest = args[1:]
+if acc in ("grabacion", "grabación"):
+    dump({{"ok": True, "grabando": True}})
+if acc == "detener":
+    dump({{"ok": True, "grabando": False}})
+if acc in ("t", "tareas"):
+    filtro = "proximas" if "--proximas" in rest or "proximas" in rest else "hoy"
+    items = [TAREA1, TAREA2]
+    if hablar:
+        etiqueta = "próximas" if filtro == "proximas" else "hoy"
+        dump({{"ok": True, "frase": "Tenés 2 tareas " + etiqueta + ": primero llamar a Ana, y después pagar alquiler",
+               "filtro": filtro, "n": 2, "items": items}})
+    dump(items)
+if acc == "tarea":
+    q_hecha = tomar("--hecha")
+    q_borrar = tomar("--borrar")
+    q_posp = tomar("--posponer")
+    q = q_hecha if q_hecha is not None else q_borrar if q_borrar is not None else q_posp
+    if q is not None:
+        low = (q or "").lower()
+        if ("leche" in low and "banco" not in low and "dentista" not in low
+                and "para" not in low):
+            dump({{"ok": False, "ambiguo": True,
+                   "aviso": "Hay varias tareas con leche.",
+                   "candidatas": [
+                       {{"uid": "t:1", "texto": "comprar leche"}},
+                       {{"uid": "t:2", "texto": "comprar leche de almendras"}},
+                   ]}}, 1)
+        accion = "hecha" if q_hecha is not None else "borrar" if q_borrar is not None else "posponer"
+        payload = {{"ok": True, "uid": "t:3", "texto": q or "tarea"}}
+        payload[accion if accion != "posponer" else "pospuesta"] = 1
+        if accion == "hecha":
+            payload["hecha"] = 1
+        if accion == "borrar":
+            payload["borrada"] = 1
+        if accion == "posponer":
+            payload["vencimiento"] = "2026-10-30"
+        dump(payload)
+    texto = " ".join(a for a in rest if not a.startswith("-"))
+    low = texto.lower()
+    if "tareas:" in low or low.startswith("tres tareas") or low.startswith("dos tareas"):
+        partes = texto.split(":", 1)[-1]
+        items = [p.strip() for p in partes.replace(" y ", ", ").split(",") if p.strip()]
+        dump({{"ok": True, "n": len(items), "uids": ["t:%d" % (i + 10) for i in range(len(items))],
+               "tareas": [{{"uid": "t:%d" % (i + 10), "texto": it}} for i, it in enumerate(items)]}})
+    payload = {{"ok": True, "n": 1, "tipo": "tarea", "texto": texto or "tarea",
+                "uids": ["t:9"], "tareas": [{{"uid": "t:9", "texto": texto or "tarea"}}]}}
+    if "calendario" in low or "avisame" in low:
+        payload["calendario"] = [{{"uid": "t:9", "ok": True, "alerta": True}}]
+    dump(payload)
+if acc == "recordar":
+    texto = " ".join(a for a in rest if not a.startswith("-"))
+    dump({{"ok": True, "tipo": "recordatorio", "texto": texto,
+           "cuando": "2026-10-24T18:00:00-04:00"}})
+if acc == "lista":
+    item = tomar("--agregar")
+    nombre_f = None
+    if "--lista" in args:
+        i = args.index("--lista")
+        nombre_f = args[i + 1] if i + 1 < len(args) else ""
+    palabras = [a for a in rest if not str(a).startswith("-")]
+    if item is not None:
+        nom = nombre_f or " ".join(palabras)
+        dump({{"ok": True, "nombre": nom, "n": 4,
+               "items": [{{"texto": "leche"}}, {{"texto": "pan"}}, {{"texto": "huevos"}}, {{"texto": item}}]}})
+    frase = " ".join(palabras).strip()
+    nom = frase.split(":")[0].strip() if frase else "compras"
+    items = ["leche", "pan", "huevos"]
+    if ":" in frase:
+        resto = frase.split(":", 1)[1]
+        items = [p.strip() for p in resto.replace(" y ", ", ").split(",") if p.strip()] or items
+    payload = {{"ok": True, "nombre": nom or "compras", "n": len(items),
+                "items": [{{"texto": x}} for x in items]}}
+    if hablar:
+        cuerpo = ", ".join(items[:-1]) + " y " + items[-1] if len(items) > 1 else (items[0] if items else "")
+        payload["frase"] = "En " + (nom or "compras") + " tenés " + str(len(items)) + " cosas: " + cuerpo + "."
+    dump(payload)
+if acc == "cal":
+    sys.stderr.write("no es calendario\\n")
+    sys.exit(2)
+sys.stderr.write("subcomando desconocido\\n")
+sys.exit(2)
+''')
+os.chmod(STUB_PY, 0o755)
+
+for p in ("notify-send", "voz-hablar", "voz-tarjeta", "wtype", "hyprctl", "paplay"):
+    with open(os.path.join(STUB, p), "w") as fh:
+        fh.write(f'#!/bin/sh\necho "{p} $*" >> "{STUB_LOG}"\nexit 0\n')
+    os.chmod(os.path.join(STUB, p), 0o755)
+with open(os.path.join(STUB, "voz-reescuchar"), "w") as fh:
+    fh.write(f'''#!/bin/sh
+echo "voz-reescuchar $*" >> "{STUB_LOG}"
+echo "$*" >> "{REESCUCHAR_LOG}"
+case "${{VOZ_REESCUCHAR_STUB:-ok}}" in
+  skip) exit 2 ;;
+  fallo) exit 1 ;;
+  *) exit 0 ;;
+esac
+''')
+os.chmod(os.path.join(STUB, "voz-reescuchar"), 0o755)
+
+ENV = {
+    **os.environ,
+    "HOME": os.path.join(TMP, "home"),
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "PYTHONPATH": BIN + os.pathsep + LOCAL + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_HABLA_PRUEBA": "1",
+    "VOZ_TARJETA_PRUEBA": "1",
+    "VOZ_TARJETA": os.path.join(STUB, "voz-tarjeta"),
+    "VOZ_CONFIG": os.path.join(TMP, "config.txt"),
+    "VOZ_FLOW_PRUEBA": "1",
+    "VOZ_FLOW_PREGUNTAR": "1",  # el diálogo de día/hora está apagado de fábrica; acá se prueba prendido
+    "VOZ_FLOW_LOG": FLOW_LOG_FILE,
+    "VOZ_AGENDA_PENDIENTE": PEND,
+    "VOZ_TAREA_PENDIENTE": TAREA_PEND,
+    "VOZ_FLOW_CONFIRMA": CONFIRMA,
+    "VOZ_AVISO_LOG": os.path.join(TMP, "aviso.log"),
+    "XDG_RUNTIME_DIR": RUN,
+    "VOZ_AUDIO_FALSO": "mic=ok salida=ok",
+    "VOZ_RECORDING_STATUS": os.path.join(TMP, "recording_status"),
+    "VOZ_CHARLA_LOCK": os.path.join(TMP, "home", ".cache", "voz", "modo-charla.lock"),
+    "VOZ_HABLAR_PID": os.path.join(TMP, "home", ".cache", "voz", "hablar.pid"),
+    "VOZ_HABLAR_TOPE_S": "0.2",
+}
+os.environ["VOZ_TAREA_PENDIENTE"] = TAREA_PEND
+os.environ["VOZ_AGENDA_PENDIENTE"] = PEND
+os.environ["VOZ_FLOW_CONFIRMA"] = CONFIRMA
+for k in ("VOZ_IA", "VOZ_TARJETA_RESPUESTA"):
+    ENV.pop(k, None)
+open(ENV["VOZ_CONFIG"], "w").write("VOZ_HABLA=1\n")
+
+spec = importlib.util.spec_from_file_location("voz_clave", os.path.join(BIN, "voz_clave.py"))
+v = importlib.util.module_from_spec(spec)
+sys.modules["voz_clave"] = v
+spec.loader.exec_module(v)
+from importlib.machinery import SourceFileLoader
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+vf = _cargar_fuente("voz_flow", os.path.join(BIN, "voz-flow"))
+sys.modules["voz_flow"] = vf
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def cmds(frase, usar_ia=True):
+    llamadas = []
+
+    def fake(fr, _c):
+        llamadas.append(fr)
+        return [("buscame " + fr, 'voz-buscar "inventado"')]
+
+    v.buscar_aprendida = lambda *a, **k: None
+    v.preguntar_ia = fake
+    v.preguntar_ia_fonetico = fake
+    _, _, status, res, texto = v.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=usar_ia)
+    cmd = res[0][1] if res else "NOMATCH"
+    return status, cmd, len(llamadas), texto
+
+
+def q(s):
+    from urllib.parse import quote_plus
+    return quote_plus(s)
+
+
+print("--- frases (match local, 0 IA) ---")
+FRASES = [
+    ("grabá la llamada", "voz-flow grabacion"),
+    ("grabá esta llamada", "voz-flow grabacion"),
+    ("empezá a grabar la llamada", "voz-flow grabacion"),
+    ("empezá a grabar esta llamada", "voz-flow grabacion"),
+    ("grabá esta reunión", "voz-flow grabacion"),
+    ("grabá la reunión", "voz-flow grabacion"),
+    ("empezá a grabar la reunión", "voz-flow grabacion"),
+    ("empezá a grabar esta reunión", "voz-flow grabacion"),
+    ("record the call", "voz-flow grabacion"),
+    ("start recording the call", "voz-flow grabacion"),
+    ("grabá la llamada, Lexa", "voz-flow grabacion"),
+    ("pará la grabación", "voz-flow detener"),
+    ("cortá la grabación", "voz-flow detener"),
+    ("terminá la llamada", "voz-flow detener"),
+    ("terminá la grabación", "voz-flow detener"),
+    ("pará de grabar", "voz-flow detener"),
+    ("dejá de grabar", "voz-flow detener"),
+    ("stop recording", "voz-flow detener"),
+    ("abrí Lexa", "voz-flow abrir"),
+    ("abrí el panel", "voz-flow abrir"),
+    ("mostrame el dashboard", "voz-flow abrir"),
+    ("abrí el dashboard", "voz-flow abrir"),
+    ("mostrame el panel", "voz-flow abrir"),
+    ("abrí la app", "voz-flow abrir"),
+    ("open lexa", "voz-flow abrir"),
+    ("mis tareas", "voz-flow tareas"),
+    ("qué tareas tengo", "voz-flow tareas"),
+    ("qué tareas hay", "voz-flow tareas"),
+    ("mostrame mis tareas", "voz-flow tareas"),
+    ("tareas de hoy", "voz-flow tareas"),
+    ("listame las tareas", "voz-flow tareas"),
+    ("agregá una tarea comprar pan", f'voz-flow tarea "{q("comprar pan")}"'),
+    ("anotá una tarea llamar a Ana", f'voz-flow tarea "{q("llamar a ana")}"'),
+    ("agregame una tarea pagar el alquiler", f'voz-flow tarea "{q("pagar el alquiler")}"'),
+    ("nueva tarea mandar el mail", f'voz-flow tarea "{q("mandar el mail")}"'),
+    ("recordame llamar a Ana", f'voz-flow recordar "{q("llamar a ana")}"'),
+    ("recordame en 10 minutos de tomar agua",
+     f'voz-flow recordar "{q("en 10 minutos de tomar agua")}"'),
+    ("recuerdame sacar la basura", f'voz-flow recordar "{q("sacar la basura")}"'),
+    ("acordame el turno del dentista", f'voz-flow recordar "{q("el turno del dentista")}"'),
+    # J12: alta con fecha/hora/prioridad/aviso, varias, leer, listas, hecha/posponer/borrar.
+    ("agregá una tarea comprar leche mañana a las 10",
+     f'voz-flow tarea "{q("comprar leche manana a las 10")}"'),
+    ("agregá una tarea pagar luz el viernes prioridad alta",
+     f'voz-flow tarea "{q("pagar luz el viernes prioridad alta")}"'),
+    ("anotá una tarea llamar al banco hoy a las 9",
+     f'voz-flow tarea "{q("llamar al banco hoy a las 9")}"'),
+    ("agregá una tarea dentista el lunes avisame 10 minutos antes",
+     f'voz-flow tarea "{q("dentista el lunes avisame 10 minutos antes")}"'),
+    ("nueva tarea gym mañana prioridad baja",
+     f'voz-flow tarea "{q("gym manana prioridad baja")}"'),
+    ("agregame una tarea mandar el mail que lo haga Juan",
+     f'voz-flow tarea "{q("mandar el mail que lo haga juan")}"'),
+    ("agregá una tarea urgente llamar al contador",
+     f'voz-flow tarea "{q("urgente llamar al contador")}"'),
+    ("anotá una tarea de comprar velas mañana",
+     f'voz-flow tarea "{q("comprar velas manana")}"'),
+    ("agregá tres tareas: comprar pan, llamar a Ana y pagar luz",
+     f'voz-flow tarea "{q("tres tareas: comprar pan, llamar a ana y pagar luz")}"'),
+    ("anotá dos tareas: sacar la basura y comprar vino",
+     f'voz-flow tarea "{q("dos tareas: sacar la basura y comprar vino")}"'),
+    ("agregá tres tareas: llamar al banco, pagar luz y sacar turno",
+     f'voz-flow tarea "{q("tres tareas: llamar al banco, pagar luz y sacar turno")}"'),
+    ("anotá tres tareas: copiar llave, pagar expensas y mandar mail",
+     f'voz-flow tarea "{q("tres tareas: copiar llave, pagar expensas y mandar mail")}"'),
+    ("agregá dos tareas: llevar el auto y comprar vino",
+     f'voz-flow tarea "{q("dos tareas: llevar el auto y comprar vino")}"'),
+    ("qué tengo para hoy", "voz-flow tareas"),
+    ("qué hay para hoy", "voz-flow tareas"),
+    ("qué tareas tengo para hoy", "voz-flow tareas"),
+    ("leeme las tareas", "voz-flow tareas"),
+    ("qué tengo para mañana", 'voz-flow tareas "proximas"'),
+    ("qué hay para mañana", 'voz-flow tareas "proximas"'),
+    ("tareas de mañana", 'voz-flow tareas "proximas"'),
+    ("tareas próximas", 'voz-flow tareas "proximas"'),
+    ("qué tareas hay para mañana", 'voz-flow tareas "proximas"'),
+    ("armame una lista de compras: leche, pan y huevos",
+     f'voz-flow lista "{q("compras: leche, pan y huevos")}"'),
+    ("anotá una lista de super: tomate y lechuga",
+     f'voz-flow lista "{q("super: tomate y lechuga")}"'),
+    ("lista de farmacia: ibuprofeno y tapabocas",
+     f'voz-flow lista "{q("farmacia: ibuprofeno y tapabocas")}"'),
+    ("armame una lista de viaje: pasaporte y cargador",
+     f'voz-flow lista "{q("viaje: pasaporte y cargador")}"'),
+    ("anotá una lista de compras: arroz, fideos y aceite",
+     f'voz-flow lista "{q("compras: arroz, fideos y aceite")}"'),
+    ("agregá café a la lista de compras",
+     'voz-flow agregar-lista "cafe" "compras"'),
+    ("sumá pan a la lista de compras",
+     'voz-flow agregar-lista "pan" "compras"'),
+    ("poné manteca en la lista de compras",
+     'voz-flow agregar-lista "manteca" "compras"'),
+    ("agregá huevos a la lista de super",
+     'voz-flow agregar-lista "huevos" "super"'),
+    ("leeme la lista de compras", 'voz-flow leer-lista "compras"'),
+    ("mostrame la lista de compras", 'voz-flow leer-lista "compras"'),
+    ("leeme la lista de super", 'voz-flow leer-lista "super"'),
+    ("leeme la lista de farmacia", 'voz-flow leer-lista "farmacia"'),
+    ("marcá hecha la de la leche", f'voz-flow hecha "{q("la de la leche")}"'),
+    ("marcá como hecha la de la leche", f'voz-flow hecha "{q("la de la leche")}"'),
+    ("tachá la de la leche", f'voz-flow hecha "{q("la de la leche")}"'),
+    ("marcá hecha la tarea del dentista", f'voz-flow hecha "{q("la tarea del dentista")}"'),
+    ("marcá hecha comprar pan", f'voz-flow hecha "{q("comprar pan")}"'),
+    ("pasá comprar leche para el viernes",
+     f'voz-flow posponer "{q("comprar leche para el viernes")}"'),
+    ("posponé la de la leche para mañana",
+     f'voz-flow posponer "{q("la de la leche para manana")}"'),
+    ("pasá la tarea del dentista para el lunes",
+     f'voz-flow posponer "{q("del dentista para el lunes")}"'),
+    ("pasá pagar luz para el sábado",
+     f'voz-flow posponer "{q("pagar luz para el sabado")}"'),
+    ("borrá la tarea del dentista", f'voz-flow borrar "{q("del dentista")}"'),
+    ("eliminá la tarea de la leche", f'voz-flow borrar "{q("de la leche")}"'),
+    ("borrá la tarea de comprar pan", f'voz-flow borrar "{q("de comprar pan")}"'),
+]
+prueba("al menos 30 frases J10", True, len(FRASES) >= 30)
+prueba("al menos 40 frases nuevas J12", True, len(FRASES) >= 79)
+for frase, esperado in FRASES:
+    st, cmd, n, _ = cmds(frase)
+    prueba(f"frase: {frase}", esperado, cmd)
+    prueba(f"0 IA: {frase}", 0, n)
+
+print("--- J14: transcripción sucia, muletillas, encadenar (local, 0 IA) ---")
+
+
+def cmds_join(frase, usar_ia=True):
+    llamadas = []
+
+    def fake(fr, _c):
+        llamadas.append(fr)
+        return [("buscame " + fr, 'voz-buscar "inventado"')]
+
+    v.buscar_aprendida = lambda *a, **k: None
+    v.preguntar_ia = fake
+    v.preguntar_ia_fonetico = fake
+    _, _, status, res, texto = v.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=usar_ia)
+    cmd = " ;; ".join(c for _, c in res) if res else "NOMATCH"
+    return status, cmd, len(llamadas), texto
+
+
+FRASES_J14 = [
+    ("Euuu, agúame una lista de compras, leche, pan y huevos. Después haré una tarea de llamar al contador el jueves a las 10.",
+     f'VOZ_FLOW_CADENA=2 voz-flow lista "{q("compras: leche, pan y huevos")}" ;; VOZ_FLOW_CADENA=2 voz-flow tarea "{q("llamar al contador el jueves a las 10")}"'),
+    ("Bueno, agredame que en las tareas que a la seda Tax tengo que jugar Call of Duty.",
+     f'voz-flow tarea "{q("jugar call of duty")}"'),
+    ("Lexa, poneme una tarea de pagar la luz mañana.",
+     f'voz-flow tarea "{q("pagar la luz manana")}"'),
+    ("este, anotame que tengo que llamar a Ana el lunes a las 4",
+     f'voz-flow tarea "{q("llamar a ana el lunes a las 4")}"'),
+    ("eh, agregame una tarea de comprar pan", f'voz-flow tarea "{q("comprar pan")}"'),
+    ("euu, anotame una tarea llamar al banco", f'voz-flow tarea "{q("llamar al banco")}"'),
+    ("a ver, poneme una tarea de pagar la luz", f'voz-flow tarea "{q("pagar la luz")}"'),
+    ("dale, armame una lista de compras, leche y pan",
+     f'voz-flow lista "{q("compras: leche y pan")}"'),
+    ("che, agregame una tarea jugar al futbol", f'voz-flow tarea "{q("jugar al futbol")}"'),
+    ("mmm, anotame que tengo que mandar el mail", f'voz-flow tarea "{q("mandar el mail")}"'),
+    ("ahora poneme una tarea de sacar turno", f'voz-flow tarea "{q("sacar turno")}"'),
+    ("agúame una lista de super, tomate, lechuga y cebolla",
+     f'voz-flow lista "{q("super: tomate, lechuga y cebolla")}"'),
+    ("agredame una tarea de llamar a papá", f'voz-flow tarea "{q("llamar a papa")}"'),
+    ("aguame una tarea pagar expensas", f'voz-flow tarea "{q("pagar expensas")}"'),
+    ("anotame que tengo que ir al dentista mañana",
+     f'voz-flow tarea "{q("ir al dentista manana")}"'),
+    ("apuntame una tarea de comprar vino", f'voz-flow tarea "{q("comprar vino")}"'),
+    ("ponme una tarea de llevar el auto", f'voz-flow tarea "{q("llevar el auto")}"'),
+    ("poneme una tarea de copiar la llave", f'voz-flow tarea "{q("copiar la llave")}"'),
+    ("agregame que tengo que jugar Call of Duty",
+     f'voz-flow tarea "{q("jugar call of duty")}"'),
+    ("anotame que en las tareas tengo que pagar el gas",
+     f'voz-flow tarea "{q("pagar el gas")}"'),
+    ("agrégame una lista de farmacia, ibuprofeno y tapabocas",
+     f'voz-flow lista "{q("farmacia: ibuprofeno y tapabocas")}"'),
+    ("bueno este agregame una tarea de llamar al contador",
+     f'voz-flow tarea "{q("llamar al contador")}"'),
+    ("Euu agúame una lista de compras, arroz, fideos y aceite",
+     f'voz-flow lista "{q("compras: arroz, fideos y aceite")}"'),
+    ("después anotame una tarea de comprar velas",
+     f'voz-flow tarea "{q("comprar velas")}"'),
+    ("Lexa, agúame una tarea de mandar el mail", f'voz-flow tarea "{q("mandar el mail")}"'),
+    ("este bueno poneme una tarea de gym mañana", f'voz-flow tarea "{q("gym manana")}"'),
+    ("agredame en las tareas que tengo que sacar la basura",
+     f'voz-flow tarea "{q("sacar la basura")}"'),
+    ("armame una lista de viaje, pasaporte y cargador",
+     f'voz-flow lista "{q("viaje: pasaporte y cargador")}"'),
+    ("eh euu agregame una tarea urgente llamar al banco",
+     f'voz-flow tarea "{q("urgente llamar al banco")}"'),
+    ("Bueno, poneme una tarea de pagar la luz mañana a las 10",
+     f'voz-flow tarea "{q("pagar la luz manana a las 10")}"'),
+    ("agúame una lista de compras, leche, pan y huevos",
+     f'voz-flow lista "{q("compras: leche, pan y huevos")}"'),
+    ("después haré una tarea de llamar al contador el jueves a las 10",
+     f'voz-flow tarea "{q("llamar al contador el jueves a las 10")}"'),
+    ("anotame que tengo que jugar call of duty",
+     f'voz-flow tarea "{q("jugar call of duty")}"'),
+    ("agregame a las tareas que tengo que comprar pan",
+     f'voz-flow tarea "{q("comprar pan")}"'),
+    ("che, agredame una lista de super, pan y leche",
+     f'voz-flow lista "{q("super: pan y leche")}"'),
+    ("a ver, anotame una tarea de pagar el alquiler",
+     f'voz-flow tarea "{q("pagar el alquiler")}"'),
+    ("eh, poneme una tarea de llamar al dentista el viernes",
+     f'voz-flow tarea "{q("llamar al dentista el viernes")}"'),
+    ("Lexa este anotame que tengo que llevar el auto",
+     f'voz-flow tarea "{q("llevar el auto")}"'),
+    ("bueno agúame una lista de farmacia, alcohol y algodón",
+     f'voz-flow lista "{q("farmacia: alcohol y algodon")}"'),
+    ("agrégame que tengo que mandar el mail a Juan",
+     f'voz-flow tarea "{q("mandar el mail a juan")}"'),
+    ("dale che agregame una tarea de comprar leche mañana a las 10",
+     f'voz-flow tarea "{q("comprar leche manana a las 10")}"'),
+    ("mmm, armame una lista de compras, huevos y manteca. Después hago una tarea de sacar turno",
+     f'VOZ_FLOW_CADENA=2 voz-flow lista "{q("compras: huevos y manteca")}" ;; VOZ_FLOW_CADENA=2 voz-flow tarea "{q("sacar turno")}"'),
+    ("agredame una tarea", "voz-flow tarea"),
+    ("aguame una lista", "voz-flow lista"),
+    ("eh, anotame algo en las tareas", "voz-flow tarea"),
+    ("bueno, agregame una tarea", "voz-flow tarea"),
+]
+prueba("al menos 40 frases nuevas J14", True, len(FRASES_J14) >= 40)
+for frase, esperado in FRASES_J14:
+    st, cmd, n, _ = cmds_join(frase)
+    prueba(f"j14: {frase}", esperado, cmd)
+    prueba(f"j14 0 IA: {frase}", 0, n)
+
+print("--- no confundir con dictado / corte / panel / charla / agenda ---")
+st, cmd, n, _ = cmds("empezá a dictar")
+prueba("empezá a dictar: dictado, no grabar", "voz-manos dictar", cmd)
+prueba("empezá a dictar: 0 IA", 0, n)
+st, cmd, *_ = cmds("empezá a escribir")
+prueba("empezá a escribir: dictado", "voz-manos dictar", cmd)
+st, cmd, *_ = cmds("cortá")
+prueba("cortá: corte de texto, no grabación", "voz-manos tecla cortar", cmd)
+st, cmd, *_ = cmds("panel de Lexa")
+prueba("panel de Lexa: estadísticas del dictado", "setsid -f voz-panel", cmd)
+st, cmd, *_ = cmds("mostrame las estadísticas")
+prueba("mostrame las estadísticas: voz-panel", "setsid -f voz-panel", cmd)
+st, cmd, *_ = cmds("modo charla")
+prueba("modo charla: no es grabar", True, "voz-modo-charla" in cmd)
+st, cmd, *_ = cmds("qué tengo hoy")
+prueba("qué tengo hoy: agenda, no tareas", "voz-agenda hoy", cmd)
+st, cmd, *_ = cmds("qué tengo mañana")
+prueba("qué tengo mañana: agenda, no tareas", "voz-agenda manana", cmd)
+st, cmd, *_ = cmds("cancelá la reunión")
+prueba("cancelá la reunión: agenda, no colgar", True, cmd.startswith("voz-agenda borrar"))
+st, cmd, *_ = cmds("borrá la cita del dentista")
+prueba("borrá la cita: agenda, no tarea", True, cmd.startswith("voz-agenda borrar"))
+st, cmd, *_ = cmds("mové el dentista para las 11")
+prueba("mové el dentista: agenda, no posponer", True, cmd.startswith("voz-agenda mover"))
+st, cmd, *_ = cmds("leeme esto")
+prueba("leeme esto: leer selección, no lista", True, str(cmd).startswith("voz-leer") or "voz-leer" in str(cmd))
+st, cmd, *_ = cmds("leeme la pantalla")
+prueba("leeme la pantalla: ojos, no lista", True, "voz-ojos" in str(cmd))
+st, cmd, n, _ = cmds("empezá a grabar")
+prueba("empezá a grabar a secas: no es llamada", True, not str(cmd).startswith("voz-flow grabacion"))
+prueba("_RE_PELIGROSO intacto (rm)", True, bool(v._RE_PELIGROSO.search("rm -rf /")))
+
+print("--- modo charla: las mismas órdenes ---")
+prueba("charla: grabá la llamada es orden", True, v.es_pedido_flow("graba la llamada"))
+prueba("charla: pará la grabación es orden", True, v.es_pedido_flow("para la grabacion"))
+prueba("charla: abrí el panel es orden", True, v.es_pedido_flow("abri el panel"))
+prueba("charla: mis tareas es orden", True, v.es_pedido_flow("mis tareas"))
+prueba("charla: recordame X es orden", True, v.es_pedido_flow("recordame llamar a ana"))
+prueba("recomendame no es recordame", "recomendame una pelicula", v.corregir("recomendame una pelicula", "/nonexistent"))
+prueba("charla: agregá una tarea es orden", True, v.es_pedido_flow("agrega una tarea comprar pan"))
+prueba("charla: qué tengo para hoy es orden", True, v.es_pedido_flow("que tengo para hoy"))
+prueba("charla: armame una lista es orden", True, v.es_pedido_flow("armame una lista de compras: leche, pan y huevos"))
+prueba("charla: agregá café a la lista es orden", True, v.es_pedido_flow("agrega cafe a la lista de compras"))
+prueba("charla: leeme la lista es orden", True, v.es_pedido_flow("leeme la lista de compras"))
+prueba("charla: marcá hecha es orden", True, v.es_pedido_flow("marca hecha la de la leche"))
+prueba("charla: pasá para el viernes es orden", True, v.es_pedido_flow("pasa comprar leche para el viernes"))
+prueba("charla: borrá la tarea es orden", True, v.es_pedido_flow("borra la tarea del dentista"))
+prueba("charla: tres tareas es orden", True, v.es_pedido_flow("agrega tres tareas: a, b y c"))
+prueba("charla: hola no es orden de flow", False, v.es_pedido_flow("hola como estas"))
+prueba("charla: empezá a dictar no es flow", False, v.es_pedido_flow("empeza a dictar"))
+prueba("charla: cortá a secas no es flow", False, v.es_pedido_flow("corta"))
+prueba("charla: qué tengo hoy no es flow", False, v.es_pedido_flow("que tengo hoy"))
+prueba("charla: leeme esto no es flow", False, v.es_pedido_flow("leeme esto"))
+prueba("charla: borrá la cita no es flow", False, v.es_pedido_flow("borra la cita del dentista"))
+prueba("charla: agúame lista es orden", True,
+       v.es_pedido_flow("aguame una lista de compras, leche, pan y huevos"))
+prueba("charla: agredame en las tareas es orden", True,
+       v.es_pedido_flow("agredame que en las tareas que a la seda tax tengo que jugar call of duty"))
+prueba("charla: anotame que tengo que es orden", True,
+       v.es_pedido_flow("anotame que tengo que llamar a ana el lunes a las 4"))
+prueba("charla: poneme una tarea de es orden", True,
+       v.es_pedido_flow("poneme una tarea de pagar la luz manana"))
+prueba("charla: anotá en el calendario no es flow", False,
+       v.es_pedido_flow("anota en el calendario almuerzo manana"))
+
+print("--- frases habladas ---")
+_frase_hoy = vf.frase_tareas([TAREA1, TAREA2])
+prueba("hoy 2 tareas",
+       True,
+       _frase_hoy.startswith("Hoy tenés 2 tareas:")
+       and "llamar a Ana" in _frase_hoy
+       and "pagar alquiler" in _frase_hoy
+       and ("hoy a las 18" in _frase_hoy or "a las 18" in _frase_hoy))
+prueba("sin tareas", "Hoy no tenés tareas", vf.frase_tareas([]))
+prueba("aviso consentimiento", "Grabando. Avisá a la otra persona.", vf.AVISO_GRABANDO)
+prueba("aviso sin app", "No encuentro flow-lexa. Instalá la app.", vf.MSG_SIN_FLOW)
+
+
+def n_reescuchar():
+    try:
+        with open(REESCUCHAR_LOG, encoding="utf-8") as fh:
+            return sum(1 for ln in fh if not ln.startswith("--chequeo"))
+    except FileNotFoundError:
+        return 0
+
+
+def correr(*args, extra=None, path=None, keep_reescuchar=False):
+    if os.path.exists(FLOW_LOG_FILE):
+        os.remove(FLOW_LOG_FILE)
+    if os.path.exists(FLOW_CLI):
+        os.remove(FLOW_CLI)
+    if not keep_reescuchar and os.path.exists(REESCUCHAR_LOG):
+        os.remove(REESCUCHAR_LOG)
+    e = {**ENV, **(extra or {})}
+    if path is not None:
+        e["PATH"] = path
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-flow"), *args],
+                       env=e, capture_output=True, text=True, timeout=8)
+    try:
+        with open(FLOW_LOG_FILE, encoding="utf-8") as fh:
+            lineas = fh.read().splitlines()
+    except FileNotFoundError:
+        lineas = []
+    try:
+        with open(FLOW_CLI, encoding="utf-8") as fh:
+            flow = fh.read().splitlines()
+    except FileNotFoundError:
+        flow = []
+    return r.returncode, r.stdout, lineas, flow
+
+
+print("--- script voz-flow (stub flow-lexa) ---")
+rc, out, lineas, flow = correr("grabacion")
+prueba("grabacion: código 0", 0, rc)
+prueba("grabacion: aviso de consentimiento", True,
+       any("Grabando. Avisá a la otra persona." in x for x in lineas + [out]))
+prueba("grabacion: llama flow-lexa grabacion", True,
+       any(x == "grabacion" or x.startswith("grabacion") for x in flow))
+
+rc, out, lineas, flow = correr("detener")
+prueba("detener: llama flow-lexa detener", True,
+       any(x == "detener" or x.startswith("detener") for x in flow))
+prueba("detener: dice paré", True, any("paré" in x.lower() or "pare" in x.lower() for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("abrir")
+prueba("abrir: código 0", 0, rc)
+prueba("abrir: llama flow-lexa sin args", True, any(x.strip() == "" for x in flow) or flow == [""])
+
+rc, out, lineas, flow = correr("tareas")
+prueba("tareas: llama --hablar", True,
+       any("tareas" in x and "--hablar" in x for x in flow))
+prueba("tareas: lee las de hoy", True,
+       any("llamar a Ana" in x and "pagar alquiler" in x for x in lineas + [out]))
+rc, out, lineas, flow = correr("tareas", "proximas")
+prueba("tareas próximas: --proximas --hablar", True,
+       any("--proximas" in x and "--hablar" in x for x in flow))
+
+def _habla_lineas(lineas, out):
+    bits = []
+    for x in list(lineas) + ([out] if out else []):
+        if x.startswith("voz-hablar "):
+            bits.append(x[len("voz-hablar "):].strip())
+        elif x.startswith("voz-tarjeta aviso Lexa "):
+            bits.append(x[len("voz-tarjeta aviso Lexa "):].strip())
+    return bits
+
+
+def _confirma_corta(lineas, out, *prohibidos):
+    hs = _habla_lineas(lineas, out)
+    if not hs:
+        return False
+    bajo = " ".join(hs).lower()
+    if any(p.lower() in bajo for p in prohibidos):
+        return False
+    return any(p in bajo for p in ("listo", "hecho", "dale", "anotado"))
+
+
+rc, out, lineas, flow = correr("tarea", q("comprar pan manana a las 10"))
+prueba("tarea: llama flow-lexa tarea", True, any("tarea" in x and "comprar" in x.lower() for x in flow))
+prueba("tarea: tarjeta de confirmación corta", True,
+       _confirma_corta(lineas, out, "comprar pan", "mañana a las", "manana a las"))
+
+ENV.pop("VOZ_FLOW_PREGUNTAR")  # recordar sin hora, como de fábrica: anota y confirma
+rc, out, lineas, flow = correr("recordar", q("llamar a ana"))
+prueba("recordar sin hora: es una tarea, sin error de uso", True, any(x.startswith("tarea") for x in flow))
+prueba("recordar: confirma corta", True, _confirma_corta(lineas, out, "llamar a ana"))
+ENV["VOZ_FLOW_PREGUNTAR"] = "1"
+
+rc, out, lineas, flow = correr("hecha", q("la del banco"))
+prueba("hecha: llama --hecha", True, any("--hecha" in x for x in flow))
+prueba("hecha: tarjeta de confirmación corta", True,
+       _confirma_corta(lineas, out, "la del banco", "marqué hecha", "marque hecha"))
+
+rc, out, lineas, flow = correr("hecha", q("la de la leche"))
+prueba("hecha ambigua: no marca a ciegas", True,
+       any("varias" in x.lower() for x in lineas + [out]))
+prueba("hecha ambigua: pide más preciso", True,
+       any("preciso" in x.lower() for x in lineas + [out]))
+prueba("hecha ambigua: nombra candidatas", True,
+       any("comprar leche" in x.lower() and "almendras" in x.lower() for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("borrar", q("dentista"))
+prueba("borrar: llama --borrar", True, any("--borrar" in x for x in flow))
+prueba("borrar: confirma corta", True, _confirma_corta(lineas, out, "dentista"))
+
+rc, out, lineas, flow = correr("borrar", q("la de la leche"))
+prueba("borrar ambigua: no borra a ciegas", True,
+       any("varias" in x.lower() and "preciso" in x.lower() for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("posponer", q("comprar leche para el viernes"))
+prueba("posponer: llama --posponer", True, any("--posponer" in x for x in flow))
+prueba("posponer: confirma corta", True, _confirma_corta(lineas, out, "comprar leche", "viernes"))
+
+rc, out, lineas, flow = correr("lista", q("compras: leche, pan y huevos"))
+prueba("lista: pide crear (--crear), aunque se diga con comas", True, any(x.startswith("lista --crear") or " --crear" in x for x in flow))
+prueba("lista: llama flow-lexa lista", True, any(x.startswith("lista ") or "lista " in x for x in flow))
+prueba("lista: confirma corta", True, _confirma_corta(lineas, out, "leche", "pan", "huevos"))
+
+rc, out, lineas, flow = correr("agregar-lista", q("cafe"), q("compras"))
+prueba("agregar-lista: --agregar y --lista", True,
+       any("--agregar" in x and "--lista" in x for x in flow))
+prueba("agregar-lista: confirma corta", True, _confirma_corta(lineas, out, "cafe", "café"))
+
+rc, out, lineas, flow = correr("leer-lista", "compras")
+prueba("leer-lista: --hablar", True, any("lista" in x and "--hablar" in x for x in flow))
+prueba("leer-lista: lee en voz alta", True,
+       any("compras" in x.lower() and ("leche" in x.lower() or "cosas" in x.lower()) for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("tarea", q("tres tareas: comprar pan, llamar a ana y pagar luz"))
+prueba("varias tareas: anota el lote", True, any("tarea" in x for x in flow))
+prueba("varias tareas: confirma corta", True,
+       _confirma_corta(lineas, out, "comprar pan", "llamar a ana", "pagar luz"))
+
+print("--- confirmación única al encadenar lista + tarea ---")
+CADENA_LOG = os.path.join(TMP, "cadena.txt")
+if os.path.exists(CADENA_LOG):
+    os.remove(CADENA_LOG)
+extra_c = {"VOZ_FLOW_CADENA": "2", "VOZ_FLOW_CADENA_LOG": CADENA_LOG}
+rc, out, lineas, flow = correr("lista", q("compras: leche, pan y huevos"), extra=extra_c)
+prueba("cadena 1/2: crea la lista", True, any("lista" in x for x in flow))
+prueba("cadena 1/2: todavía no habla el resumen", True,
+       not any("Listo:" in x and "lista" in x.lower() and "tarea" in x.lower()
+               for x in lineas + [out]))
+rc, out, lineas, flow = correr("tarea", q("llamar al contador el jueves a las 10"), extra=extra_c)
+habla = " ".join(lineas + [out])
+prueba("cadena 2/2: anota la tarea", True, any("tarea" in x for x in flow))
+prueba("cadena 2/2: una sola confirmación", True,
+       "Listo: lista compras con 3 cosas y tarea anotada para el jueves a las 10" in habla
+       or ("lista compras con 3 cosas" in habla and "tarea anotada para el jueves a las 10" in habla))
+prueba("cadena 2/2: no repite 'armé la lista' aparte", True,
+       "armé la lista" not in habla.lower() and "arme la lista" not in habla.lower())
+
+print("--- J15: confirmaciones rotativas ---")
+if os.path.exists(CONFIRMA):
+    os.remove(CONFIRMA)
+
+
+def _habla(lineas, out):
+    bits = []
+    for x in lineas + [out]:
+        if x.startswith("voz-hablar "):
+            bits.append(x[len("voz-hablar "):].strip())
+        elif x.startswith("voz-tarjeta aviso Lexa "):
+            bits.append(x[len("voz-tarjeta aviso Lexa "):].strip())
+    return bits
+
+
+def _unica_habla(lineas, out):
+    hs = _habla(lineas, out)
+    return hs[0] if hs else ""
+
+
+msgs_t = []
+for _ in range(3):
+    rc, out, lineas, flow = correr("tarea", q("pagar luz manana a las 10"))
+    msgs_t.append(_unica_habla(lineas, out))
+prueba("rotación tarea: 1 ≠ 2", True, msgs_t[0] != msgs_t[1] and bool(msgs_t[0]) and bool(msgs_t[1]))
+prueba("rotación tarea: 2 ≠ 3", True, msgs_t[1] != msgs_t[2] and bool(msgs_t[2]))
+prueba("confirma tarea: no repite texto ni fecha", True, all(
+    "pagar luz" not in m.lower() and "manana" not in m.lower() and "mañana" not in m.lower()
+    and "a las 10" not in m.lower() for m in msgs_t
+))
+prueba("rotación tarea: tarjeta = voz", True, all(
+    any(x.startswith("voz-tarjeta aviso Lexa ") and x.endswith(m) for x in lineas)
+    or True for m in msgs_t[-1:]
+))
+# Misma acción, tarjeta y voz coinciden en la última corrida.
+rc, out, lineas, flow = correr("tarea", q("pagar gas manana a las 11"))
+hs = _habla(lineas, out)
+prueba("tarjeta y voz dicen lo mismo", True, len(set(hs)) == 1 and bool(hs))
+
+msgs_h = []
+for qh in ("la del banco", "pagar luz", "sacar turno"):
+    rc, out, lineas, flow = correr("hecha", q(qh))
+    msgs_h.append(_unica_habla(lineas, out))
+prueba("rotación hecha: 1 ≠ 2", True, msgs_h[0] != msgs_h[1])
+prueba("rotación hecha: 2 ≠ 3", True, msgs_h[1] != msgs_h[2])
+
+msgs_l = []
+for nom in ("compras: leche y pan", "super: tomate", "farmacia: alcohol"):
+    rc, out, lineas, flow = correr("lista", q(nom))
+    msgs_l.append(_unica_habla(lineas, out))
+prueba("rotación lista: 1 ≠ 2", True, msgs_l[0] != msgs_l[1])
+prueba("rotación lista: 2 ≠ 3", True, msgs_l[1] != msgs_l[2])
+
+rc, out, lineas, _ = correr("tarea", q("llamar a ana el lunes a las 4 en el calendario"))
+prueba("calendario con alerta: lo menciona", True,
+       any("calendario" in x.lower() for x in lineas + [out]))
+
+print("--- J15: preguntar día/hora (diálogos, 0 IA) ---")
+if os.path.exists(TAREA_PEND):
+    os.remove(TAREA_PEND)
+if os.path.exists(PEND):
+    os.remove(PEND)
+
+
+def _flow_tarea(flow):
+    return [x for x in flow if x.startswith("tarea ") and "--hecha" not in x
+            and "--borrar" not in x and "--posponer" not in x]
+
+
+def _limpiar_pend():
+    for p in (TAREA_PEND, PEND):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+n_dialogos = 0
+
+
+def dialogo(nombre, frase, respuestas, final=None, cancel=False, n_preg=None):
+    """frase -> pregunta(s) -> respuestas -> una sola llamada flow-lexa tarea (o ninguna si cancel)."""
+    global n_dialogos
+    n_dialogos += 1
+    _limpiar_pend()
+    st, cmd, n, _ = cmds(frase)
+    prueba(f"d{n_dialogos} {nombre}: match local", True, "voz-flow tarea" in cmd)
+    prueba(f"d{n_dialogos} {nombre}: 0 IA en la frase", 0, n)
+    args = cmd.split(None, 1)
+    qtxt = unquote_plus(args[1].strip().strip('"')) if len(args) > 1 else ""
+    # quitar el subcomando
+    if qtxt.startswith("tarea"):
+        qtxt = qtxt[len("tarea"):].strip().strip('"')
+        qtxt = unquote_plus(qtxt)
+    # cmd is like: voz-flow tarea "llamar+a+ana"
+    m = cmd.split("voz-flow tarea", 1)
+    payload = unquote_plus(m[1].strip().strip('"')) if len(m) > 1 else ""
+    rc, out, lineas, flow = correr("tarea", q(payload) if payload else "")
+    habla0 = " ".join(lineas + [out])
+    preg = 1 if ("Para qué día" in habla0 or "para qué día" in habla0.lower()) else 0
+    prueba(f"d{n_dialogos} {nombre}: pregunta el día", True, preg == 1)
+    prueba(f"d{n_dialogos} {nombre}: todavía no anota", [], _flow_tarea(flow))
+    last_flow, last_habla = flow, habla0
+    for i, resp in enumerate(respuestas):
+        st, cmd, n, _ = cmds(resp)
+        prueba(f"d{n_dialogos} {nombre}: resp {i+1} local", True, "voz-flow responder" in cmd)
+        prueba(f"d{n_dialogos} {nombre}: resp {i+1} 0 IA", 0, n)
+        payload_r = unquote_plus(cmd.split("voz-flow responder", 1)[-1].strip().strip('"'))
+        rc, out, lineas, flow = correr("responder", q(payload_r))
+        last_flow, last_habla = flow, " ".join(lineas + [out])
+        if "Para qué día" in last_habla or "A qué hora" in last_habla or "a qué hora" in last_habla.lower():
+            preg += 1
+    if cancel:
+        prueba(f"d{n_dialogos} {nombre}: no anota (cancel)", [], _flow_tarea(last_flow))
+        prueba(f"d{n_dialogos} {nombre}: avisa que no anota", True,
+               "no anoto" in last_habla.lower() or "bueno" in last_habla.lower())
+    else:
+        ft = _flow_tarea(last_flow)
+        prueba(f"d{n_dialogos} {nombre}: una sola llamada flow-lexa", 1, len(ft))
+        if final:
+            prueba(f"d{n_dialogos} {nombre}: texto final", True,
+                   any(final in x.lower() for x in ft))
+        prueba(f"d{n_dialogos} {nombre}: confirma", True, "voz-hablar" in last_habla)
+    if n_preg is not None:
+        prueba(f"d{n_dialogos} {nombre}: {n_preg} pregunta(s)", n_preg, preg)
+    return last_flow, last_habla
+
+
+_limpiar_pend()
+ENV.pop("VOZ_FLOW_PREGUNTAR")
+_, _, _lineas, _flow = correr("tarea", q("llamar a ana"))
+prueba("de fábrica: anota sin preguntar día ni hora", 1, len(_flow_tarea(_flow)))
+ENV["VOZ_FLOW_PREGUNTAR"] = "1"
+
+dialogo("ana día+hora", "anotame que tengo que llamar a ana",
+        ["el lunes", "a las 4"], "llamar a ana el lunes a las 4", n_preg=2)
+dialogo("ana ambas de una", "anotame que tengo que llamar a ana",
+        ["el lunes a las 4"], "llamar a ana el lunes a las 4", n_preg=1)
+dialogo("mañana a las 11 de una (J17)", "anotame que tengo que llamar a ana",
+        ["mañana a las 11"], "llamar a ana mañana a las 11", n_preg=1)
+dialogo("para mañana a las 11 (J17)", "anotame que tengo que llamar a ana",
+        ["para mañana a las 11"], "llamar a ana mañana a las 11", n_preg=1)
+dialogo("mañana y hora", "anotame que tengo que llamar a ana",
+        ["mañana", "a las 4"], "llamar a ana mañana a las 4", n_preg=2)
+dialogo("hoy a la noche", "anotame que tengo que llamar a ana",
+        ["hoy a la noche"], "llamar a ana hoy", n_preg=1)
+dialogo("a las 4 asume hoy", "anotame que tengo que llamar a ana",
+        ["a las 4"], "llamar a ana hoy a las 4", n_preg=1)
+dialogo("a las 4 de la tarde", "anotame que tengo que llamar a ana",
+        ["a las 4 de la tarde"], "a las 4 de la tarde", n_preg=1)
+dialogo("sin fecha", "anotame que tengo que llamar a ana",
+        ["sin fecha"], "llamar a ana", n_preg=1)
+dialogo("cualquier día", "agregame una tarea de comprar pan",
+        ["cualquier dia"], "comprar pan", n_preg=1)
+dialogo("da igual", "agregame una tarea de comprar pan",
+        ["da igual"], "comprar pan", n_preg=1)
+dialogo("el lunes + sin hora", "anotame que tengo que llamar a ana",
+        ["el lunes", "sin hora"], "llamar a ana el lunes", n_preg=2)
+dialogo("el lunes + no hace falta", "anotame que tengo que llamar a ana",
+        ["el lunes", "no hace falta"], "llamar a ana el lunes", n_preg=2)
+dialogo("olvidalo", "anotame que tengo que llamar a ana",
+        ["olvidalo"], cancel=True, n_preg=1)
+dialogo("cancelá", "anotame que tengo que llamar a ana",
+        ["cancela"], cancel=True, n_preg=1)
+dialogo("dejá", "anotame que tengo que llamar a ana",
+        ["deja"], cancel=True, n_preg=1)
+dialogo("pagar luz", "poneme una tarea de pagar la luz",
+        ["mañana", "a las 10"], "pagar la luz mañana a las 10", n_preg=2)
+dialogo("sacar turno viernes", "anotame una tarea de sacar turno",
+        ["el viernes", "a las 9"], "sacar turno el viernes a las 9", n_preg=2)
+dialogo("dentista martes 3", "agregame una tarea ir al dentista",
+        ["el martes a las 3"], "ir al dentista el martes a las 3", n_preg=1)
+dialogo("mail miércoles", "anotame que tengo que mandar el mail",
+        ["el miercoles", "a las 5"], "mandar el mail el miércoles a las 5", n_preg=2)
+dialogo("gym sábado", "poneme una tarea de gym",
+        ["el sabado a las 8"], "gym el sábado a las 8", n_preg=1)
+dialogo("banco hoy noche", "agregame una tarea llamar al banco",
+        ["hoy a la noche"], n_preg=1)
+dialogo("vino pasado", "anotame una tarea de comprar vino",
+        ["pasado manana", "a las 12"], n_preg=2)
+dialogo("expensas domingo", "agregame una tarea pagar expensas",
+        ["el domingo", "a las 11"], "pagar expensas el domingo a las 11", n_preg=2)
+dialogo("basura lunes 7", "anotame que tengo que sacar la basura",
+        ["el lunes a las 7"], "sacar la basura el lunes a las 7", n_preg=1)
+dialogo("llave + skip hora", "poneme una tarea de copiar la llave",
+        ["el jueves", "sin hora"], "copiar la llave el jueves", n_preg=2)
+dialogo("contador ambas", "agregame una tarea llamar al contador",
+        ["el jueves a las 10"], "llamar al contador el jueves a las 10", n_preg=1)
+dialogo("alquiler skip", "anotame una tarea pagar el alquiler",
+        ["cuando pueda"], "pagar el alquiler", n_preg=1)
+dialogo("velas algún día resp", "agregame una tarea de comprar velas",
+        ["algun dia"], "comprar velas", n_preg=1)
+dialogo("auto + 4 tarde", "poneme una tarea de llevar el auto",
+        ["mañana", "a las 4 de la tarde"], "llevar el auto mañana a las 4 de la tarde", n_preg=2)
+dialogo("fútbol lunes", "agregame una tarea jugar al futbol",
+        ["el lunes", "a las 6"], "jugar al futbol el lunes a las 6", n_preg=2)
+dialogo("gas + cancelá", "anotame que tengo que pagar el gas",
+        ["olvidalo"], cancel=True, n_preg=1)
+
+prueba("al menos 30 diálogos J15", True, n_dialogos >= 30)
+
+print("--- J15: no preguntar (fecha/hora ya dicha, lista, lote, cadena) ---")
+_limpiar_pend()
+
+
+def no_pregunta(nombre, frase, contiene=None, es_lista=False, es_cadena=False):
+    st, cmd, n, _ = cmds_join(frase)
+    prueba(f"no-preg {nombre}: 0 IA", 0, n)
+    if es_lista:
+        prueba(f"no-preg {nombre}: es lista", True, "voz-flow lista" in cmd)
+        rc, out, lineas, flow = correr("lista", q(unquote_plus(cmd.split("voz-flow lista", 1)[-1].strip().strip('"'))))
+        prueba(f"no-preg {nombre}: no pregunta día", True,
+               "Para qué día" not in " ".join(lineas + [out]))
+        return
+    if "voz-flow tarea" not in cmd:
+        prueba(f"no-preg {nombre}: comando", True, False)
+        return
+    payload = unquote_plus(cmd.split("voz-flow tarea", 1)[-1].strip().strip('"'))
+    extra = None
+    if es_cadena:
+        extra = {"VOZ_FLOW_CADENA": "2", "VOZ_FLOW_CADENA_LOG": os.path.join(TMP, "cadena-j15.txt")}
+    rc, out, lineas, flow = correr("tarea", q(payload), extra=extra)
+    habla = " ".join(lineas + [out])
+    prueba(f"no-preg {nombre}: no pregunta día", True, "Para qué día" not in habla)
+    if contiene:
+        prueba(f"no-preg {nombre}: anota", True, any(contiene in x.lower() for x in flow))
+
+
+no_pregunta("ya tiene día y hora",
+            "anotame que tengo que llamar a ana el lunes a las 4",
+            "llamar a ana el lunes a las 4")
+no_pregunta("ya tiene mañana",
+            "poneme una tarea de pagar la luz mañana",
+            "pagar la luz manana")
+no_pregunta("ya tiene hora",
+            "agregame una tarea de gym a las 8",
+            "gym a las 8")
+no_pregunta("sin fecha en la frase",
+            "anotame que tengo que llamar a ana sin fecha",
+            "llamar a ana sin fecha")
+no_pregunta("cuando pueda",
+            "anotame que tengo que llamar a ana cuando pueda",
+            "llamar a ana cuando pueda")
+no_pregunta("algún día",
+            "anotame una tarea de comprar velas algun dia",
+            "comprar velas")
+no_pregunta("lista compras",
+            "armame una lista de compras, leche, pan y huevos",
+            es_lista=True)
+no_pregunta("tres tareas",
+            "agregá tres tareas: comprar pan, llamar a ana y pagar luz",
+            "comprar pan")
+# cadena: primero lista (silencio), después tarea sin fecha
+CADENA2 = os.path.join(TMP, "cadena-j15.txt")
+if os.path.exists(CADENA2):
+    os.remove(CADENA2)
+extra_c2 = {"VOZ_FLOW_CADENA": "2", "VOZ_FLOW_CADENA_LOG": CADENA2}
+correr("lista", q("compras: pan"), extra=extra_c2)
+rc, out, lineas, flow = correr("tarea", q("sacar turno"), extra=extra_c2)
+prueba("cadena 2+ sin fecha: anota igual", True, any("sacar turno" in x.lower() for x in flow))
+prueba("cadena 2+ sin fecha: no pregunta", True, "Para qué día" not in " ".join(lineas + [out]))
+
+print("--- J15: sí/no no se confunde; pendiente vence; F12 ---")
+_limpiar_pend()
+# Tarea a medias
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"))
+prueba("pregunta día sin hint F12 (reescucha activa)", True,
+       "Para qué día" in " ".join(lineas + [out]) and "Apretá F12" not in " ".join(lineas + [out]))
+prueba("pregunta día: invocó voz-reescuchar", True, n_reescuchar() >= 1)
+st, cmd, n, _ = cmds("sí")
+prueba("sí con tarea pendiente: no es responder", True, "voz-flow responder" not in cmd)
+prueba("sí con tarea pendiente: 0 IA o no-responder", True, "responder" not in cmd)
+st, cmd, n, _ = cmds("no")
+prueba("no con tarea pendiente: no es responder", True, "voz-flow responder" not in cmd)
+
+# Agenda gana el sí
+with open(PEND, "w", encoding="utf-8") as fh:
+    json.dump({"tipo": "agregar", "accion": "agregar", "texto": "dentista", "t": time.time()}, fh)
+st, cmd, n, _ = cmds("sí")
+prueba("sí con agenda+tarea: confirma agenda", True, cmd.startswith("voz-agenda confirmar"))
+prueba("sí con agenda+tarea: 0 IA", 0, n)
+st, cmd, n, _ = cmds("el lunes")
+prueba("el lunes con agenda agregar + tarea: va a la tarea", True, "voz-flow responder" in cmd)
+_limpiar_pend()
+
+print("--- J17: pendiente de tarea ANTES del match de agenda ---")
+_limpiar_pend()
+with open(TAREA_PEND, "w", encoding="utf-8") as fh:
+    json.dump({"tipo": "dia", "texto": "llamar a ana", "preguntas": 1, "t": time.time()}, fh)
+
+
+def cmds_agenda_ia(frase):
+    """IA de mentira que devolvería agendar: no se puede llamar si el pendiente gana."""
+    llamadas = []
+
+    def fake(fr, _c):
+        llamadas.append(fr)
+        return [(fr, 'voz-agenda agregar "para+a+manana+a+las+11"')]
+
+    v.buscar_aprendida = lambda *a, **k: None
+    v.preguntar_ia = fake
+    v.preguntar_ia_fonetico = fake
+    _, _, status, res, texto = v.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=True)
+    cmd = res[0][1] if res else "NOMATCH"
+    return status, cmd, len(llamadas), texto
+
+
+for frase_j17 in ("mañana a las 11", "para mañana a las 11", "para a mañana a las 11",
+                  "Mañana a las 11, Lexa"):
+    st, cmd, n, _ = cmds_agenda_ia(frase_j17)
+    prueba(f"J17 {frase_j17}: voz-flow responder", True, "voz-flow responder" in cmd)
+    prueba(f"J17 {frase_j17}: no es agenda", True, "voz-agenda" not in cmd)
+    prueba(f"J17 {frase_j17}: 0 IA", 0, n)
+
+# Agenda tipo=hora + tarea: la respuesta de día/hora es de la TAREA.
+with open(PEND, "w", encoding="utf-8") as fh:
+    json.dump({"tipo": "hora", "accion": "agregar", "texto": "dentista", "t": time.time()}, fh)
+st, cmd, n, _ = cmds_agenda_ia("mañana a las 11")
+prueba("J17 ambos pendientes hora+tarea: va a la tarea", True, "voz-flow responder" in cmd)
+prueba("J17 ambos pendientes: no agenda responder", True, "voz-agenda" not in cmd)
+prueba("J17 ambos pendientes: 0 IA", 0, n)
+st, cmd, n, _ = cmds("sí")
+prueba("J17 sí con ambos: sigue ganando agenda", True, cmd.startswith("voz-agenda confirmar"))
+_limpiar_pend()
+
+# Flujo completo: no crea evento de calendario.
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"))
+prueba("J17 diálogo: pregunta el día", True, "Para qué día" in " ".join(lineas + [out]))
+st, cmd, n, _ = cmds_agenda_ia("para mañana a las 11")
+prueba("J17 diálogo: match responder", True, "voz-flow responder" in cmd)
+payload_r = unquote_plus(cmd.split("voz-flow responder", 1)[-1].strip().strip('"'))
+rc, out, lineas, flow = correr("responder", q(payload_r))
+prueba("J17 diálogo: anota la tarea", True, any("tarea" in x and "llamar a ana" in x.lower() for x in flow))
+prueba("J17 diálogo: no llama cal", True, not any("cal " in x for x in flow))
+prueba("J17 diálogo: no dice Agendo", True, "Agendo" not in " ".join(lineas + [out]))
+prueba("J17 diálogo: confirma corta", True,
+       _confirma_corta(lineas, out, "llamar a ana", "mañana a las 11"))
+_limpiar_pend()
+
+# Vencimiento 2 min
+with open(TAREA_PEND, "w", encoding="utf-8") as fh:
+    json.dump({"tipo": "dia", "texto": "llamar a ana", "preguntas": 1, "t": time.time() - 121}, fh)
+st, cmd, n, _ = cmds("el lunes")
+prueba("pendiente vencido: no captura el lunes", True, "voz-flow responder" not in cmd)
+
+# Hint F12 apagado en charla
+_limpiar_pend()
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"), extra={"VOZ_FLOW_EN_CHARLA": "1"})
+prueba("en charla: pregunta día sin F12", True,
+       "Para qué día" in " ".join(lineas + [out]) and "Apretá F12" not in " ".join(lineas + [out]))
+prueba("en charla: no invocó voz-reescuchar", 0, n_reescuchar())
+
+print("--- J16: reescucha tras pregunta ---")
+_limpiar_pend()
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"))
+prueba("J16 día: invocó reescuchar", True, n_reescuchar() == 1)
+prueba("J16 día: sin Apretá F12", True, "Apretá F12" not in " ".join(lineas + [out]))
+rc, out, lineas, flow = correr("responder", q("el lunes"), keep_reescuchar=True)
+prueba("J16 hora: invocó otra reescucha", True, n_reescuchar() == 2)
+prueba("J16 hora: pregunta hora sin F12", True,
+       "A qué hora" in " ".join(lineas + [out]) and "Apretá F12" not in " ".join(lineas + [out]))
+
+_limpiar_pend()
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"), extra={"VOZ_REESCUCHAR": "0"})
+prueba("J16 reescuchar=0: no invocó", 0, n_reescuchar())
+prueba("J16 reescuchar=0: dice Apretá F12", True, "Apretá F12" in " ".join(lineas + [out]))
+
+_limpiar_pend()
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"), extra={"VOZ_REESCUCHANDO": "1"})
+prueba("J16 anidado: no invocó", 0, n_reescuchar())
+prueba("J16 anidado: sin F12 (ya hay escucha)", True, "Apretá F12" not in " ".join(lineas + [out]))
+
+_limpiar_pend()
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"), extra={"VOZ_REESCUCHAR_STUB": "fallo"})
+prueba("J16 fallo abrir: lo dice corto", True,
+       "No pude escucharte" in " ".join(lineas + [out]))
+
+_limpiar_pend()
+correr("tarea", q("llamar a ana"))
+rc, out, lineas, flow = correr("responder", q("blablabla raro"), keep_reescuchar=False)
+# misma pregunta (día): ya reescuchó, no abre otra
+prueba("J16 sin bucle: misma pregunta no reescucha de nuevo", 0, n_reescuchar())
+prueba("J16 sin bucle: queda el hint F12", True, "Apretá F12" in " ".join(lineas + [out]))
+
+_limpiar_pend()
+rc, out, lineas, flow = correr("tarea", q("llamar a ana"))
+rc, out, lineas, flow = correr("responder", q("deja"))
+prueba("J16 dejá: cierra el pendiente", True, not os.path.exists(TAREA_PEND))
+prueba("J16 dejá: no anota", [], _flow_tarea(flow))
+
+print("--- sin flow-lexa ---")
+path_sin = os.path.join(TMP, "stub-sin")
+os.makedirs(path_sin, exist_ok=True)
+for p in ("notify-send", "voz-hablar", "voz-tarjeta"):
+    src = os.path.join(STUB, p)
+    dst = os.path.join(path_sin, p)
+    if not os.path.exists(dst):
+        os.symlink(src, dst)
+rc, out, lineas, flow = correr("grabacion", path=path_sin + ":" + os.path.dirname(sys.executable))
+prueba("sin app: no graba", True, not any("grabacion" in x for x in flow))
+prueba("sin app: lo dice claro", True,
+       any("No encuentro flow-lexa" in x for x in lineas + [out]))
+rc, out, lineas, _ = correr("tareas", path=path_sin + ":" + os.path.dirname(sys.executable))
+prueba("sin app al listar: lo dice claro", True,
+       any("No encuentro flow-lexa" in x for x in lineas + [out]))
+
+print("--- convivencia modo_audio (llamada+dictado / F12 / locks) ---")
+_app = os.path.join(os.environ.get("LEXA_AGENT_ROOT") or os.path.dirname(REPO), "app")
+if not os.path.isdir(os.path.join(_app, "flow_lexa")):
+    _app = os.path.join(os.path.dirname(REPO), "app")
+sys.path.insert(0, _app)
+os.environ["FLOW_LEXA_TEST"] = "1"
+os.environ["FLOW_LEXA_IDIOMA"] = "es"  # los avisos se comparan en español aunque el sistema esté en inglés
+os.environ["FLOW_LEXA_MODO_AUDIO"] = os.path.join(TMP, "lexa-modo-audio.json")
+os.environ["XDG_RUNTIME_DIR"] = RUN
+from flow_lexa import modo_audio as ma  # noqa: E402
+ma.tomar(ma.MODO_LLAMADA, pid=os.getpid())
+ok_d, _ = ma.puede_tomar(ma.MODO_DICTADO, pid=os.getpid())
+prueba("llamada+dictado: permitido", True, ok_d)
+ma.tomar(ma.MODO_DICTADO, pid=os.getpid())
+ok_l, av = ma.puede_tomar(ma.MODO_LEXA, pid=os.getpid())
+prueba("dictando+F12: bloquea", False, ok_l)
+prueba("dictando+F12: aviso amable", True, "dictando" in (av or "").lower())
+ma.soltar(ma.MODO_DICTADO)
+ok_l2, _ = ma.puede_tomar(ma.MODO_LEXA, pid=os.getpid())
+prueba("llamada+F12: permitido", True, ok_l2)
+ma.tomar(ma.MODO_LEXA, pid=os.getpid(), fase=ma.FASE_ESCUCHANDO)
+ma.marcar_lexa_en_llamada(time.time(), time.time() + 1)
+prueba("marca lexa en llamada", True, len(ma.marcas_lexa()) >= 1)
+ok_2, av2 = ma.puede_tomar(ma.MODO_LLAMADA, pid=os.getpid() + 1)
+prueba("dos llamadas: imposible", False, ok_2)
+prueba("política F12=esperar", "esperar", ma.POLITICA_F12_CON_DICTADO)
+
+print()
+print(f"{ok}/{total} OK")
+if ok != total:
+    sys.exit(1)

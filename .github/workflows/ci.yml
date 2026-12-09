@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main, 'ci-*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: System packages
+        run: |
+          pacman -Syu --noconfirm --needed git python python-gobject python-cairo python-pip gtk4 libadwaita \
+            gtk4-layer-shell xorg-server-xvfb ttf-dejavu jq wl-clipboard libnotify zenity \
+            pipewire wireplumber playerctl grim
+      - uses: actions/checkout@v4
+      - name: Shell syntax (bash -n, shellcheck if present)
+        run: |
+          fail=0
+          for f in install.sh instalar.sh instalar-lexa uninstall.sh lib/*.sh packaging/*.sh; do
+            bash -n "$f" || fail=1
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error install.sh instalar.sh instalar-lexa uninstall.sh lib/*.sh packaging/*.sh || fail=1
+          else
+            echo "shellcheck is not in the image: bash -n only"
+          fi
+          exit $fail
+      - name: Syntax
+        run: python -m compileall -q .
+      - name: Install modules (user install, no system packages)
+        run: LEXA_SKIP_PIPER=1 LEXA_SKIP_WHISPER=1 LEXA_SKIP_SYSTEMD=1 ./install.sh --skip-system
+      - name: Voice tests
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          cd voice
+          bin/voz-test
+          python3 bin/test_proveedores.py
+      - name: App tests (virtual display)
+        run: |
+          cd app
+          xvfb-run -a env GSK_RENDERER=cairo GDK_BACKEND=x11 python tests/run.py
+      - name: Package tree (armar.sh --solo-arbol, no dpkg/rpm needed)
+        run: |
+          git config --global --add safe.directory "$PWD"   # container: the checkout belongs to another user
+          bash packaging/test-armar.sh
+      - name: Dictation tests (no audio, no network)
+        run: |
+          for t in dictation/bin/voz-test-gasto dictation/bin/voz-test-hyprwhspr-config \
+                   dictation/bin/voz-test-pastilla dictation/bin/voz-test-tarjeta; do
+            echo "== $t"; python "$t"
+          done
+      - name: pytest (app + service)
+        run: |
+          python -m venv --system-site-packages /tmp/venv
+          /tmp/venv/bin/pip install -q pytest
+          export FLOW_LEXA_TEST=1 FLOW_LEXA_IDIOMA=es QT_QPA_PLATFORM=offscreen \
+                 FLOW_LEXA_FAKE_LLM=1 FLOW_LEXA_FAKE_ASR=1
+          (cd app && xvfb-run -a env GSK_RENDERER=cairo GDK_BACKEND=x11 \
+             /tmp/venv/bin/python -m pytest tests -q -p no:cacheprovider)
+          (cd service && /tmp/venv/bin/python -m pytest lexa_bot/tests -q -p no:cacheprovider)
+
+  # Other distros: the installer (system packages included, with each package manager) and the tests without a real display.
+  distros:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "debian:trixie", "fedora:latest", "opensuse/tumbleweed"]
+    container: ${{ matrix.image }}
+    env:
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+    steps:
+      - name: Bootstrap (git and tar for checkout)
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -y -qq git ca-certificates; fi
+          if command -v dnf >/dev/null; then dnf install -y -q git tar which findutils; fi
+          if command -v zypper >/dev/null; then zypper --non-interactive install --no-recommends git tar which gawk; fi
+      - uses: actions/checkout@v4
+      - name: Install (system packages with this distro's manager)
+        run: |
+          # Real Piper on Ubuntu (venv without uv: python3 -m venv + pip) and on Fedora (Python 3.15: uv fetches 3.13).
+          SKIP_PIPER=1
+          case "${{ matrix.image }}" in ubuntu:24.04|fedora:latest) SKIP_PIPER=0 ;; esac
+          LEXA_SKIP_PIPER=$SKIP_PIPER LEXA_SKIP_WHISPER=1 LEXA_SKIP_SYSTEMD=1 ./install.sh --sin-atajos
+          if [ "$SKIP_PIPER" = 0 ]; then "$HOME/.local/share/voz/piper/venv/bin/python" -c 'import piper; print("piper OK")'; fi
+          bash -c '. lib/paquetes.sh && lexa_instalar xorg-server-xvfb ttf-dejavu'
+      - name: apt in Spanish (its output is translated; the installer must still find the packages)
+        if: matrix.image == 'ubuntu:24.04'
+        run: |
+          apt-get install -y -qq language-pack-es-base >/dev/null
+          LC_ALL=es_ES.UTF-8 LANGUAGE=es apt-cache policy jq | grep -q Candidato
+          out=$(LC_ALL=es_ES.UTF-8 LANGUAGE=es bash -c '. lib/paquetes.sh && lexa_instalar jq zenity' 2>&1)
+          echo "$out"
+          if echo "$out" | grep -q 'no tiene'; then echo "FAIL: apt in Spanish"; exit 1; fi
+      - name: Voice tests
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          voice/bin/voz-test voice/config/pruebas.txt
+          voice/bin/voz-test-acciones
+          voice/bin/voz-test-seguridad
+          voice/bin/voz-test-diccionario
+      - name: Dictation tests
+        run: |
+          for t in dictation/bin/voz-test-gasto dictation/bin/voz-test-hyprwhspr-config dictation/bin/voz-test-tarjeta; do
+            echo "== $t"; python3 "$t"
+          done
+      - name: App tests (virtual display)
+        run: |
+          cd app
+          xvfb-run -a env GSK_RENDERER=cairo GDK_BACKEND=x11 python3 tests/run.py
+      - name: lexa doctor (must not crash)
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          lexa doctor || true

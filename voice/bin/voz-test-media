@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+# Prueba voz-media en seco (VOZ_MEDIA_PRUEBA=1): sin reproductor, sin audio, sin tocar el volumen y sin llamar a la IA.
+import os
+import subprocess
+import sys
+import tempfile
+
+VOZ_MEDIA = os.environ.get("VOZ_MEDIA") or os.path.join(os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__)), "voz-media")
+YT = "https://www.youtube.com/watch?v=abc"
+YT_LISTA = "https://www.youtube.com/watch?v=abc&list=PL123"
+SP = "https://open.spotify.com/album/xyz"
+A, B = "firefox.instance_1_10", "firefox.instance_1_20"  # A = LibreWolf de siempre, B = LibreWolf de Spotify
+PA, PB = f"playerctl -p {A} ", f"playerctl -p {B} "
+OF = "spotify"  # app oficial de Spotify: reproductor MPRIS propio, separado del de LibreWolf
+PO = f"playerctl -p {OF} "
+SP_TEMA = "https://open.spotify.com/track/xyz"
+VOL = "@DEFAULT_AUDIO_SINK@"
+NO_YT = "[aviso] YouTube no tiene nada cargado"
+NO_SP = "[aviso] Spotify no tiene nada cargado"
+NADA = "[aviso] No hay nada reproduciendo"
+SN = 'hyprctl dispatch hl.dsp.send_shortcut({ mods = "SHIFT", key = "N", window = "address:0xabc123" })'
+MAL_VOL = "[aviso] Volumen: tiene que ser un número de 0 a 100"
+
+
+def j(*jugadores):
+    """Reproductores simulados, el más reciente primero: (nombre, estado, url)."""
+    return ";".join("|".join(x) for x in jugadores)
+
+
+SOLO_YT = j((A, "Playing", YT))
+SOLO_SP = j((B, "Playing", SP))
+YT_SUENA = j((A, "Playing", YT), (B, "Paused", SP))      # veo YouTube, Spotify en pausa
+SP_SUENA = j((B, "Playing", SP), (A, "Paused", YT))      # escucho Spotify, YouTube en pausa
+LOS_DOS = j((A, "Playing", YT), (B, "Playing", SP))
+NINGUNO = j((A, "Paused", YT), (B, "Paused", SP))
+
+CASOS = [  # (argumentos, reproductores, extra de entorno, salida esperada)
+    # Un solo reproductor, sin destino.
+    (["pausa"], SOLO_YT, {}, PA + "pause"),
+    (["pausa"], SOLO_SP, {}, PB + "pause"),
+    (["pausa"], j((A, "Playing", "")), {}, PA + "pause"),
+    (["play"], j((A, "Paused", YT)), {}, PA + "play"),
+    (["adelantar"], SOLO_YT, {}, PA + "position 10+"),
+    (["retroceder"], SOLO_SP, {}, PB + "position 10-"),
+    # Multitarea: con destino va siempre a esa app, suene o no la otra.
+    (["pausa", "youtube"], YT_SUENA, {}, PA + "pause"),
+    (["play", "spotify"], YT_SUENA, {}, PB + "play"),
+    (["pausa", "spotify"], LOS_DOS, {}, PB + "pause"),
+    (["pausa", "youtube"], LOS_DOS, {}, PA + "pause"),
+    (["play", "youtube"], SP_SUENA, {}, PA + "play"),
+    (["adelantar", "spotify"], YT_SUENA, {}, PB + "position 10+"),
+    (["retroceder", "spotify"], LOS_DOS, {}, PB + "position 10-"),
+    (["adelantar", "youtube"], SP_SUENA, {}, PA + "position 10+"),
+    (["siguiente", "spotify"], YT_SUENA, {}, PB + "next"),
+    (["anterior", "spotify"], LOS_DOS, {}, PB + "previous"),
+    # La app oficial ("spotify") es Spotify por el nombre, con o sin canción cargada, separada de LibreWolf/YouTube.
+    (["play", "spotify"], j((A, "Playing", YT), (OF, "Stopped", "")), {}, PO + "play"),
+    (["pausa", "spotify"], j((OF, "Playing", SP_TEMA), (A, "Playing", YT)), {}, PO + "pause"),
+    (["siguiente", "spotify"], j((A, "Playing", YT), (OF, "Paused", "")), {}, PO + "next"),
+    (["anterior", "spotify"], j((OF, "Playing", SP_TEMA)), {}, PO + "previous"),
+    # Spotify pasados los 3 s: dos "previous" (el primero solo reinicia la canción). YouTube con playlist: uno.
+    (["anterior", "spotify"], j((OF, "Playing", SP_TEMA)), {"VOZ_MEDIA_POSICION": "3"}, PO + "previous"),
+    (["anterior", "spotify"], j((OF, "Playing", SP_TEMA)), {"VOZ_MEDIA_POSICION": "22"}, PO + "previous\n" + PO + "previous"),
+    (["anterior"], j((A, "Paused", YT), (OF, "Playing", SP_TEMA)), {"VOZ_MEDIA_POSICION": "22"}, PO + "previous\n" + PO + "previous"),
+    (["anterior", "youtube"], j((A, "Playing", YT_LISTA)), {"VOZ_MEDIA_POSICION": "22"}, PA + "previous"),
+    (["adelantar", "spotify"], j((A, "Playing", YT), (OF, "Playing", SP_TEMA)), {}, PO + "position 10+"),
+    (["retroceder", "spotify"], j((OF, "Paused", SP_TEMA)), {}, PO + "position 10-"),
+    (["pausa", "youtube"], j((OF, "Playing", SP_TEMA), (A, "Playing", YT)), {}, PA + "pause"),
+    (["pausa", "youtube"], j((OF, "Playing", SP_TEMA)), {}, NO_YT),
+    (["pausa"], j((A, "Playing", YT), (OF, "Playing", SP_TEMA)), {}, PA + "pause\n" + PO + "pause"),
+    (["play"], j((A, "Paused", YT), (OF, "Paused", "")), {"VOZ_MEDIA_PAUSADOS": "spotify"}, PO + "play"),
+    (["siguiente"], j((A, "Paused", YT), (OF, "Playing", SP_TEMA)), {}, PO + "next"),
+    # El destino no está cargado en ningún reproductor.
+    (["pausa", "youtube"], SOLO_SP, {}, NO_YT),
+    (["pausa", "spotify"], SOLO_YT, {}, NO_SP),
+    (["play", "spotify"], j((A, "Playing", "")), {}, NO_SP),
+    (["siguiente", "youtube"], SOLO_SP, {}, NO_YT),
+    # A secas, "pausa": todo lo que suena.
+    (["pausa"], LOS_DOS, {}, PA + "pause\n" + PB + "pause"),
+    (["pausa"], YT_SUENA, {}, PA + "pause"),
+    (["pausa"], SP_SUENA, {}, PB + "pause"),
+    (["pausa"], NINGUNO, {"VOZ_MEDIA_ULTIMO": "spotify"}, PB + "pause"),
+    # A secas, "play": lo último que pausó Lexa; si no hay, el último que manejó; si no, el más reciente.
+    (["play"], NINGUNO, {"VOZ_MEDIA_PAUSADOS": "spotify"}, PB + "play"),
+    (["play"], NINGUNO, {"VOZ_MEDIA_PAUSADOS": "youtube\nspotify"}, PA + "play\n" + PB + "play"),
+    (["play"], YT_SUENA, {"VOZ_MEDIA_PAUSADOS": "youtube\nspotify"}, PB + "play"),
+    (["play"], NINGUNO, {"VOZ_MEDIA_ULTIMO": "spotify"}, PB + "play"),
+    (["play"], NINGUNO, {}, PA + "play"),
+    (["play"], NINGUNO, {"VOZ_MEDIA_PAUSADOS": "mpv", "VOZ_MEDIA_ULTIMO": "vlc"}, PA + "play"),
+    # A secas, el resto: lo único que suena; si suenan dos o ninguno, el último que manejó Lexa.
+    (["siguiente"], SP_SUENA, {"VOZ_MEDIA_ULTIMO": "youtube"}, PB + "next"),
+    (["adelantar"], YT_SUENA, {"VOZ_MEDIA_ULTIMO": "spotify"}, PA + "position 10+"),
+    (["adelantar"], LOS_DOS, {"VOZ_MEDIA_ULTIMO": "spotify"}, PB + "position 10+"),
+    (["retroceder"], LOS_DOS, {}, PA + "position 10-"),
+    (["siguiente"], NINGUNO, {"VOZ_MEDIA_ULTIMO": "spotify"}, PB + "next"),
+    # Siguiente / anterior en YouTube.
+    (["siguiente"], j((A, "Playing", YT_LISTA)), {"VOZ_MEDIA_VENTANA": "0xabc123"}, PA + "next"),
+    (["anterior", "youtube"], j((A, "Playing", YT_LISTA)), {"VOZ_MEDIA_VENTANA": "0xabc123"}, PA + "previous"),
+    (["siguiente"], SOLO_YT, {"VOZ_MEDIA_VENTANA": "0xabc123"}, SN),  # sin playlist: Shift+N a la ventana de YouTube
+    (["siguiente", "youtube"], SP_SUENA, {"VOZ_MEDIA_VENTANA": "0xabc123"}, SN),
+    (["siguiente", "youtube"], SOLO_YT, {}, "[aviso] No encuentro la ventana de YouTube"),
+    (["siguiente", "youtube"], SOLO_YT, {"VOZ_MEDIA_VENTANA": "0xabc; rm x"}, "[aviso] No encuentro la ventana de YouTube"),
+    (["anterior", "youtube"], SOLO_YT, {"VOZ_MEDIA_VENTANA": "0xabc123"}, PA + "position 0"),  # sin playlist: al principio
+    # Sin reproductor.
+    (["pausa"], "", {}, NADA),
+    (["siguiente", "spotify"], "", {}, NADA),
+    # Volumen: anda aunque no haya reproductor; 10 % por orden, tope 100 %.
+    # Subir/bajar: al paso siguiente/anterior, de 10 en 10 (VOZ_MEDIA_VOLUMEN = volumen actual simulado).
+    (["subir"], "", {"VOZ_MEDIA_VOLUMEN": "50"}, f"wpctl set-volume {VOL} 60%"),
+    (["bajar"], "", {"VOZ_MEDIA_VOLUMEN": "50"}, f"wpctl set-volume {VOL} 40%"),
+    (["subir"], "", {"VOZ_MEDIA_VOLUMEN": "60"}, f"wpctl set-volume {VOL} 70%"),
+    (["bajar"], "", {"VOZ_MEDIA_VOLUMEN": "60"}, f"wpctl set-volume {VOL} 50%"),
+    (["subir"], "", {"VOZ_MEDIA_VOLUMEN": "100"}, f"wpctl set-volume {VOL} 100%"),
+    (["bajar"], "", {"VOZ_MEDIA_VOLUMEN": "0"}, f"wpctl set-volume {VOL} 0%"),
+    (["subir", "youtube"], "", {"VOZ_MEDIA_VOLUMEN": "25"}, f"wpctl set-volume {VOL} 30%"),
+    # Spotify: su volumen interno por MPRIS (se mantiene entre canciones), nunca wpctl.
+    (["subir", "spotify"], "", {"VOZ_MEDIA_VOLUMEN": "50"}, "playerctl -p spotify volume 0.60"),
+    (["bajar", "spotify"], "", {"VOZ_MEDIA_VOLUMEN": "50"}, "playerctl -p spotify volume 0.40"),
+    (["bajar", "spotify"], "", {"VOZ_MEDIA_VOLUMEN": "10"}, "playerctl -p spotify volume 0.00"),
+    (["volumen", "50", "spotify"], "", {}, "playerctl -p spotify volume 0.50"),
+    (["volumen", "100", "spotify"], "", {}, "playerctl -p spotify volume 1.00"),
+    (["volumen", "7", "spotify"], "", {}, "playerctl -p spotify volume 0.07"),
+    (["volumen", "50", "spotify"], "", {"VOZ_MEDIA_SPOTIFY": ""}, "[aviso] Spotify no está abierto"),
+    (["subir", "spotify"], "", {"VOZ_MEDIA_SPOTIFY": ""}, "[aviso] Spotify no está abierto"),
+    (["volumen", "75", "youtube"], "", {}, f"wpctl set-mute {VOL} 0\nwpctl set-volume {VOL} 75%"),
+    (["volumen", "50", "chrome"], "", {}, MAL_VOL),
+    (["volumen", "50", "spotify", "x"], "", {}, MAL_VOL),
+    (["subir", "spotify", "x"], "", {}, MAL_VOL),
+    (["subir", "chrome"], "", {}, MAL_VOL),
+    (["silencio"], "", {}, f"wpctl set-mute {VOL} 1"),
+    (["sonido"], "", {}, f"wpctl set-mute {VOL} 0"),
+    # Volumen exacto: 0 a 100, saca el silencio.
+    (["volumen", "0"], "", {}, f"wpctl set-mute {VOL} 0\nwpctl set-volume {VOL} 0%"),
+    (["volumen", "25"], "", {}, f"wpctl set-mute {VOL} 0\nwpctl set-volume {VOL} 25%"),
+    (["volumen", "50"], LOS_DOS, {}, f"wpctl set-mute {VOL} 0\nwpctl set-volume {VOL} 50%"),
+    (["volumen", "100"], "", {}, f"wpctl set-mute {VOL} 0\nwpctl set-volume {VOL} 100%"),
+    (["volumen", "101"], "", {}, MAL_VOL),
+    (["volumen", "150"], "", {}, MAL_VOL),
+    (["volumen", "-5"], "", {}, MAL_VOL),
+    (["volumen", "050"], "", {}, MAL_VOL),
+    (["volumen", "50; rm x"], "", {}, MAL_VOL),
+    (["volumen", "{v}"], "", {}, MAL_VOL),
+    (["volumen"], "", {}, MAL_VOL),
+    (["volumen", "50", "60"], "", {}, MAL_VOL),
+    # Errores.
+    (["borrar"], SOLO_YT, {}, "[aviso] voz-media: acción desconocida 'borrar'"),
+    (["pausa", "netflix"], SOLO_YT, {}, "[aviso] voz-media: destino desconocido 'netflix'"),
+    ([], SOLO_YT, {}, "[aviso] voz-media: acción desconocida ''"),
+]
+
+LIMPIAR = ("VOZ_MEDIA_PAUSADOS", "VOZ_MEDIA_ULTIMO", "VOZ_MEDIA_VENTANA")
+ok = 0
+for args, jugadores, extra, esperado in CASOS:
+    env = {k: v for k, v in os.environ.items() if k not in LIMPIAR}
+    env.update({"VOZ_MEDIA_PRUEBA": "1", "VOZ_TARJETA_PRUEBA": "1", "VOZ_MEDIA_JUGADORES": jugadores, **extra})
+    obtenido = subprocess.run([VOZ_MEDIA, *args], env=env, capture_output=True, text=True).stdout.strip()
+    nombre = "voz-media " + " ".join(args) + f"  [{jugadores or 'sin reproductor'}]" + (f" {extra}" if extra else "")
+    if obtenido == esperado:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+# Todo comando voz-media de comandos.txt tiene que ser una acción y un destino válidos.
+import re
+
+ACCIONES = {"pausa", "play", "siguiente", "anterior", "adelantar", "retroceder", "subir", "bajar", "silencio", "sonido"}
+total = len(CASOS)
+
+# voz-spotify en seco: se queda en el workspace actual, abre la app oficial y, con una dirección de búsqueda, le pasa solo una
+# URI spotify:search:… con el texto codificado (nunca otra cosa, nunca el navegador).
+VOZ_SPOTIFY = os.environ.get("VOZ_SPOTIFY") or os.path.join(
+    os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__)), "voz-spotify"
+)
+ABRE = "spotify-launcher"
+for args, esperado in [
+    ([], ABRE),
+    (["https://open.spotify.com"], ABRE),
+    (["https://open.spotify.com/search/soda+stereo"], ABRE + "\nspotify: spotify:search:soda%20stereo"),
+    (["https://open.spotify.com/search/gustavo+cerati/albums"], ABRE + "\nspotify: spotify:search:gustavo%20cerati"),
+    (["https://open.spotify.com/search/caf%C3%A9+tacvba"], ABRE + "\nspotify: spotify:search:caf%C3%A9%20tacvba"),
+    (["https://open.spotify.com/search/duki%3B+quit%0Aquit"], ABRE + "\nspotify: spotify:search:duki%3B%20quit%20quit"),
+    (["https://open.spotify.com/search/a%3Ab+--uri%3Dx"], ABRE + "\nspotify: spotify:search:a%3Ab%20--uri%3Dx"),
+    (["https://www.youtube.com"], ""),
+    (["search duki"], ""),
+]:
+    total += 1
+    obtenido = subprocess.run([VOZ_SPOTIFY, *args], env={**os.environ, "VOZ_SPOTIFY_PRUEBA": "1", "VOZ_TARJETA_PRUEBA": "1"},
+                              capture_output=True, text=True).stdout.strip()
+    if obtenido == esperado:
+        ok += 1
+        print(f"✅ voz-spotify {' '.join(args)}")
+    else:
+        print(f"❌ voz-spotify {' '.join(args)}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+with open(os.path.expanduser("~/.config/voz/comandos.txt"), encoding="utf-8") as f:
+    for line in f:
+        if "=" not in line:
+            continue
+        comando = line.strip().split("=", 1)[1]
+        if not comando.startswith("voz-media"):
+            continue
+        total += 1
+        m = re.fullmatch(r"voz-media (\w+)(?: (youtube|spotify))?", comando)
+        if (m and m.group(1) in ACCIONES) or re.fullmatch(r"voz-media volumen (?:\{v\}|100|[1-9]?\d)(?: (?:youtube|spotify))?", comando):
+            ok += 1
+            print(f"✅ comandos.txt: {comando}")
+        else:
+            print(f"❌ comandos.txt: comando inválido {comando!r}")
+
+# Corte rápido (0,8 s de silencio): solo órdenes de medios de hasta 7 palabras. El resto espera los 2,5 s normales.
+sys.path.insert(0, os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__)))
+import voz_clave
+from voz_clave import orden_corta, orden_corta_comando
+
+CFG = os.path.expanduser("~/.config/voz")
+CORTAS = [
+    ("Pausá.", True), ("pausalo", True), ("Pausá el video", True), ("Pausá Spotify", True), ("dale play", True),
+    ("Siguiente video.", True), ("Canción anterior.", True), ("adelantalo", True), ("Retrocedé el video", True),
+    ("Subí el volumen", True), ("bajá el volumen", True), ("poné silencio", True),
+    ("Abrí YouTube", False), ("abrir youtube", False), ("Abrí mi mail", False), ("abrí Spotify", False),
+    ("leeme esto", False), ("Abrí Chrome", False), ("workspace tres", False), ("buscá duki en spotify", False),
+    ("play", False), ("silencio", False),  # sueltas no son orden sin Lexa
+    ("Quiero que abras", False), ("pausá el video y subí el volumen", False),  # incompleta / dos órdenes
+    ("Dale play a la canción de Spotify.", True), ("Pausar el video de YouTube", True), ("Dale play al vídeo", True),
+    ("Dale pelea a la canción de Spotify.", True),  # mal transcripta: la arregla correcciones.txt
+    ("adelantá la canción diez segundos", True),
+    ("pausá la canción que está sonando ahora en Spotify", False),  # 8 palabras
+    ("Abrí YouTube y buscá el canal de La Cobra", False),
+    ("Error: The daemon is already processing audio", False),
+    # Volumen exacto: orden de medios, corte rápido.
+    ("volumen cero", True), ("Volumen veinticinco.", True), ("volumen cincuenta", True), ("Volumen setenta y cinco", True),
+    ("volumen cien", True), ("Volumen 50.", True), ("volumen al 50 %", True), ("volumen bajo", True),
+    ("volumen medio", True), ("volumen alto", True), ("volumen máximo", True), ("subí el volumen al 80", True),
+    ("volumen", False), ("volumen 150", False), ("volumen ciento veinte", False),
+    ("poné el volumen al setenta y cinco por ciento", False),  # 9 palabras: anda, pero con el corte normal
+]
+for frase, esperado in CORTAS:
+    total += 1
+    obtenido = orden_corta(frase, os.path.join(CFG, "comandos.txt"), os.path.join(CFG, "correcciones.txt"))
+    if obtenido == esperado:
+        ok += 1
+        print(f"✅ corte {'rápido' if esperado else 'normal'}: {frase}")
+    else:
+        print(f"❌ corte: {frase}\n     esperado:  {esperado}\n     obtenido:  {obtenido}")
+
+# El corte rápido ejecuta lo que devuelve orden_corta_comando: tiene que ser un voz-media de comandos.txt.
+for frase, esperado in [("Dale play a la canción de Spotify.", "voz-media play spotify"),
+                        ("Pausar el video de YouTube", "voz-media pausa youtube"),
+                        ("Canción anterior.", "voz-media anterior spotify"),
+                        ("Volumen setenta y cinco.", "voz-media volumen 75"), ("volumen cero", "voz-media volumen 0"),
+                        ("volumen al 50 %", "voz-media volumen 50"), ("volumen máximo", "voz-media volumen 100")]:
+    total += 1
+    r = orden_corta_comando(frase, os.path.join(CFG, "comandos.txt"), os.path.join(CFG, "correcciones.txt"))
+    if r and r[1] == esperado:
+        ok += 1
+        print(f"✅ ejecuta directo: {frase} → {esperado}")
+    else:
+        print(f"❌ ejecuta directo: {frase}\n     esperado:  {esperado!r}\n     obtenido:  {r!r}")
+
+# Un texto que empieza con "Error:" nunca va a la IA, ni a las aprendidas: IA de mentira que cuenta las llamadas.
+llamadas = []
+voz_clave._preguntar_ia = lambda *a, **k: llamadas.append(a) or []
+for frase in ["Error: The daemon is already processing audio", "error: lo que sea", "  Error: Transcription produced no text"]:
+    total += 1
+    r = voz_clave.procesar(frase, os.path.join(CFG, "comandos.txt"), os.path.join(CFG, "correcciones.txt"), usar_ia=True)
+    if r[2] == "NOMATCH" and not llamadas:
+        ok += 1
+        print(f"✅ sin IA: {frase.strip()}")
+    else:
+        print(f"❌ sin IA: {frase}\n     estado={r[2]} llamadas a la IA={len(llamadas)}")
+# El volumen nunca va a la IA ni a las aprendidas, se entienda o no.
+voz_clave.buscar_aprendida = lambda *a, **k: llamadas.append(a) and None
+VOLUMEN = [("volumen cincuenta", "voz-media volumen 50"), ("Volumen setenta y cinco, Lexa", "voz-media volumen 75"),
+           ("poné el volumen al setenta y cinco por ciento", "voz-media volumen 75"), ("volumen bajo", "voz-media volumen 25"),
+           ("volumen 150", None), ("volumen ciento veinte", None), ("volumen", None), ("volumen zzraro qqfrase", None),
+           ("poné el volumen en zzraro", None), ("el volumen ese que te dije ayer", None)]
+for frase, esperado in VOLUMEN:
+    total += 1
+    r = voz_clave.procesar(frase, os.path.join(CFG, "comandos.txt"), os.path.join(CFG, "correcciones.txt"), usar_ia=True)
+    comandos = [c for _, c in r[3]]
+    if not llamadas and comandos == ([esperado] if esperado else []) and r[2] == ("MATCH" if esperado else "NOMATCH"):
+        ok += 1
+        print(f"✅ volumen sin IA: {frase} → {esperado or 'NOMATCH'}")
+    else:
+        print(f"❌ volumen sin IA: {frase}\n     estado={r[2]} comandos={comandos} llamadas={len(llamadas)}")
+# IA no ve la línea de volumen exacto ({v}), y un comando con {v} sin resolver no está permitido.
+total += 2
+vistas = []
+import importlib
+original = importlib.reload(importlib.import_module("voz_clave"))
+_orig_ct = original.voz_llm.consultar_texto
+_orig_key = original.voz_llm.leer_key
+_orig_perm = original.voz_llm.permitir
+original.voz_llm.leer_key = lambda *a, **k: "clave-de-mentira"
+original.voz_llm.permitir = lambda *a, **k: True
+
+def _fake_ct(system, user, **k):
+    vistas.append(system)
+    return {"texto": '{"comandos": []}', "uso": {}, "modelo": "fake", "raw": {}}
+
+original.voz_llm.consultar_texto = _fake_ct
+# HOME de prueba + key: forzar path de env del test
+os.environ.setdefault("LEXA_ANTHROPIC_KEY", "clave-de-mentira")
+original._preguntar_ia("lo que sea", os.path.join(CFG, "comandos.txt"))
+if vistas and "pone el volumen en" not in vistas[0] and "subi el volumen|" in vistas[0]:
+    ok += 1
+    print("✅ IA no ve el comando de volumen exacto")
+else:
+    print(f"❌ IA ve el comando de volumen exacto (pedidos armados: {len(vistas)}; sample={(vistas[0][:80] if vistas else None)!r})")
+C = os.path.join(CFG, "comandos.txt")
+if (original.comando_permitido("voz-media volumen 75", C) and not original.comando_permitido("voz-media volumen {v}", C)
+        and not original.comando_permitido("voz-media volumen 101", C)):
+    ok += 1
+    print("✅ permitido: volumen 0–100; no {v} ni 101")
+else:
+    print("❌ comando_permitido de volumen")
+original.voz_llm.consultar_texto = _orig_ct
+original.voz_llm.leer_key = _orig_key
+original.voz_llm.permitir = _orig_perm
+voz_clave = original
+voz_clave._preguntar_ia = lambda *a, **k: llamadas.append(a) or []
+total += 1
+voz_clave.procesar("zzinventado qqfrase rara larga para probar", os.path.join(CFG, "comandos.txt"),
+                   os.path.join(CFG, "correcciones.txt"), usar_ia=True)
+if llamadas:  # control: una frase rara sí llega al IA de mentira (el test de arriba mide algo)
+    ok += 1
+    print("✅ control: una frase rara sí consulta a la IA (de mentira)")
+else:
+    print("❌ control: la frase rara no llegó al IA de mentira")
+
+print(f"media {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

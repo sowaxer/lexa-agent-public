@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Chequeo antes de mostrar Lexa. Nunca imprime claves. --sin-red: sin Groq ni Anthropic (0 USD)."""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_path  # noqa: F401,E402  (suma ~/.local/bin después de este bin/)
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "voz")
+malos = 0
+
+
+def linea(nivel, que, detalle=""):
+    global malos
+    malos += nivel == "🔴"
+    print(f"{nivel} {que}" + (f": {detalle}" if detalle else ""))
+
+
+def sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=8).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def cuantos(script):
+    """Procesos que corren ese script (no los que solo lo nombran en un comando)."""
+    n = 0
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        n += "python" in os.path.basename(args[0].decode(errors="ignore")) and len(args) > 1 \
+            and os.path.basename(args[1].decode(errors="ignore")) == script
+    return n
+
+
+def servicios():
+    for s in ("hyprwhspr", "voz-hablar"):
+        activo = sh("systemctl", "--user", "is-active", s) == "active"
+        linea("💚" if activo else "🔴", s, "" if activo else "apagado")
+
+
+def burbuja():
+    b, o = cuantos("voz-esfera") + cuantos("voz-isla"), cuantos("voz-escucha")
+    if o > 1 or (o and not b):
+        linea("🔴", "oído de la burbuja", f"{o} oídos con {b} burbujas")
+    else:
+        linea("💚", "burbuja", "prendida" if b else "apagada")
+
+
+def audio():
+    entrada = sh("wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@")
+    salida = sh("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
+    nombre = sh("pactl", "get-default-source")
+    linea("🔴" if "MUTED" in entrada or not entrada else "💚", "micrófono", f"{nombre} {entrada}")
+    linea("🔴" if "MUTED" in salida or not salida else "💚", "parlante", salida)
+    if "EarPods" not in nombre and "usb" not in nombre.lower():
+        linea("💛", "sin auriculares", "con parlantes, Lexa se puede oír a sí misma")
+
+
+def sistema():
+    n = sh("journalctl", "-k", "--since", "1 hour ago", "--no-pager", "-g", "nvme.*timeout")
+    n = sum("timeout" in l for l in n.splitlines())
+    linea("💚" if n == 0 else "💛" if n < 3 else "🔴", "disco", f"{n} timeouts en la última hora")
+    with open("/proc/loadavg", encoding="utf-8") as f:
+        carga = float(f.read().split()[0])
+    linea("💚" if carga < os.cpu_count() * 0.7 else "💛", "carga de CPU", f"{carga:.1f} de {os.cpu_count()}")
+
+
+def calendario():
+    r = subprocess.run(["flow-lexa", "cal", "hoy"], capture_output=True, text=True, timeout=12)
+    if r.returncode == 0:
+        linea("💚", "Google Calendar de Lexa")
+    else:
+        linea("💛", "Google Calendar de Lexa", (r.stdout + r.stderr).strip().splitlines()[-1][:90] if (r.stdout + r.stderr).strip() else "falla")
+
+
+def groq():
+    try:
+        with open(os.path.expanduser("~/.local/share/hyprwhspr/credentials"), encoding="utf-8") as f:
+            clave = json.load(f)["groq"]
+        t = time.monotonic()
+        pedido = urllib.request.Request("https://api.groq.com/openai/v1/models", headers={
+            "Authorization": f"Bearer {clave}", "User-Agent": "lexa-chequeo"})
+        urllib.request.urlopen(pedido, timeout=6).close()
+        seg = time.monotonic() - t
+        linea("💚" if seg < 1.5 else "💛", "Groq (oído)", f"{seg:.2f} s")
+    except Exception as e:
+        linea("🔴", "Groq (oído)", f"no responde ({getattr(e, 'code', type(e).__name__)})")
+
+
+def anthropic():
+    try:
+        import voz_key
+        clave = voz_key.leer_key()
+        if not clave:
+            linea("🔴", "IA", "no hay proveedor de IA configurado (Ajustes → Claves)")
+            return
+        t = time.monotonic()
+        voz_key.llamar_llm("Respondé solo: ok", "ok", clave, timeout=6, max_tokens=5)
+        seg = time.monotonic() - t
+        linea("💚" if seg < 2 else "💛", "IA (clave nueva incluida)", f"{seg:.2f} s")
+    except Exception as e:
+        linea("🔴", "IA", f"no responde ({type(e).__name__})")
+
+
+def main():
+    servicios()
+    burbuja()
+    audio()
+    sistema()
+    if "--sin-red" not in sys.argv:
+        calendario()
+        groq()
+        anthropic()
+    print("\n💚 Lista para mostrar" if not malos else f"\n🔴 Hay {malos} problema(s): arreglalos antes de mostrarla")
+    return 1 if malos else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

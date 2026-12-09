@@ -1,0 +1,87 @@
+{
+ "reglas": [
+  {
+   "nombre": "apagar: dentro del panel, abajo (1479,481) es vidrio",
+   "xy": [
+    1479,
+    481
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "apagar: bajo el panel (1658,477) no es vidrio (barra 14 px más baja)",
+   "xy": [
+    1658,
+    463
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "apagar: título del menú",
+   "caja": [
+    1495,
+    99,
+    1715,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "apagar: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    1442,
+    275
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "apagar: fila 1 con texto",
+   "caja": [
+    1555,
+    156,
+    1825,
+    212
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "apagar: fila 2 con texto",
+   "caja": [
+    1555,
+    215,
+    1825,
+    271
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "apagar: fila 3 con texto",
+   "caja": [
+    1555,
+    274,
+    1825,
+    330
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  }
+ ]
+}

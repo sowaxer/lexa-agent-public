@@ -1,0 +1,153 @@
+{
+ "pct": 57,
+ "estado": "discharging",
+ "restante": "3 h 12 min",
+ "vatios": 8.5,
+ "perfiles": [
+  "power-saver",
+  "balanced",
+  "performance"
+ ],
+ "perfil": "balanced",
+ "historial": [
+  {
+   "hace_h": 24,
+   "pct": 96,
+   "cargando": false
+  },
+  {
+   "hace_h": 23,
+   "pct": 92,
+   "cargando": false
+  },
+  {
+   "hace_h": 22,
+   "pct": 88,
+   "cargando": false
+  },
+  {
+   "hace_h": 21,
+   "pct": 84,
+   "cargando": true
+  },
+  {
+   "hace_h": 20,
+   "pct": 93,
+   "cargando": true
+  },
+  {
+   "hace_h": 19,
+   "pct": 100,
+   "cargando": true
+  },
+  {
+   "hace_h": 18,
+   "pct": 100,
+   "cargando": true
+  },
+  {
+   "hace_h": 17,
+   "pct": 100,
+   "cargando": false
+  },
+  {
+   "hace_h": 16,
+   "pct": 100,
+   "cargando": false
+  },
+  {
+   "hace_h": 15,
+   "pct": 100,
+   "cargando": false
+  },
+  {
+   "hace_h": 14,
+   "pct": 100,
+   "cargando": false
+  },
+  {
+   "hace_h": 13,
+   "pct": 100,
+   "cargando": false
+  },
+  {
+   "hace_h": 12,
+   "pct": 100,
+   "cargando": false
+  },
+  {
+   "hace_h": 11,
+   "pct": 96,
+   "cargando": false
+  },
+  {
+   "hace_h": 10,
+   "pct": 92,
+   "cargando": false
+  },
+  {
+   "hace_h": 9,
+   "pct": 88,
+   "cargando": false
+  },
+  {
+   "hace_h": 8,
+   "pct": 84,
+   "cargando": false
+  },
+  {
+   "hace_h": 7,
+   "pct": 80,
+   "cargando": false
+  },
+  {
+   "hace_h": 6,
+   "pct": 76,
+   "cargando": false
+  },
+  {
+   "hace_h": 5,
+   "pct": 72,
+   "cargando": false
+  },
+  {
+   "hace_h": 4,
+   "pct": 68,
+   "cargando": false
+  },
+  {
+   "hace_h": 3,
+   "pct": 64,
+   "cargando": false
+  },
+  {
+   "hace_h": 2,
+   "pct": 60,
+   "cargando": false
+  },
+  {
+   "hace_h": 1,
+   "pct": 56,
+   "cargando": false
+  },
+  {
+   "hace_h": 0,
+   "pct": 57,
+   "cargando": false
+  }
+ ],
+ "apps": [
+  {
+   "nombre": "Zen Browser",
+   "pct": 18
+  },
+  {
+   "nombre": "Spotify",
+   "pct": 6
+  },
+  {
+   "nombre": "Lexa (voz)",
+   "pct": 4
+  }
+ ]
+}

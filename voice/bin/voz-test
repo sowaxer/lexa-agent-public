@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+# Prueba el intérprete de voz sin micrófono: ~/.config/voz/pruebas.txt, formato  frase=>comando1 ;; comando2  (o NOMATCH)
+# "ia: frase=>..." solo corre con VOZ_IA=1 (mail, documento). "*" en lo esperado = cualquier texto (lo que redacta la IA).
+import fnmatch
+import os
+import sys
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+import tempfile
+os.environ.setdefault("VOZ_AUTORIZACION_PENDIENTE", os.path.join(tempfile.mkdtemp(prefix="voz-test-"), "autorizacion.json"))
+from voz_clave import procesar
+
+CFG = os.path.expanduser("~/.config/voz")
+PRUEBAS = sys.argv[1] if len(sys.argv) > 1 else os.path.join(CFG, "pruebas.txt")
+_dir = os.path.dirname(os.path.abspath(PRUEBAS))
+COMANDOS = os.environ.get("VOZ_COMANDOS") or (
+    os.path.join(_dir, "comandos.txt.ejemplo") if os.path.isfile(os.path.join(_dir, "comandos.txt.ejemplo"))
+    else os.path.join(CFG, "comandos.txt"))
+_corr_repo = os.path.join(_dir, "..", "..", "dictation", "config", "correcciones.txt.ejemplo")
+CORRECCIONES = os.environ.get("VOZ_CORRECCIONES") or (
+    _corr_repo if os.path.isfile(os.path.join(_dir, "comandos.txt.ejemplo")) and os.path.isfile(_corr_repo)
+    else os.path.join(CFG, "correcciones.txt"))  # con las pruebas del repo, igual que CI
+
+# "abrí X" solo se toma si X está instalada (voz_apps). Para que las pruebas den igual en cualquier compu y en CI,
+# las apps que esperan (voz-app abrir X) se instalan de mentira en una carpeta temporal. VOZ_TEST_APPS_REALES=1: las reales.
+if os.environ.get("VOZ_TEST_APPS_REALES") != "1":
+    import re
+    import shlex
+    _apps = tempfile.mkdtemp(prefix="voz-test-apps-")
+    os.makedirs(os.path.join(_apps, "applications"))
+    with open(PRUEBAS, encoding="utf-8") as f:
+        _nombres = {shlex.split(m)[0] for m in re.findall(r"voz-app abrir (?:--en )?('[^']+'|\S+)", f.read())}
+    for _n in _nombres:
+        with open(os.path.join(_apps, "applications", re.sub(r"\W+", "-", _n) + ".desktop"), "w") as f:
+            f.write(f"[Desktop Entry]\nType=Application\nName={_n}\nExec={_n.split()[0]}\n")
+    os.environ["XDG_DATA_HOME"] = os.environ["XDG_DATA_DIRS"] = _apps
+
+ok = total = 0
+with open(PRUEBAS, encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line or line.startswith("#") or "=>" not in line:
+            continue
+        frase, esperado = (x.strip() for x in line.split("=>", 1))
+        if frase.startswith("ia:"):
+            if os.environ.get("VOZ_IA") != "1":
+                continue
+            frase = frase[3:].strip()
+        _, despues, status, resueltos, _ = procesar(frase, COMANDOS, CORRECCIONES)
+        obtenido = " ;; ".join(c for _, c in resueltos) if status == "MATCH" else "NOMATCH"
+        total += 1
+        if obtenido == esperado or ("*" in esperado and fnmatch.fnmatchcase(obtenido, esperado)):
+            ok += 1
+            print(f"✅ {frase}")
+        else:
+            print(f"❌ {frase}\n     corregido: {despues}\n     esperado:  {esperado}\n     obtenido:  {obtenido}")
+
+print(f"\n{ok}/{total} OK")
+
+# Lo que Lexa diría en voz alta (sin audio): ~/.config/voz/pruebas-habla.txt, formato  frase=>oración  ("" = nada).
+from voz_clave import frase_hablada, NO_ENTENDI
+
+HABLA = os.path.join(CFG, "pruebas-habla.txt")
+ok_h = total_h = 0
+if len(sys.argv) == 1 and os.path.exists(HABLA):
+    with open(HABLA, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=>" not in line:
+                continue
+            frase, esperado = (x.strip() for x in line.split("=>", 1))
+            esperado = "" if esperado == '""' else esperado
+            _, _, status, resueltos, _ = procesar(frase, COMANDOS, CORRECCIONES, usar_ia=False)
+            obtenido = frase_hablada(resueltos) if status == "MATCH" else NO_ENTENDI
+            total_h += 1
+            if obtenido == esperado:
+                ok_h += 1
+                print(f"🔊 {frase} → {obtenido or '(nada)'}")
+            else:
+                print(f"❌ {frase}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+    print(f"habla {ok_h}/{total_h} OK")
+
+# Segundo intento con Whisper (voz: resolver / reintentar_whisper), sin audio ni la IA: se usan las funciones reales
+# de voz con un voz-whisper de mentira que devuelve $WHISPER_DICE y anota cada llamada.
+import subprocess
+import tempfile
+
+VOZ = os.path.join(BIN, "voz")
+GUION = r"""
+source <(sed -n '/^ULTIMO=/,/^# --- fin de las funciones del segundo intento/p' "$VOZ")
+interpretar() {  # como el de voz, pero sin IA
+    RESULT=$(python3 - "$COMANDOS" "$TEXTO_RAW" "$CORRECCIONES" <<'PY'
+import sys, os
+sys.path.insert(0, os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__)))
+import voz_clave
+_, _, status, resueltos, texto = voz_clave.procesar(sys.argv[2], sys.argv[1], sys.argv[3], usar_ia=False)
+ok = status == "MATCH" and voz_clave.cobertura(texto, resueltos) > 0.5
+print("MATCH\t" + " ;; ".join(c for _, c in resueltos) if ok else "NOMATCH")
+PY
+)
+    STATUS=$(echo "$RESULT" | sed -n 1p | cut -f1)
+}
+TEXTO_RAW=$1
+resolver >/dev/null
+echo "$STATUS|$(echo "$RESULT" | sed -n 1p | cut -s -f2)|$(wc -l < "$TMP/llamadas")|$(grep -c 'WHISPER-ES' "$LOG")"
+"""
+CASOS = [  # nombre, lo que "transcribió" Parakeet, lo que devuelve Whisper, esperado: estado|comando|llamadas|líneas de log
+    ("cirílico → Whisper → lee", "Кидисе Калекса", "Leeme esto, Lexa.", "MATCH|voz-leer seleccion|1|1"),
+    ("cirílico → Whisper también en cirílico → repetilo", "Кидисика Алекса", "Кидисе", "NOLATINO||1|1"),
+    ("cirílico → Whisper no devuelve nada → repetilo", "Кидисе Калекса", "", "NOLATINO||1|1"),
+    ("frase rara (Is acá) → Whisper → lee", "Is acá, Alexa.", "Leeme esto, Lexa.", "MATCH|voz-leer seleccion|1|1"),
+    ("frase rara → Whisper tampoco → No entendí, un solo reintento", "Zzinventado, Lexa", "Zzotra cosa, Lexa", "NOMATCH||1|1"),
+    ("frase que matchea: Whisper no se usa", "Leeme esto, Lexa", "NO DEBERIA", "MATCH|voz-leer seleccion|0|0"),
+]
+ok_w = 0
+if len(sys.argv) == 1:
+    for nombre, parakeet, whisper, esperado in CASOS:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(f"{tmp}/stub")
+            with open(f"{tmp}/stub/voz-whisper", "w") as f:
+                f.write('#!/bin/sh\necho x >> "$TMP/llamadas"\nprintf "%s\\n" "$WHISPER_DICE"\n')
+            os.chmod(f"{tmp}/stub/voz-whisper", 0o755)
+            open(f"{tmp}/llamadas", "w").close()
+            open(f"{tmp}/log", "w").close()
+            env = {**os.environ, "PATH": f"{tmp}/stub:" + os.environ["PATH"], "TMP": tmp, "VOZ": VOZ, "LOG": f"{tmp}/log",
+                   "DEBUG_LOG": f"{tmp}/debug", "RAWFILE": f"{tmp}/no-hay.raw", "BYTES_PER_SEC": "32000", "ORIGEN": "prueba",
+                   "COMANDOS": COMANDOS, "CORRECCIONES": CORRECCIONES, "WHISPER_DICE": whisper, "VOZ_BIN": BIN,
+                   "VOZ_TARJETA_PRUEBA": "1"}
+            obtenido = subprocess.run(["bash", "-c", GUION, "voz-test", parakeet], env=env, capture_output=True,
+                                      text=True).stdout.strip()
+        if obtenido == esperado:
+            ok_w += 1
+            print(f"🔁 {nombre}")
+        else:
+            print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+    print(f"whisper {ok_w}/{len(CASOS)} OK")
+else:
+    ok_w = len(CASOS)
+
+sys.exit(0 if ok == total and ok_h == total_h and ok_w == len(CASOS) else 1)

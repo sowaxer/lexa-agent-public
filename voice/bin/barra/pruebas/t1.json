@@ -1,0 +1,136 @@
+{
+ "reglas": [
+  {
+   "nombre": "(30,56) vidrio ±6 (dentro de la barra, fuera de botones)",
+   "xy": [
+    30,
+    56
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "(960,45) nunca transparente",
+   "xy": [
+    960,
+    45
+   ],
+   "no_transparente": true
+  },
+  {
+   "nombre": "centro [599,25,1322,65]: texto o Nudo con brillo mínimo (con Figtree el centro tiene texto antialias, no un píxel exacto)",
+   "caja": [
+    599,
+    25,
+    1322,
+    65
+   ],
+   "brillo_min": 100,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "esquina sup. izq. redondeada (18,12) != vidrio",
+   "xy": [
+    18,
+    12
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "esquina sup. der. redondeada (1902,12) != vidrio",
+   "xy": [
+    1902,
+    12
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "(960,5) fuera de la barra != vidrio",
+   "xy": [
+    960,
+    5
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "(960,90) bajo la barra != vidrio",
+   "xy": [
+    960,
+    90
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "hairline (960,11) >= vidrio+15 por canal",
+   "xy": [
+    960,
+    11
+   ],
+   "mas_claro_que": [
+    8,
+    8,
+    10
+   ],
+   "min": 15
+  },
+  {
+   "nombre": "(5,45) fuera de la barra != vidrio",
+   "xy": [
+    5,
+    45
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "hora [80,30,175,60]: >= 40 px brillantes",
+   "caja": [
+    80,
+    30,
+    175,
+    60
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 40
+  },
+  {
+   "nombre": "Nudo + nombre [799,25,1000,65]: >= 60 px brillantes",
+   "caja": [
+    799,
+    25,
+    1000,
+    65
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 60
+  }
+ ]
+}

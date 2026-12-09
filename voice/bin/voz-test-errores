@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Pruebas de VOZ_ERRORES, del freno de búsquedas y de la corrección "ari mail": sin audio, sin micrófono y sin IA
+# (la respuesta de la IA se simula). No abre nada y no toca el config real.
+# VOZ_BIN / VOZ_COMANDOS / VOZ_CORRECCIONES permiten probar copias (por defecto: este repo y sus comandos de ejemplo).
+BIN="${VOZ_BIN:-$(cd "$(dirname "$(realpath "$0")")" && pwd)}"  # por defecto, este repo
+CORRECCIONES="${VOZ_CORRECCIONES:-$HOME/.config/voz/correcciones.txt}"
+TMP=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/voz-test-errores.XXXXXX" 2>/dev/null || mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+# Por defecto, los comandos de ejemplo del repo (ejemplo + extra), no los tuyos: anda igual en cualquier clon.
+if [ -n "${VOZ_COMANDOS:-}" ]; then COMANDOS="$VOZ_COMANDOS"
+else COMANDOS="$TMP/comandos.txt"; cat "$BIN/../config/comandos.txt.ejemplo" "$BIN/../config/comandos-extra.txt.ejemplo" > "$COMANDOS"; fi
+OK=0; TOTAL=0
+
+mkdir "$TMP/stub"
+for p in paplay canberra-gtk-play notify-send voz-hablar voz-tarjeta; do
+    printf '#!/bin/sh\necho "%s" >> "%s/llamadas"\n' "$p" "$TMP" > "$TMP/stub/$p"
+    chmod +x "$TMP/stub/$p"
+done
+export PATH="$TMP/stub:$BIN:$PATH"
+export VOZ_HABLA_PRUEBA=1 VOZ_TARJETA_PRUEBA=1 VOZ_TARJETA="$TMP/stub/voz-tarjeta" VOZ_CONFIG="$TMP/config.txt" VOZ_MODO_CLASE="$TMP/modo-clase"
+unset VOZ_IA
+
+prueba() {  # nombre, esperado, obtenido
+    TOTAL=$((TOTAL + 1))
+    if [ "$2" = "$3" ]; then OK=$((OK + 1)); echo "✅ $1"
+    else echo "❌ $1"; echo "     esperado:  '$2'"; echo "     obtenido:  '$3'"; fi
+}
+
+# --- 1) voz: los errores solo se dicen con VOZ_ERRORES=1 ---
+source <(sed -n '/^CONFIG=/,/^# --- 0)/p' "$BIN/voz")
+echo "VOZ_HABLA=1" > "$VOZ_CONFIG"
+prueba "sin VOZ_ERRORES: no dice No entendí" "" "$(decir_error "No entendí.")"
+printf 'VOZ_HABLA=1\nVOZ_ERRORES=0\n' > "$VOZ_CONFIG"
+prueba "VOZ_ERRORES=0: no dice No entendí" "" "$(decir_error "No entendí.")"
+prueba "VOZ_ERRORES=0: no dice No te escuché" "" "$(decir_error "No te escuché.")"
+printf 'VOZ_HABLA=1\nVOZ_ERRORES=1\n' > "$VOZ_CONFIG"
+prueba "VOZ_ERRORES=1: dice No entendí" "[hablaría] No entendí." "$(decir_error "No entendí.")"
+prueba "VOZ_ERRORES=1: dice No te escuché" "[hablaría] No te escuché." "$(decir_error "No te escuché.")"
+printf 'VOZ_HABLA=1\nVOZ_ERRORES=1\nVOZ_CONFIRMA=0\n' > "$VOZ_CONFIG"
+prueba "VOZ_ERRORES=1 no prende las confirmaciones" "" "$(confirmar "Listo, abrí gmail.")"
+: > "$VOZ_MODO_CLASE"
+prueba "VOZ_ERRORES=1 + modo clase: no habla" "" "$(decir_error "No entendí.")"
+rm -f "$VOZ_MODO_CLASE"
+prueba "voz usa decir_error para los dos errores" "2" "$(grep -o 'decir_error "No [^"]*"' "$BIN/voz" | sort -u | wc -l)"
+
+# --- 2) Freno: una frase que no matchea solo va a búsqueda con 5+ palabras o si es pregunta ---
+# IA simulado: siempre contesta "buscá la frase" (el peor caso). va = busca, no = No entendí.
+freno() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+v.buscar_aprendida = lambda *a, **k: None
+v.preguntar_ia = lambda frase, comandos: [("buscame " + frase, 'voz-buscar "inventado"')]
+v.preguntar_ia_fonetico = v.preguntar_ia  # el reintento fonético tampoco llama a la IA de verdad
+_, _, status, resueltos, _ = v.procesar(sys.argv[4], sys.argv[2], sys.argv[3], usar_ia=True)
+print("va" if status == "MATCH" and resueltos[0][1].startswith("voz-buscar ") else "no" if status == "NOMATCH" else "otro")
+PY
+}
+for f in "Avrei się me, Alexa." "Que ahora se me elexa." "Mm claro, Lexa" "pan tostado lexa" "Sure. Mm."; do
+    prueba "no busca: $f" "no" "$(freno "$f")"
+done
+for f in "¿Y el domingo?, Lexa" "Lexa, cuánto falta" "donde queda eso lexa" \
+         "averigüemos el precio del dólar blue hoy, Lexa" "tengo hambre de pizza napolitana, Lexa"; do
+    prueba "sí busca: $f" "va" "$(freno "$f")"
+done
+# La hora la contesta voz-hora en la compu: ni búsqueda ni IA.
+for f in "¿Qué hora es?, Lexa" "Qué hora es, Lexa"; do
+    prueba "hora local, no busca: $f" "otro" "$(freno "$f")"
+done
+# Lo que IA resuelve como comando (no búsqueda) sigue andando aunque la frase sea corta.
+corto() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+v.buscar_aprendida = lambda *a, **k: None
+v.preguntar_ia = lambda frase, comandos: [("abrir inventado", "setsid -f inventado")]
+_, _, status, resueltos, _ = v.procesar("Zzinventado, Lexa", sys.argv[2], sys.argv[3], usar_ia=True)
+print(status, resueltos[0][1] if resueltos else "")
+PY
+}
+prueba "frase corta que IA resuelve como comando: se ejecuta" "MATCH setsid -f inventado" "$(corto)"
+prueba "buscame explícito y corto sigue buscando (local)" 'voz-buscar "pan"' "$(python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+_, _, status, resueltos, _ = v.procesar("buscame pan, Lexa", sys.argv[2], sys.argv[3], usar_ia=False)
+print(resueltos[0][1] if resueltos else status)
+PY
+)"
+
+# --- 3) Corrección angosta "ari mail" y frases que NO deben abrir nada (sin IA) ---
+frase() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+_, _, status, resueltos, texto = v.procesar(sys.argv[4], sys.argv[2], sys.argv[3], usar_ia=False)
+entero = status == "MATCH" and v.cobertura(texto, resueltos) > 0.5   # con 0,5 o menos, voz no ejecuta el match local
+print(" ;; ".join(c.split()[-1] for _, c in resueltos) if entero else "NADA")
+PY
+}
+for f in "Ari Mail, Lexa" "ari meil lexa" "Aris mail, Lexa" "aris meil lexa" "abre mail" "abrí mail" "abrí el mail"; do
+    prueba "$f → Proton" "https://mail.proton.me" "$(frase "$f")"
+done
+prueba "abre el correo → Proton" "https://mail.proton.me" "$(frase "abre el correo")"
+prueba "abrí gmail → Gmail" "https://mail.google.com" "$(frase "abrí gmail")"
+for f in "ari tiene frío" "ariel come pan" "el mar está lindo" "el mail de pepe llegó tarde" "ari llegó tarde"; do
+    prueba "no abre nada: $f" "NADA" "$(frase "$f")"
+done
+
+# Edición del texto seleccionado: IA (de mentira) siempre ofrece búsqueda; no tiene que ir a voz-buscar.
+edicion() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+v.buscar_aprendida = lambda *a, **k: None
+v.preguntar_ia = lambda frase, comandos: [("buscame " + frase, 'voz-buscar "inventado"')]
+v.preguntar_ia_fonetico = v.preguntar_ia
+_, _, status, resueltos, _ = v.procesar(sys.argv[4], sys.argv[2], sys.argv[3], usar_ia=True)
+cmd = resueltos[0][1] if resueltos else ""
+print("editar" if status == "MATCH" and cmd.startswith("voz-editar ") else "va" if cmd.startswith("voz-buscar ") else "no")
+PY
+}
+prueba "edición no busca: hacelo más formal" "editar" "$(edicion "Hacelo más formal, Lexa")"
+prueba "edición no busca: hacelo de color rojo (el usuario)" "editar" "$(edicion "Hacelo de color rojo, cambialo a color rojo, Lexa")"
+prueba "búsqueda normal sigue: restaurante en Denver" "va" "$(edicion "buscame un restaurante en Denver, Lexa")"
+
+# Encadenados: match local (0 IA). "pegá lo copiado" no es leer ni buscar.
+encadenado() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+v.buscar_aprendida = lambda *a, **k: None
+llamadas = []
+def fake(frase, comandos):
+    llamadas.append(frase)
+    return [("buscame " + frase, 'voz-buscar "inventado"')]
+v.preguntar_ia = fake
+v.preguntar_ia_fonetico = fake
+_, _, status, resueltos, texto = v.procesar(sys.argv[4], sys.argv[2], sys.argv[3], usar_ia=True)
+cmds = " ;; ".join(c for _, c in resueltos) if status == "MATCH" else "NOMATCH"
+print(("IA" if llamadas else "local") + "|" + cmds)
+PY
+}
+prueba "encadenado chrome+workspace: local, no busca" \
+    'local|setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" ;; hyprctl dispatch '"'"'hl.dsp.focus({ workspace = 3 })'"'" \
+    "$(encadenado "abrí chrome y andá al workspace 3, Lexa" | sed 's/CHROME_PROFILE_PERSONAL:-[^}]*}/CHROME_PROFILE_PERSONAL:-Default}/')"  # el perfil por defecto es de cada comandos.txt
+prueba "encadenado terminal+pegar: pega, no lee ni busca" \
+    "local|setsid -f voz-app terminal ;; voz-manos tecla pegar" \
+    "$(encadenado "abrí una terminal y pegá lo copiado, Lexa" | sed 's/setsid -f kitty /setsid -f voz-app terminal /')"  # tu terminal o la del sistema
+prueba "pegá lo copiado solo: pega, no lee" \
+    "local|voz-manos tecla pegar" \
+    "$(encadenado "pegá lo copiado, Lexa")"
+
+prueba "no se llamó a ningún programa real" "" "$(cat "$TMP/llamadas" 2>/dev/null)"
+echo
+echo "errores/freno $OK/$TOTAL OK"
+[ "$OK" = "$TOTAL" ]

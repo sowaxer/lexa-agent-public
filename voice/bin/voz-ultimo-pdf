@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Lexa abre el .pdf más reciente de ~/Downloads con Okular (si está; si no, LibreOffice Draw). Nunca con xdg-open ni el navegador.
+# Solo abre: nunca lee, resume ni envía el contenido, y nunca abre otro tipo de archivo
+# (tiene que terminar en .pdf y empezar con la firma %PDF-; sin subcarpetas). VOZ_SECO=1 solo imprime qué abriría.
+DIR="${VOZ_PDF_DIR:-$HOME/Downloads}"
+SOFFICE="${VOZ_SOFFICE:-soffice}"
+
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+cartel() {
+    if [ "${VOZ_SECO:-0}" = 1 ]; then
+        echo "[aviso] $1"
+    else
+        local t
+        t=$(_tarjeta)
+        if [ -n "$t" ]; then
+            if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+                "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$1")" --segundos 6 --id lexa >/dev/null 2>&1 || true
+            else
+                "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$1")" --segundos 6 --id lexa >/dev/null 2>&1 &
+            fi
+        else
+            notify-send -a Lexa "Lexa" "$1" 2>/dev/null || true
+        fi
+    fi
+}
+
+if ! command -v "$SOFFICE" >/dev/null 2>&1; then
+    cartel "No encuentro LibreOffice (soffice): no abro el PDF"
+    exit 0
+fi
+
+while IFS= read -r PDF; do
+    [ "$(head -c 5 "$PDF" 2>/dev/null | tr -d '\0')" = "%PDF-" ] || continue
+    if [ "${VOZ_SECO:-0}" = 1 ]; then
+        echo "[abriría con LibreOffice Draw] $PDF"
+        exit 0
+    fi
+    if [ -z "${VOZ_SOFFICE:-}" ] && command -v okular >/dev/null 2>&1; then
+        setsid okular "$PDF" >/dev/null 2>&1 &
+    else
+        setsid "$SOFFICE" --draw "$PDF" >/dev/null 2>&1 &
+    fi
+    PID=$!
+    sleep 2
+    # Si a los 2 s ya terminó con error, LibreOffice falló: cartel y nada más.
+    if ! kill -0 "$PID" 2>/dev/null && ! wait "$PID"; then
+        cartel "LibreOffice no pudo abrir el PDF"
+    fi
+    exit 0
+done < <(find "$DIR" -maxdepth 1 -type f -iname '*.pdf' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2-)
+
+cartel "No hay ningún PDF en Descargas"

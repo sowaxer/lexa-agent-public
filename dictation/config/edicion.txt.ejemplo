@@ -1,0 +1,13 @@
+# Comandos de edición por voz sobre lo último pegado (misma ventana, menos de 2 min).
+# tipo=frase1|frase2  — el dictado entero tiene que coincidir (sin tildes ni puntuación).
+# {x} y {y} capturan el texto a reemplazar. Comentarios con #.
+# Se apaga con DICTADO_EDICION=off en config.txt.
+
+borrar_todo=borrá eso|borrar eso|borra eso|scratch that|delete that
+borrar_oracion=borrá la última oración|borrar la última oración|borra la última oración|delete last sentence|delete the last sentence
+borrar_palabra=borrá la última palabra|borrar la última palabra|borra la última palabra|delete last word|delete the last word
+nueva_linea=nueva línea|nueva linea|new line|newline
+nuevo_parrafo=nuevo párrafo|nuevo parrafo|new paragraph
+reemplazar=cambiá {x} por {y}|cambia {x} por {y}|reemplazá {x} por {y}|reemplaza {x} por {y}|replace {x} with {y}|replace {x} by {y}
+formal=hacelo más formal|hacelo mas formal|make it more formal|make it formal
+corto=hacelo más corto|hacelo mas corto|make it shorter|make it more concise|hacelo más breve

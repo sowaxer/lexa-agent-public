@@ -1,0 +1,20 @@
+{
+  "hoy": {"fecha": "2026-11-05", "eventos": [
+    {"titulo": "Grupo de estudio", "inicio": "2026-11-05T11:30:00", "fin": "2026-11-05T12:30:00", "lugar": "Biblioteca, piso 2", "link": ""},
+    {"titulo": "Taller de Cálculo", "inicio": "2026-11-05T13:30:00", "fin": "2026-11-05T15:00:00", "lugar": "Aula 204", "link": ""},
+    {"titulo": "Tutoría de tesis", "inicio": "2026-11-05T16:00:00", "fin": "2026-11-05T16:45:00", "lugar": "", "link": "https://meet.google.com/abc-defg-hij"},
+    {"titulo": "Gimnasio", "inicio": "2026-11-05T18:30:00", "fin": "2026-11-05T19:30:00", "lugar": "Gym del campus", "link": ""}
+  ]},
+  "mes": {"mes": "2026-11", "eventos": [
+    {"titulo": "Grupo de estudio", "inicio": "2026-11-05T11:30:00", "fin": "2026-11-05T12:30:00", "lugar": "Biblioteca, piso 2", "link": ""},
+    {"titulo": "Taller de Cálculo", "inicio": "2026-11-05T13:30:00", "fin": "2026-11-05T15:00:00", "lugar": "Aula 204", "link": ""},
+    {"titulo": "Tutoría de tesis", "inicio": "2026-11-05T16:00:00", "fin": "2026-11-05T16:45:00", "lugar": "", "link": "https://meet.google.com/abc-defg-hij"},
+    {"titulo": "Gimnasio", "inicio": "2026-11-05T18:30:00", "fin": "2026-11-05T19:30:00", "lugar": "Gym del campus", "link": ""},
+    {"titulo": "Entrega de informe de Física", "inicio": "2026-11-06T09:00:00", "fin": "2026-11-06T09:30:00", "lugar": "", "link": ""},
+    {"titulo": "Parcial 2 de MAT101", "inicio": "2026-11-10T08:00:00", "fin": "2026-11-10T10:00:00", "lugar": "Aula 310", "link": ""},
+    {"titulo": "Reunión de proyecto", "inicio": "2026-11-12T15:00:00", "fin": "2026-11-12T16:00:00", "lugar": "", "link": "https://zoom.us/j/123456789"},
+    {"titulo": "Cumpleaños de Ana", "inicio": "2026-11-17T00:00:00", "fin": "", "lugar": "", "link": ""},
+    {"titulo": "Taller de Cálculo", "inicio": "2026-11-19T13:30:00", "fin": "2026-11-19T15:00:00", "lugar": "Aula 204", "link": ""},
+    {"titulo": "Feriado de Acción de Gracias", "inicio": "2026-11-26T00:00:00", "fin": "", "lugar": "", "link": ""}
+  ]}
+}

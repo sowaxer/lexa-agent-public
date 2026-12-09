@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Corta todo lo de Lexa: voz hablando, modo charla abierto y tarjetas. Lo usan Esc y la tecla Copilot (el dictado
+# tiene prioridad). Si Lexa no está haciendo nada, no hace nada (barato: solo mira archivos). Sale siempre 0.
+HABLAR_PID="$HOME/.cache/voz/hablar.pid"
+LOCK="${VOZ_CHARLA_LOCK:-$HOME/.cache/voz/modo-charla.lock}"
+hubo=0
+# Burbuja escuchando: descarta lo que estaba oyendo o ejecutando, pero sigue abierta (pausa, no cierre).
+ep=$(cat "${XDG_RUNTIME_DIR:-$HOME/.cache/voz/run}/voz/escucha.pid" 2>/dev/null || true)
+if [ -n "$ep" ] && grep -qa voz-escucha "/proc/$ep/cmdline" 2>/dev/null; then
+    kill -USR1 "$ep" 2>/dev/null || true
+fi
+pid=$(cat "$LOCK" 2>/dev/null || true)
+if [ -n "$pid" ] && grep -qa voz-modo-charla "/proc/$pid/cmdline" 2>/dev/null; then
+    hubo=1
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do   # máx. 1 s a que cierre
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+fi
+hp=$(cat "$HABLAR_PID" 2>/dev/null || true)
+if [ "$hubo" = 1 ] || { [ -n "$hp" ] && kill -0 "$hp" 2>/dev/null; }; then
+    voz-hablar --parar >/dev/null 2>&1 || true   # también corta el "Chau" del modo charla
+    voz-tarjeta cerrar lexa >/dev/null 2>&1 || true
+fi
+exit 0

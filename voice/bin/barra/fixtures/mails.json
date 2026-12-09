@@ -1,0 +1,36 @@
+{
+ "texto": "Tenés 3 mails sin leer que piden respuesta: Prof. Gómez sobre la entrega del parcial, Banco sobre un cargo, y Ana con el plan del sábado.",
+ "mails": [
+  {
+   "de": "Prof. Ramírez · MAT101",
+   "asunto": "Parcial 2: aula 108",
+   "hora": "09:12",
+   "importante": true,
+   "resumen": "El parcial 2 pasa al aula 108. Mismo horario, martes 10 a las 10:00. Pide confirmar si alguien rinde con adaptación.",
+   "etiqueta": "Facultad"
+  },
+  {
+   "de": "Grupo de estudio",
+   "asunto": "¿Hacemos el sábado a las 15 en la biblioteca? Faltás vos.",
+   "hora": "08:40",
+   "importante": false,
+   "resumen": ""
+  },
+  {
+   "de": "GitHub",
+   "asunto": "Falló el deploy de lexa-web en Vercel: falta una variable de entorno.",
+   "hora": "07:58",
+   "importante": false,
+   "resumen": ""
+  },
+  {
+   "de": "Banco Atlántico",
+   "asunto": "Revisá el cargo de 42,90 USD del 3 de noviembre",
+   "hora": "ayer",
+   "importante": true,
+   "resumen": ""
+  }
+ ],
+ "vacio": false,
+ "total": 23
+}

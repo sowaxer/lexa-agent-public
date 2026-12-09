@@ -1,0 +1,46 @@
+{
+ "frase": "Hoy en Denver: 27 grados, parcialmente nublado. Máxima 29, mínima 23, 20 por ciento de lluvia.",
+ "ciudad": "Denver",
+ "unidad": "C",
+ "datos": {
+  "temp": 27,
+  "cond": "Parcialmente nublado",
+  "max": 29,
+  "min": 19,
+  "lluvia": 20,
+  "sensacion": 30,
+  "horas": [
+   {
+    "h": "11",
+    "temp": 27,
+    "lluvia": 10
+   },
+   {
+    "h": "12",
+    "temp": 28,
+    "lluvia": 10
+   },
+   {
+    "h": "13",
+    "temp": 29,
+    "lluvia": 20
+   },
+   {
+    "h": "14",
+    "temp": 29,
+    "lluvia": 30
+   },
+   {
+    "h": "15",
+    "temp": 28,
+    "lluvia": 45
+   },
+   {
+    "h": "16",
+    "temp": 25,
+    "lluvia": 70
+   }
+  ],
+  "aviso": "Lluvia probable a las 16."
+ }
+}

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+# Acciones de Lexa con texto libre. Los argumentos llegan en base64 url-safe (voz_clave.codificar),
+# así el shell nunca interpreta lo dictado.
+#   voz-accion mail CONTACTO ASUNTO CUERPO   borrador en Proton Mail (LibreWolf). NUNCA lo envía.
+#   voz-accion documento TEXTO               documento nuevo de LibreOffice Writer en ~/Documents/Dictados
+import base64
+import difflib
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+import zipfile
+from urllib.parse import quote
+from xml.sax.saxutils import escape
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import voz_path  # noqa: F401 — ~/.local/bin real (voz_aviso)
+import voz_aviso
+
+CONTACTOS = os.path.expanduser("~/.config/voz/contactos.txt")
+CARPETA_DOCS = os.path.expanduser("~/Documents/Dictados")
+# Borrador prellenado de Proton Mail: su manejador de mailto (WebClients, MAILTO_PROTOCOL_HANDLER_PATH).
+PROTON_MAILTO = "https://mail.proton.me/inbox/#mailto="
+_RE_MAIL = re.compile(r"[^@\s|]+@[^@\s|]+\.[^@\s|]+")
+
+
+def avisar(msg):
+    print(msg)
+    voz_aviso.aviso("Lexa", msg, id="lexa")
+
+
+def decodificar(valor):
+    return base64.urlsafe_b64decode(valor.encode("ascii")).decode("utf-8")
+
+
+def normalizar(s):
+    s = unicodedata.normalize("NFKD", s.lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w\s]", " ", s).split())
+
+
+def cargar_contactos():
+    """[(nombre, mail)] de contactos.txt: una línea `nombre|mail`; # para comentarios."""
+    contactos = []
+    try:
+        with open(CONTACTOS, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "|" not in line:
+                    continue
+                nombre, mail = (x.strip() for x in line.split("|", 1))
+                if nombre and _RE_MAIL.fullmatch(mail):
+                    contactos.append((nombre, mail))
+    except FileNotFoundError:
+        pass
+    return contactos
+
+
+def buscar_contacto(dicho):
+    """(nombre, mail) si hay un único contacto que coincide; None si no existe o es ambiguo."""
+    dicho = normalizar(dicho)
+    contactos = cargar_contactos()
+    por_nombre = {normalizar(n): (n, m) for n, m in contactos}
+    if dicho in por_nombre:
+        return por_nombre[dicho]
+    match = difflib.get_close_matches(dicho, por_nombre, n=1, cutoff=0.8)
+    if match:
+        return por_nombre[match[0]]
+    # Solo el nombre de pila ("Jorge" para "Jorge Pérez"), si hay uno solo así.
+    candidatos = [c for k, c in por_nombre.items()
+                  if difflib.get_close_matches(dicho, [k.split()[0]], n=1, cutoff=0.8)]
+    return candidatos[0] if len(candidatos) == 1 else None
+
+
+def mail(contacto, asunto, cuerpo):
+    encontrado = buscar_contacto(contacto)
+    if not encontrado:
+        avisar(f"No tengo a «{contacto}» en contactos.txt (o hay más de uno con ese nombre)")
+        return 1
+    nombre, direccion = encontrado
+    mailto = f"mailto:{quote(direccion, safe='@')}?subject={quote(asunto, safe='')}&body={quote(cuerpo, safe='')}"
+    subprocess.Popen(["setsid", "-f", "librewolf", PROTON_MAILTO + quote(mailto, safe="")])
+    avisar(f"Borrador para {nombre}: revisalo y apretá Enviar")
+    return 0
+
+
+def documento(texto):
+    """Crea un .odt nuevo (nunca pisa uno existente) con un párrafo por línea y lo abre en Writer."""
+    os.makedirs(CARPETA_DOCS, exist_ok=True)
+    titulo = re.sub(r"[^\w ]", "", " ".join(texto.split()[:6]))[:50].strip() or "Dictado"
+    base = os.path.join(CARPETA_DOCS, f"{time.strftime('%Y-%m-%d %H-%M')} {titulo}")
+    path, i = base + ".odt", 2
+    while os.path.exists(path):
+        path, i = f"{base} ({i}).odt", i + 1
+    parrafos = "".join(f"<text:p>{escape(l)}</text:p>" for l in texto.splitlines())
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">'
+        f"<office:body><office:text>{parrafos}</office:text></office:body></office:document-content>")
+    manifest = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">'
+        '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        "</manifest:manifest>")
+    with zipfile.ZipFile(path, "x") as z:
+        # mimetype va primero y sin comprimir (lo exige el formato ODF).
+        z.writestr("mimetype", "application/vnd.oasis.opendocument.text", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/manifest.xml", manifest, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("content.xml", content, compress_type=zipfile.ZIP_DEFLATED)
+    subprocess.Popen(["setsid", "-f", "libreoffice", "--writer", path])
+    avisar(f"Documento nuevo: {os.path.basename(path)}")
+    return 0
+
+
+def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "mail":
+        return mail(*(decodificar(a) for a in sys.argv[2:]))
+    if len(sys.argv) == 3 and sys.argv[1] == "documento":
+        return documento(decodificar(sys.argv[2]))
+    print("uso: voz-accion mail CONTACTO ASUNTO CUERPO | voz-accion documento TEXTO (en base64)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

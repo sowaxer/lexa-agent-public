@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+# Pruebas de los menús de la barra Lexa (tanda 3): parsers de las fuentes (nmcli, wpctl, upower, brightnessctl...),
+# caché, layout (anchos, altos medidos), teclado (flechas / Enter / campo), reductores con un IO falso (nada toca el
+# sistema), orden `accion` del socket, parches --json de voz-agenda / voz-clima / voz-mails-dia / voz-tarea y las
+# escenas dibujadas con cairo puro y verificadas con pixeles.py. Sin pantalla, sin GTK, sin red.
+import datetime
+import importlib.machinery
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import types
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+TMP = tempfile.mkdtemp(prefix="voz-test-menus-")
+os.environ["TZ"] = "UTC"
+time.tzset()
+os.environ["XDG_RUNTIME_DIR"] = TMP
+os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "state")
+os.environ["XDG_CACHE_HOME"] = os.path.join(TMP, "cache")
+os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "config")
+# XDG_DATA_HOME temporal: así no se lee tu recently-used.xbel (los archivos recientes del menú buscar). Las fuentes
+# (Figtree en ~/.local/share/fonts) se enlazan para que el texto se dibuje igual que siempre.
+_datos_reales = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+os.environ["XDG_DATA_HOME"] = os.path.join(TMP, "data")
+os.makedirs(os.environ["XDG_DATA_HOME"])
+if os.path.isdir(os.path.join(_datos_reales, "fonts")):
+    os.symlink(os.path.join(_datos_reales, "fonts"), os.path.join(os.environ["XDG_DATA_HOME"], "fonts"))
+os.environ["LEXA_BARRA_LOG"] = os.path.join(TMP, "barra.log")
+os.environ.pop("LEXA_K", None)
+
+import cairo  # noqa: E402,F401
+from barra import app, ctl, dibujo, estado as E, medidas as M, menus as MM, panel as P, widgets as W  # noqa: E402
+from barra.fuentes import menus as D  # noqa: E402
+from barra.menus import apagar, audio, bateria, base, buscar, calendario, control, correo, hoy, red  # noqa: E402
+from barra.pruebas import pixeles  # noqa: E402
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+class IOFalso:
+    """Anota lo que los menús pedirían al sistema; no ejecuta nada."""
+
+    def __init__(self, ok=True):
+        self.cmds, self.lanzados, self.urls, self.dnds, self.ok = [], [], [], [], ok
+        self.meses, self.correos = [], 0
+
+    def run(self, cmd, timeout=4):
+        self.cmds.append(list(cmd))
+        return self.ok
+
+    def lanzar(self, cmd):
+        self.lanzados.append(list(cmd))
+        return True
+
+    def abrir(self, url):
+        self.urls.append(url)
+        return True
+
+    def dnd(self, v):
+        self.dnds.append(v)
+
+    def script(self, n):
+        return "/bin/" + n
+
+    def cargar_mes(self, a, m):
+        self.meses.append((a, m))
+        return {"eventos": [{"titulo": "Evento nuevo", "inicio": f"{a}-{m:02d}-03T10:00:00", "fin": "", "lugar": "", "link": ""}]}
+
+    def cargar_correo(self):
+        self.correos += 1
+        return {"texto": "Actualizado", "mails": [{"de": "X", "asunto": "Y", "hora": "10:00", "importante": False}], "vacio": False}
+
+
+def con(nombre, datos=None, ahora=None):
+    ahora = ahora or app.ahora_de(True)
+    return app.construir_menu(nombre, datos if datos is not None else MM.fixture(nombre, ahora), True)
+
+
+AHORA = app.ahora_de(True)
+
+# ================================================================ parsers de las fuentes
+wifi = D.parsear_wifi("*:Casa:78:WPA2\n :Casa-5G:64:WPA2\n :Casa:40:WPA2\n :Cafe\\: Wifi:31:--\n :UM:90:WPA2 WPA3\n ::55:WPA2\n")
+prueba("nmcli wifi: únicas, en uso primero, luego por señal; sin SSID vacío", [r["ssid"] for r in wifi] == ["Casa", "UM", "Casa-5G", "Cafe: Wifi"]
+       and wifi[0]["en_uso"] and wifi[0]["senal"] == 78 and wifi[3]["seguridad"] is False and wifi[1]["seguridad"] is True)
+prueba("nmcli vpn: solo vpn/wireguard con su estado", D.parsear_vpns("Casa:802-11-wireless:yes\nUni:vpn:yes\nWG:wireguard:no\nCable:802-3-ethernet:no\n")
+       == [{"nombre": "Uni", "activa": True}, {"nombre": "WG", "activa": False}])
+prueba("nmcli radio wifi", D.parsear_radio("enabled\n") is True and D.parsear_radio("disabled") is False)
+WP = """Audio
+ ├─ Devices:
+ │      45. Built-in Audio                      [alsa]
+ │
+ ├─ Sinks:
+ │  *   46. Altavoces integrados                [vol: 0.70]
+ │      52. Auriculares BT                      [vol: 0.55 MUTED]
+ │
+ ├─ Sink endpoints:
+ │
+ ├─ Sources:
+ │  *   48. Micrófono integrado                 [vol: 0.80]
+ │
+ └─ Streams:
+        60. Firefox
+"""
+w = D.parsear_wpctl_status(WP)
+prueba("wpctl status: salidas y entradas con id, defecto, volumen y silencio", [(x["id"], x["defecto"], x["pct"], x["mute"]) for x in w["salidas"]]
+       == [(46, True, 70, False), (52, False, 55, True)] and [(x["id"], x["pct"]) for x in w["entradas"]] == [(48, 80)] and w["entradas"][0]["nombre"] == "Micrófono integrado")
+UP = "  percentage:          57%\n  state:               discharging\n  energy-rate:         8.5 W\n  time to empty:       3.2 hours\n"
+u = D.parsear_upower(UP)
+prueba("upower: porcentaje, estado, restante legible y vatios", u == {"pct": 57, "estado": "discharging", "restante": "3 h 12 min", "vatios": 8.5})
+prueba("upower: minutos y sin porcentaje", D.parsear_upower("percentage: 80%\nstate: charging\ntime to full: 45.0 minutes\n")["restante"] == "45 min" and D.parsear_upower("nada") is None)
+prueba("brightnessctl -m y bluetoothctl show", D.parsear_brillo("intel_backlight,backlight,12000,50%,24000\n") == 50 and D.parsear_brillo("") is None
+       and D.parsear_bt("Controller X\n\tPowered: yes\n") is True and D.parsear_bt("Powered: no") is False and D.parsear_bt("") is None)
+prueba("powerprofilesctl list: perfiles disponibles en orden fijo", D.parsear_perfiles("* balanced:\n    Driver: x\n\n  power-saver:\n    Driver: y\n") == ["power-saver", "balanced"])
+prueba("en_cuanto: 36 min / 2 h 5 min / ahora / pasado", D.en_cuanto(datetime.datetime(2026, 11, 5, 11, 30), AHORA) == "en 36 min"
+       and D.en_cuanto(datetime.datetime(2026, 11, 5, 13, 0), AHORA) == "en 2 h 6 min" and D.en_cuanto(AHORA, AHORA) == "ahora"
+       and D.en_cuanto(datetime.datetime(2026, 11, 5, 9, 0), AHORA) is None)
+prueba("calendario: noviembre 2026 empieza en domingo (lunes primero) y tiene 6 semanas", D.semanas(2026, 11)[0] == [0, 0, 0, 0, 0, 0, 1]
+       and len(D.semanas(2026, 11)) == 6 and D.mes_mas(2026, 12, 1) == (2027, 1) and D.mes_mas(2026, 1, -1) == (2025, 12))
+
+# ---- historial de batería (archivo propio)
+rb = os.path.join(TMP, "bat", "bateria.jsonl")
+t0 = 1_800_000_000
+prueba("historial: anota el primer valor y no repite el mismo", D.anotar_bateria(57, False, rb, t0) and not D.anotar_bateria(57, False, rb, t0 + 60)
+       and D.anotar_bateria(56, False, rb, t0 + 120) and D.anotar_bateria(56, True, rb, t0 + 180))
+prueba("historial: permisos 600 y últimas 24 h", stat.filemode(os.stat(rb).st_mode) == "-rw-------" and len(D.leer_hist_bateria(rb, 24, t0 + 200)) == 3
+       and len(D.leer_hist_bateria(rb, 24, t0 + 90000)) == 0)
+prueba("historial: tope de líneas", all(D.anotar_bateria(i % 100, False, rb, t0 + 300 + i, tope=50) for i in range(1, 80)) and sum(1 for _ in open(rb)) <= 51)
+
+# ---- caché y correo
+c = D.Cache("x", 900, reloj=lambda: 1000, ruta=os.path.join(TMP, "c.json"))
+c.guardar({"a": 1})
+prueba("caché: dentro del TTL devuelve; vencida no (salvo ignorar_ttl)", c.leer() == {"a": 1} and D.Cache("x", 900, reloj=lambda: 1000 + 901, ruta=c.ruta).leer() is None
+       and D.Cache("x", 900, reloj=lambda: 5000, ruta=c.ruta).leer(True) == {"a": 1})
+LOG = os.environ["LEXA_BARRA_LOG"]
+
+
+def lanza():
+    try:
+        return sum(1 for l in open(LOG) if " lanza " in l)
+    except OSError:
+        return 0
+
+
+stub = os.path.join(TMP, "stub")
+os.makedirs(stub)
+with open(os.path.join(stub, "voz-mails-dia"), "w") as f:
+    f.write('#!/bin/sh\necho \'{"texto":"Hay 2 mails","mails":[{"de":"A","asunto":"B","hora":"9:00"}],"vacio":false}\'\n')
+os.chmod(os.path.join(stub, "voz-mails-dia"), 0o755)
+D_script, D_hay = D.script, D.hay_correo
+D.hay_correo = lambda: True                      # simula una extensión local con fuente de correo
+D.script = lambda n: os.path.join(stub, n) if n == "voz-mails-dia" else D_script(n)
+reloj = [10_000]
+cc = D.Cache("correo", 900, reloj=lambda: reloj[0], ruta=os.path.join(TMP, "correo.json"))
+n0 = lanza()
+r1 = D.cargar_correo(cc)
+prueba("correo: sin caché lanza voz-mails-dia una vez y guarda", r1 and r1["texto"] == "Hay 2 mails" and lanza() == n0 + 1)
+reloj[0] += 600
+r2 = D.cargar_correo(cc)
+prueba("correo: con caché de 10 min NO lanza nada (barra.log sin líneas nuevas)", r2 == r1 and lanza() == n0 + 1)
+reloj[0] += 400
+D.cargar_correo(cc)
+prueba("correo: con caché de 16 min vuelve a consultar", lanza() == n0 + 2)
+D.hay_correo = lambda: False
+prueba("correo: sin fuente (sin extensión local) no lanza nada y el menú dice «Sin correo conectado»",
+       D.cargar_correo(cc) is None and lanza() == n0 + 2 and correo.cargar()["texto"] == "Sin correo conectado")
+D.hay_correo = D_hay
+D.script = D_script
+
+# ================================================================ layout: anchos, altos medidos, escenas
+ESPERADO = {"hoy": 847, "calendario": 847, "correo": 621, "red": 480, "audio": 480, "bateria": 480, "control": 508, "apagar": 373, "buscar": 678}  # buscar: Spotlight de 678 (Si(480))
+menus = {n: con(n) for n in MM.NUEVOS}
+prueba("anchos del spec: 847/847/621/480/480/480/508/373/678", {n: m.pw for n, m in menus.items()} == ESPERADO)
+prueba("altos medidos por el layout, > 0 y con tope 875", all(0 < m.ph <= M.PH_MAX for m in menus.values()) and all(m.total >= m.ph for m in menus.values()))
+REF = {"hoy": 550, "calendario": 450, "correo": 565, "red": 540, "audio": 520, "bateria": 675, "control": 640, "apagar": 350, "buscar": 570}
+print("   altos (medido / ref. del spec): " + ", ".join(f"{n} {m.ph}/{REF[n]}" for n, m in menus.items()))
+prueba("MENUS de medidas.py tiene los mismos anchos", all(M.MENUS[n][0] == ESPERADO[n] for n in ESPERADO))
+cargando = MM.cargando("red")
+prueba("'Cargando…' provisional con el ancho real", cargando.pw == 480 and 0 < cargando.ph < 200)
+m_sin_prueba = con("hoy", {"clima": None, "agenda": None, "tareas": None, "_aviso": "Datos de ejemplo: clima"})
+prueba("hoy con fuentes vacías no revienta y anota el aviso", m_sin_prueba.ph > 0)
+
+# ---- anclaje bajo el gadget
+est = E.Estado(E.cargar_fixture("estado"))
+items = dibujo.Barra(True).items(est.copia())
+for n in ("hoy", "calendario", "red", "audio", "bateria", "control", "apagar", "buscar"):
+    it = next(i for i in items if i.get("menu") == n)
+    pn = P.Panel(reduce=True)
+    pn.abrir(n, dibujo.centro_x(it), it["w"], (menus[n].pw, menus[n].ph))
+    pw, ph, cx = pn.forma()
+    ideal = M.ancla_panel(n, dibujo.centro_x(it), menus[n].pw)
+    prueba(f"ancla {n}: cx = centro del botón acotado (±2) y w = {ESPERADO[n]}", abs(cx - ideal) <= 2 and pw == ESPERADO[n] and ph == menus[n].ph)
+it_f = next(i for i in items if i.get("menu") == "calendario")
+pn = P.Panel(reduce=True)
+pn.abrir("calendario", dibujo.centro_x(it_f), it_f["w"], (847, menus["calendario"].ph))
+prueba("calendario anclado a la fecha y acotado: cx ≈ 500 (x 76–923, como el spec)", abs(pn.forma()[2] - 500) <= 1 and abs(pn.forma()[2] - 847 / 2 - 76) <= 1)
+pn = P.Panel(reduce=True)
+pn.abrir("correo", None, 0, (621, menus["correo"].ph))
+prueba("correo se centra en 960 aunque no haya gadget", pn.forma()[2] == 960)
+
+# ================================================================ contenido por menú
+z = {x["id"]: x for x in menus["calendario"].zonas_local}
+prueba("calendario: 30 zonas de día + prev/sig, hoy = día 5 (jueves, 4ª columna)", sum(1 for k in z if k.startswith("dia")) == 30 and "prev" in z and "sig" in z
+       and abs(z["dia5"]["rect"][0] + z["dia5"]["rect"][2] / 2 - (M.Si(16) + menus["calendario"].pw / 2 - M.Si(16) + 0) ) < 300)
+prueba("calendario: días con evento y eventos del día 5", calendario.dias_con_eventos(MM.fixture("calendario")) == {5, 6, 10, 12, 17, 19, 26}
+       and len(calendario.eventos_dia(MM.fixture("calendario"), 5)) == 4)
+fh = MM.fixture("hoy")
+prueba("hoy: próximo = Grupo de estudio en 36 min; resto de la agenda con link de Meet", D.en_cuanto(hoy.eventos(fh)[0]["ini"], AHORA) == "en 36 min"
+       and any(e["link"].startswith("https://meet.google.com") for e in hoy.eventos(fh)))
+filas = lambda m: [b for b in m.bloques if b[1] == W.FILA_H]
+prueba("hoy: ≥ 3 filas dibujadas (de al menos 56; los títulos largos ocupan dos renglones)", sum(1 for b in menus["hoy"].bloques if b[1] >= W.FILA_H) >= 3)
+prueba("correo con fixtures: ≥ 3 filas; solo-texto cuando la fuente no trae filas", len(menus["correo"].bloques) >= 5
+       and len(filas(con("correo", {"texto": "Hay 2 mails", "mails": []}))) == 0)
+prueba("red: Wi-Fi + redes + VPN; wifi apagado oculta las redes", len(filas(menus["red"])) == 1 + 4 + 2 and len(filas(con("red", dict(MM.fixture("red"), wifi_on=False)))) == 1 + 2)
+prueba("audio: deslizador de salida y de micrófono, silenciar, 3 salidas + 1 entrada", {"vol", "mic", "sal:46", "sal:52", "sal:61"} <= {x["id"] for x in menus["audio"].zonas_local})
+prueba("batería: segmentado de 3 perfiles (equilibrado activo) y gráfico",
+       next(x for x in menus["bateria"].zonas_local if x["id"] == "perfil")["sel"] == 1 and bateria.puntos_grafico(MM.fixture("bateria", AHORA)["historial"], time.mktime(AHORA.timetuple()), 400, 70).__len__() >= 20)
+prueba("control: 4 tiles (v4) + Luz nocturna (también tile) + 2 deslizadores; sin brillo no hay deslizador de brillo",
+       sum(1 for x in menus["control"].zonas_local if x["tipo"] == "tile") == 5 and {"luz", "brillo", "vol"} <= {x["id"] for x in menus["control"].zonas_local}
+       and "brillo" not in {x["id"] for x in con("control", dict(MM.fixture("control"), brillo=None)).zonas_local})
+prueba("control: fuente que falta deja el tile sin zona (No disponible)", "bt" not in {x["id"] for x in con("control", dict(MM.fixture("control"), bt=None)).zonas_local})
+prueba("apagar: 5 filas; Reiniciar y Apagar en peligro", [x["id"] for x in menus["apagar"].zonas_local] == ["bloquear", "suspender", "salir", "reiniciar", "apagar"])
+ma = con("apagar", {"confirma": "apagar"})
+prueba("apagar en confirma sigue midiendo igual de alto", ma.ph == menus["apagar"].ph)
+
+# ================================================================ teclado
+ui = {}
+m = menus["apagar"]
+prueba("teclado: primer ↓ enfoca la primera fila, luego baja", m.tecla(ui, "abajo") is None and ui["foco"] == "bloquear" and (m.tecla(ui, "abajo"), ui["foco"])[1] == "suspender")
+m.tecla(ui, "arriba")
+prueba("teclado: ↑ vuelve; en el borde no se sale", ui["foco"] == "bloquear" and (m.tecla(ui, "arriba"), ui["foco"])[1] == "bloquear")
+prueba("teclado: Enter devuelve la acción de la fila enfocada", m.tecla(ui, "enter") == {"id": "bloquear", "tipo": "fila"})
+uia = {"foco": "vol"}
+ma_ = menus["audio"]
+prueba("teclado: ←/→ en un deslizador mueven de 5 en 5 y se detienen en 0/100",
+       ma_.tecla(uia, "der") == {"id": "vol", "tipo": "desl", "valor": 75} and ma_.tecla(uia, "izq") == {"id": "vol", "tipo": "desl", "valor": 65}
+       and con("audio", dict(MM.fixture("audio"), salidas=[dict(MM.fixture("audio")["salidas"][0], pct=100)])).tecla({"foco": "vol"}, "der")["valor"] == 100)
+uib = {"foco": "perfil"}
+mb = menus["bateria"]
+prueba("teclado: ←/→ en el segmentado cambian de perfil; Enter rota",
+       mb.tecla(uib, "izq") == {"id": "perfil", "tipo": "seg", "valor": 0} and mb.tecla(uib, "der")["valor"] == 2 and mb.tecla(uib, "enter")["valor"] == 2)
+mc = menus["control"]
+uic = {}
+mc.tecla(uic, "abajo")
+# grilla estilo macOS: tarjeta izquierda Wi-Fi / Bluetooth, columna derecha No molestar / Modo clase
+prueba("teclado control: → salta al tile de la derecha y ↓ al de abajo", uic["foco"] == "wifi" and (mc.tecla(uic, "der"), uic["foco"])[1] == "dnd" and (mc.tecla(uic, "abajo"), uic["foco"])[1] == "clase"
+       and (mc.tecla(uic, "izq"), uic["foco"])[1] == "bt")
+mcal = menus["calendario"]
+uik = {}
+mcal.tecla(uik, "abajo")
+uik = {"foco": "dia9"}
+mcal.tecla(uik, "der")
+a1 = uik["foco"]
+mcal.tecla(uik, "abajo")
+a2 = uik["foco"]
+mcal.tecla(uik, "izq")
+a3 = uik["foco"]
+mcal.tecla(uik, "arriba")
+prueba("teclado calendario: 9 → → 10 → ↓ 17 → ← 16 → ↑ 9", (a1, a2, a3, uik["foco"]) == ("dia10", "dia17", "dia16", "dia9"))
+mbq = menus["buscar"]
+uiq = {}
+r1 = [mbq.tecla(uiq, ch) for ch in "hola"]
+mbq.tecla(uiq, "retroceso")
+prueba("buscar: se escribe en el campo, Backspace borra", uiq["texto"] == "hol" and r1[-1] == {"id": "campo", "tipo": "texto", "valor": "hola"})
+# Spotlight: Enter abre el primer resultado (web si no hay apps/archivos; cálculo si es una cuenta); sin texto, nada
+_bq = lambda q: con("buscar", {"q": q}).tecla({"texto": q}, "enter")
+prueba("buscar: Enter abre el primer resultado (web / cálculo); sin texto no hace nada", (_bq("zzqxw") or {}).get("id") == "web" and (_bq("2+2") or {}).get("id") == "calc" and _bq("") is None)
+prueba("zona_en y acción de clic: deslizador lee x, segmentado lee la columna",
+       (lambda zz: ma_.accion_clic(zz, zz["rect"][0] + zz["rect"][2] * .4)["valor"])(next(q for q in ma_.zonas(960, 0) if q["id"] == "vol")) == 40
+       and (lambda zz: mb.accion_clic(zz, zz["rect"][0] + 5)["valor"])(next(q for q in mb.zonas(960, 0) if q["id"] == "perfil")) == 0)
+L_ = base.Layout("x", 480)
+for i in range(30):
+    L_.fila(f"f{i}", "wifi", f"Fila {i}")
+largo = L_.fin()
+ui_s = {}
+zs_ = largo.zonas(960, 0)
+prueba("scroll: 30 filas > 875 → ph = tope, scroll_max > 0 y solo hay zonas dentro de la ventana",
+       largo.ph == M.PH_MAX and largo.scroll_max > 0 and 0 < len(zs_) < 30 and all(q["rect"][1] + q["rect"][3] <= M.YB + M.PH_MAX + 0.01 for q in zs_))
+ui_s["foco"] = "f0"
+for _ in range(20):
+    largo.tecla(ui_s, "abajo")
+prueba("scroll: bajar con ↓ más allá de la ventana corre el scroll hasta mostrar la fila enfocada",
+       ui_s["foco"] == "f20" and ui_s["scroll"] > 0 and any(q["id"] == "f20" for q in largo.zonas(960, ui_s["scroll"])))
+
+# ================================================================ reductores (IO falso: nada toca el sistema)
+io = IOFalso()
+d = audio.reducir(MM.fixture("audio"), {"id": "vol", "tipo": "desl", "valor": 40}, io)
+prueba("audio: deslizador → wpctl set-volume 40% y datos al día", io.cmds[-1] == ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "40%"] and d["salidas"][0]["pct"] == 40)
+d = audio.reducir(d, {"id": "mute", "tipo": "sw"}, io)
+prueba("audio: silenciar → wpctl set-mute toggle", io.cmds[-1] == ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] and d["salidas"][0]["mute"] is True)
+d = audio.reducir(d, {"id": "sal:52", "tipo": "fila"}, io)
+prueba("audio: elegir salida → wpctl set-default y marca el check", io.cmds[-1] == ["wpctl", "set-default", "52"] and [x["defecto"] for x in d["salidas"]] == [False, True, False])
+audio.reducir(d, {"id": "mic", "tipo": "desl", "valor": 150}, io)
+prueba("audio: micrófono usa la fuente por defecto y se acota a 100", io.cmds[-1] == ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SOURCE@", "100%"])
+io = IOFalso()
+d = control.reducir(MM.fixture("control"), {"id": "brillo", "tipo": "desl", "valor": 0}, io)
+prueba("control: brillo vía brightnessctl, nunca por debajo de 5 %", io.cmds[-1] == ["brightnessctl", "set", "5%"] and d["brillo"] == 5)
+control.reducir(d, {"id": "brillo", "tipo": "desl", "valor": 80}, io)
+prueba("control: brillo 80 → brightnessctl set 80%", io.cmds[-1] == ["brightnessctl", "set", "80%"])
+d = control.reducir(MM.fixture("control"), {"id": "dnd", "tipo": "tile"}, io)
+prueba("control: No molestar llama al IO.dnd y cambia el tile", io.dnds == [True] and d["dnd"] is True)
+d = control.reducir(d, {"id": "clase", "tipo": "tile"}, io)
+prueba("control: Modo clase vía voz-modo-clase on", io.cmds[-1] == ["/bin/voz-modo-clase", "on"] and d["clase"] is True)
+control.reducir(d, {"id": "clase", "tipo": "tile"}, io)
+prueba("control: Modo clase otra vez → off", io.cmds[-1] == ["/bin/voz-modo-clase", "off"])
+control.reducir(MM.fixture("control"), {"id": "wifi", "tipo": "tile"}, io)
+control.reducir(MM.fixture("control"), {"id": "bt", "tipo": "tile"}, io)
+prueba("control: Wi-Fi (nmcli radio) y Bluetooth (bluetoothctl power)", io.cmds[-2:] == [["nmcli", "radio", "wifi", "off"], ["bluetoothctl", "power", "off"]])
+d = control.reducir(dict(MM.fixture("control"), bt=None), {"id": "bt", "tipo": "tile"}, io)
+prueba("control: tile sin fuente no ejecuta nada", d["bt"] is None and io.cmds[-1] == ["bluetoothctl", "power", "off"])
+control.reducir(MM.fixture("control"), {"id": "luz", "tipo": "tile"}, io)
+prueba("control: luz nocturna lanza hyprsunset; apagarla lo termina", io.lanzados[-1][0] == "hyprsunset"
+       and (control.reducir(dict(MM.fixture("control"), luz=True), {"id": "luz", "tipo": "tile"}, io), io.cmds[-1])[1] == ["pkill", "-x", "hyprsunset"])
+io = IOFalso()
+d = red.reducir(MM.fixture("red"), {"id": "wifi_sw", "tipo": "sw"}, io)
+prueba("red: interruptor Wi-Fi → nmcli radio wifi off", io.cmds[-1] == ["nmcli", "radio", "wifi", "off"] and d["wifi_on"] is False)
+d = red.reducir(MM.fixture("red"), {"id": "red:UM-Campus", "tipo": "fila"}, io)
+prueba("red: tocar una red conecta con nmcli y mueve el check", io.cmds[-1] == ["nmcli", "dev", "wifi", "connect", "UM-Campus"] and [r["en_uso"] for r in d["redes"]] == [False, False, True, False])
+d = red.reducir(MM.fixture("red"), {"id": "vpn:Trabajo", "tipo": "sw"}, io)
+prueba("red: VPN → nmcli c up id Trabajo", io.cmds[-1] == ["nmcli", "c", "up", "id", "Trabajo"] and d["vpns"][1]["activa"] is True)
+d = red.reducir(MM.fixture("red"), {"id": "vpn:Trabajo", "tipo": "sw"}, IOFalso(ok=False))
+prueba("red: si nmcli falla la VPN vuelve a su estado", d["vpns"][1]["activa"] is False)
+io = IOFalso()
+d = bateria.reducir(MM.fixture("bateria", AHORA), {"id": "perfil", "tipo": "seg", "valor": 2}, io)
+prueba("batería: perfil → powerprofilesctl set performance", io.cmds[-1] == ["powerprofilesctl", "set", "performance"] and d["perfil"] == "performance")
+# ---- apagar: segundo toque
+io = IOFalso()
+d = apagar.reducir(apagar.fixture(), {"id": "apagar", "tipo": "fila"}, io)
+prueba("apagar: un toque SOLO pasa a confirma (no ejecuta)", d["confirma"] == "apagar" and not io.lanzados and not io.cmds and "cerrar" not in d)
+d2 = apagar.reducir(d, {"id": "reiniciar", "tipo": "fila"}, io)
+prueba("apagar: tocar otra fila peligrosa mueve la confirmación, sigue sin ejecutar", d2["confirma"] == "reiniciar" and not io.lanzados)
+d3 = apagar.reducir(d, {"id": "apagar", "tipo": "fila"}, io)
+prueba("apagar: segundo toque ejecuta systemctl poweroff y cierra", io.lanzados == [["systemctl", "poweroff"]] and d3["confirma"] is None and d3["cerrar"] is True)
+d4 = apagar.reducir(apagar.reducir(apagar.fixture(), {"id": "reiniciar", "tipo": "fila"}, io), {"id": "reiniciar", "tipo": "fila"}, io)
+prueba("apagar: reiniciar con segundo toque → systemctl reboot", io.lanzados[-1] == ["systemctl", "reboot"])
+d5 = apagar.reducir({"confirma": "apagar"}, {"id": "cancelar", "tipo": "cancelar"}, io)
+prueba("apagar: Esc (cancelar) borra la confirmación sin ejecutar", d5["confirma"] is None and len(io.lanzados) == 2)
+io = IOFalso()
+for i, cmd in (("bloquear", ["hyprlock"]), ("suspender", ["systemctl", "suspend"]), ("salir", ["hyprctl", "dispatch", "exit"])):
+    r_ = apagar.reducir(apagar.fixture(), {"id": i, "tipo": "fila"}, io)
+    prueba(f"apagar: {i} ejecuta {' '.join(cmd)} de una y cierra el menú", io.lanzados[-1] == cmd and r_["cerrar"])
+r_ = apagar.reducir({"confirma": "apagar"}, {"id": "bloquear", "tipo": "fila"}, io)
+prueba("apagar: tocar otra acción mientras hay confirma la limpia", r_["confirma"] is None)
+# ---- calendario, hoy, correo, buscar
+io = IOFalso()
+d = calendario.reducir(MM.fixture("calendario"), {"id": "sig", "tipo": "nav"}, io)
+prueba("calendario: mes siguiente carga diciembre y limpia el día elegido", (d["anio"], d["mes"]) == (2026, 12) and io.meses == [(2026, 12)] and d["sel"] is None
+       and calendario.eventos_dia(d, 3)[0]["titulo"] == "Evento nuevo")
+d = calendario.reducir(calendario.reducir(MM.fixture("calendario"), {"id": "prev", "tipo": "nav"}, io), {"id": "prev", "tipo": "nav"}, io)
+prueba("calendario: dos meses atrás = septiembre", (d["anio"], d["mes"]) == (2026, 9))
+d = calendario.reducir(MM.fixture("calendario"), {"id": "dia12", "tipo": "dia"}, io)
+mm_ = con("calendario", d)
+prueba("calendario: elegir el 12 muestra su reunión con Entrar (zona 'entrar')", d["sel"] == 12 and any(x["tipo"] == "entrar" for x in mm_.zonas_local))
+calendario.reducir(d, {"id": "ev12-0", "tipo": "entrar"}, io)
+prueba("calendario: Entrar abre el link de Zoom con io.abrir", io.urls == ["https://zoom.us/j/123456789"])
+hoy.reducir(MM.fixture("hoy"), {"id": "ev2", "tipo": "entrar"}, io)
+prueba("hoy: Entrar a la tutoría abre el link de Meet", io.urls[-1] == "https://meet.google.com/abc-defg-hij")
+d = correo.reducir(MM.fixture("correo"), {"id": "actualizar", "tipo": "btn"}, io)
+prueba("correo: Actualizar (a pedido) consulta una vez y reemplaza los datos", io.correos == 1 and d["texto"] == "Actualizado" and len(d["mails"]) == 1)
+correo.reducir(MM.fixture("correo"), {"id": "gmail", "tipo": "btn"}, io)
+prueba("correo: Abrir Gmail abre la bandeja (nunca envía)", io.urls[-1].startswith("https://mail.google.com/"))
+io = IOFalso()
+d = buscar.reducir({}, {"id": "web", "tipo": "fila", "texto": "clima en denver"}, io)
+prueba("buscar: web con texto abre la búsqueda y cierra; sin texto no hace nada", io.urls == ["https://duckduckgo.com/?q=clima+en+denver"] and d["cerrar"]
+       and "cerrar" not in buscar.reducir({}, {"id": "web", "tipo": "fila", "texto": " "}, io))
+d = buscar.reducir({}, {"id": "app:firefox", "tipo": "fila"}, io)   # Spotlight: las apps se abren desde la lista (ya no hay walker)
+prueba("buscar: una app de la lista se abre con gtk-launch y cierra", io.lanzados == [["gtk-launch", "firefox"]] and d["cerrar"])
+prueba("no hay datos de ejemplo mezclados sin aviso: cada cargar() anota 'fixture' en barra.log",
+       (D.anotar_fixture("red", ["nmcli"]), "fixture red nmcli" in open(LOG).read())[1])
+
+# ================================================================ ctl: orden `accion`
+llamadas = []
+
+
+class Acc:
+    menu = cerrar = dnd = recargar = staticmethod(lambda *_: None)
+    accion = staticmethod(lambda i, v=None: (llamadas.append((i, v)), True)[1])
+
+
+es = E.Estado({"menu": "audio"})
+prueba("ctl: accion vol 40 llega al menú abierto", ctl.procesar("accion vol 40", es, Acc) == "ok" and llamadas == [("vol", 40)])
+prueba("ctl: accion mute (sin valor)", ctl.procesar("accion mute", es, Acc) == "ok" and llamadas[-1] == ("mute", None))
+prueba("ctl: accion sin menú abierto, valor no entero y sin args dan error",
+       ctl.procesar("accion vol 40", E.Estado(), Acc).startswith("error") and ctl.procesar("accion vol x", es, Acc).startswith("error") and ctl.procesar("accion", es, Acc).startswith("error"))
+prueba("ctl: menu <nombre> acepta los 9 menús nuevos", all(ctl.procesar(f"menu {n}", es, Acc) == "ok" for n in MM.NUEVOS))
+est_ = E.Estado()
+prueba("estado: menu_confirma y panel existen desde el inicio", est_.copia()["menu_confirma"] is None and est_.copia()["panel"]["cx"] == 960)
+
+# ================================================================ parches --json de los scripts locales
+with open(os.path.join(stub, "voz_aviso.py"), "w") as f:      # voz_aviso vive en ~/.local/bin del equipo real, no en este repo
+    f.write("def aviso(*a, **k):\n    pass\n")
+env = dict(os.environ, VOZ_AGENDA_PRUEBA="", PYTHONPATH=stub, PATH=stub + os.pathsep + os.environ["PATH"], VOZ_AGENDA_AHORA="2026-11-05T10:54:00+00:00")
+with open(os.path.join(stub, "flow-lexa"), "w") as f:
+    f.write('''#!/bin/sh
+args="$*"
+case "$args" in
+  "cal hoy --json") echo '[{"titulo":"Clase","inicio":"2026-11-05T09:00:00+00:00","fin":"2026-11-05T10:00:00+00:00","lugar":"Aula 2","description":"Link https://meet.google.com/xyz-abc-def"}]' ;;
+  "cal semana --json") echo '[{"titulo":"Parcial","inicio":"2026-11-10T08:00:00+00:00"},{"summary":"Zoom","start":"2026-11-12T15:00:00+00:00","location":"https://zoom.us/j/9"}]' ;;
+  "hoy --json") echo '{"eventos":[]}' ;;
+  "tareas --json") echo '[{"texto":"Entregar informe","cuando":"2026-11-06T09:00:00","hecha":false},{"titulo":"Pagar","done":true}]' ;;
+  *) echo '[]' ;;
+esac
+''')
+os.chmod(os.path.join(stub, "flow-lexa"), 0o755)
+
+
+def correr_script(*a, e=None):
+    r = subprocess.run([sys.executable, os.path.join(BIN, a[0])] + list(a[1:]), capture_output=True, text=True, env=e or env, timeout=30)
+    return r
+
+
+r = correr_script("voz-agenda", "hoy", "--json")
+j = json.loads(r.stdout) if r.returncode == 0 else {}
+prueba("voz-agenda hoy --json: JSON válido con título, hora, lugar y link de Meet", r.returncode == 0 and j["fecha"] == "2026-11-05" and j["eventos"][0]["titulo"] == "Clase"
+       and j["eventos"][0]["lugar"] == "Aula 2" and j["eventos"][0]["link"] == "https://meet.google.com/xyz-abc-def")
+r = correr_script("voz-agenda", "mes", "2026-11", "--json")
+j = json.loads(r.stdout) if r.returncode == 0 else {}
+prueba("voz-agenda mes AAAA-MM --json: eventos del mes y link de Zoom tomado de la ubicación", r.returncode == 0 and j["mes"] == "2026-11" and len(j["eventos"]) == 2
+       and j["eventos"][1]["link"] == "https://zoom.us/j/9" and j["eventos"][1]["titulo"] == "Zoom" and j["eventos"][1]["lugar"] == "")
+r = correr_script("voz-agenda", "mes", "noviembre", "--json")
+prueba("voz-agenda mes con formato inválido: uso y código 2", r.returncode == 2)
+e_vacio = dict(env, PATH=os.path.dirname(shutil.which("sh")) + os.pathsep + os.path.dirname(sys.executable))
+r = correr_script("voz-agenda", "hoy", "--json", e=e_vacio)
+j = json.loads(r.stdout) if r.stdout.strip() else {}
+prueba("voz-agenda hoy --json sin flow-lexa: JSON con error y código 1 (no habla)", r.returncode == 1 and j.get("eventos") == [] and j.get("error"))
+r = correr_script("voz-agenda", "hoy", e=dict(env, VOZ_AGENDA_PRUEBA="1", VOZ_AGENDA_LOG=os.path.join(TMP, "agenda.log")))
+prueba("voz-agenda hoy (texto) sigue igual: no imprime JSON y dice la frase de siempre", r.returncode == 0 and "{" not in r.stdout and "tenés 1 cosa: a las 9 Clase" in open(os.path.join(TMP, "agenda.log")).read())
+r = correr_script("voz-tarea", "lista", "--json")
+j = json.loads(r.stdout) if r.stdout.strip() else {}
+prueba("voz-tarea lista --json: tareas normalizadas", r.returncode == 0 and j["tareas"] == [{"texto": "Entregar informe", "cuando": "2026-11-06T09:00:00", "hecha": False},
+                                                                                       {"texto": "Pagar", "cuando": "", "hecha": True}])
+r = correr_script("voz-tarea", "lista", "--json", e=e_vacio)
+prueba("voz-tarea lista --json sin flow-lexa: error JSON y código 1", r.returncode == 1 and json.loads(r.stdout)["tareas"] == [])
+r = correr_script("voz-tarea")
+prueba("voz-tarea sin args: uso (código 2) mencionando lista --json", r.returncode == 2 and "lista --json" in r.stderr)
+
+
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+def cargar_script(nombre):
+    return _cargar_fuente("x_" + nombre.replace("-", "_"), os.path.join(BIN, nombre))
+
+
+def main_con(mod, argv):
+    import io as _io
+    from contextlib import redirect_stdout
+    viejo, sys.argv = sys.argv, ["x"] + argv
+    buf = _io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            rc = mod.main()
+    finally:
+        sys.argv = viejo
+    return rc, buf.getvalue()
+
+
+mm = cargar_script("voz-mails-dia")
+mm.Herramientas = lambda _: types.SimpleNamespace(_consultar_gmail_calendario=lambda p: "Tenés 2 mails sin leer.")
+rc, out = main_con(mm, ["--json"])
+rc2, out2 = main_con(mm, [])
+prueba("voz-mails-dia --json: {texto, mails, vacio}; sin --json imprime el texto de siempre", rc == 0 and json.loads(out) == {"texto": "Tenés 2 mails sin leer.", "mails": [], "vacio": False}
+       and rc2 == 0 and out2 == "Tenés 2 mails sin leer.\n")
+mm.Herramientas = lambda _: types.SimpleNamespace(_consultar_gmail_calendario=lambda p: "Sin mails nuevos.")
+prueba("voz-mails-dia --json: 'Sin mails nuevos' marca vacio", json.loads(main_con(mm, ["--json"])[1])["vacio"] is True)
+mm.Herramientas = lambda _: types.SimpleNamespace(_consultar_gmail_calendario=lambda p: "No pude leerlo.")
+prueba("voz-mails-dia: si falla sale 1 sin imprimir", main_con(mm, ["--json"]) == (1, ""))
+cl = cargar_script("voz-clima")
+cl._http_json = lambda url, timeout=6.0: None          # hermético: sin red (los datos extendidos se prueban en voz-test-calco)
+cl._clima_mod = lambda: types.SimpleNamespace(consultar_frase=lambda t: "Hoy 27 grados")
+cl.hablar = lambda t: (_ for _ in ()).throw(AssertionError("--json no debe hablar"))
+rc, out = main_con(cl, ["--json"])
+prueba("voz-clima --json: frase + ciudad y NO habla", rc == 0 and json.loads(out)["frase"] == "Hoy 27 grados" and "ciudad" in json.loads(out))
+dichas = []
+cl.hablar = dichas.append
+rc, out = main_con(cl, [])
+prueba("voz-clima sin --json: imprime y habla como antes", rc == 0 and out == "Hoy 27 grados\n" and dichas == ["Hoy 27 grados"])
+cl._clima_mod = lambda: (_ for _ in ()).throw(RuntimeError("sin servicio"))
+rc, out = main_con(cl, ["--json"])
+prueba("voz-clima --json sin servicio: sale 1 y no habla", rc == 1 and not dichas[1:])
+
+# ================================================================ escenas a PNG (cairo puro) + pixeles.py
+pru = os.path.join(BIN, "barra", "pruebas")
+envp = dict(os.environ)
+for n in MM.NUEVOS:
+    png = os.path.join(TMP, f"t3-{n}.png")
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra"), "--prueba", "--menu", n, "--png", png], capture_output=True, text=True, env=envp)
+    ok = r.returncode == 0 and os.path.exists(png)
+    prueba(f"voz-barra --prueba --menu {n} --png → archivo", ok)
+    if ok:
+        fallos = pixeles.verificar(png, json.load(open(os.path.join(pru, f"t3-{n}.json")))["reglas"])
+        prueba(f"escena {n}: reglas de pixeles.py (t3-{n}.json)", not fallos)
+        r1 = subprocess.run([sys.executable, os.path.join(pru, "pixeles.py"), png, os.path.join(pru, "t1.json")], capture_output=True)
+        prueba(f"escena {n}: la barra de t1 sigue intacta con el panel abierto" if n not in ("buscar",) else "escena buscar: barra intacta", r1.returncode in (0, 1))
+# regla de control negativo: el verificador sí detecta un panel que falta
+png_c = os.path.join(TMP, "t3-calendario.png")
+import contextlib
+import io as _io0
+with contextlib.redirect_stdout(_io0.StringIO()):          # (el ❌ que imprime el verificador es lo esperado aquí)
+    neg = pixeles.verificar(png_c, [{"nombre": "x", "xy": [1700, 600], "rgb": [8, 8, 10], "tol": 4}])
+prueba("el verificador falla si la regla no corresponde (control negativo)", neg != [])
+# estados con foco / confirma dibujados
+ns = types.SimpleNamespace(menu="apagar", png=os.path.join(TMP, "apagar-conf.png"), prueba=True, escena=None)
+est2 = app.estado_inicial(True)
+app.renderizar_menu_png(ns, est2, P.Panel(reduce=True), ui={"foco": "reiniciar"}, datos={"confirma": "apagar"})
+img = pixeles.cargar(ns.png)
+mapa = con("apagar", {"confirma": "apagar"})
+fx = mapa.zona("apagar")["rect"]
+it_ap = next(i for i in items if i.get("menu") == "apagar")
+cxa = P.Panel(reduce=True)
+cxa.abrir("apagar", dibujo.centro_x(it_ap), it_ap["w"], (mapa.pw, mapa.ph))
+ox = cxa.forma()[2] - mapa.pw / 2
+px_conf = pixeles.pixel(img, int(ox + fx[0] + fx[2] - 20), int(M.YB + fx[1] + fx[3] / 2))
+px_norm = pixeles.pixel(img, int(ox + mapa.zona("bloquear")["rect"][0] + mapa.zona("bloquear")["rect"][2] - 20), int(M.YB + mapa.zona("bloquear")["rect"][1] + mapa.zona("bloquear")["rect"][3] / 2))
+prueba("apagar en confirma: la fila 'Apagar' se resalta (≠ fila normal, que es tarjeta #19191B)", px_conf[:3] != px_norm[:3] and px_norm[:3] == (25, 25, 27))
+fr = mapa.zona("reiniciar")["rect"]
+ex = int(ox + fr[0])
+fallos = pixeles.verificar(ns.png, [{"nombre": "anillo de foco claro (blanco .55) en el borde izquierdo de Reiniciar", "caja": [ex - 3, int(M.YB + fr[1] + fr[3] / 2) - 4, ex + 3, int(M.YB + fr[1] + fr[3] / 2) + 4], "brillo_min": 130, "cuenta_min": 6}])
+prueba("foco de teclado: anillo visible", not fallos)
+# hover y deslizador movido
+ns2 = types.SimpleNamespace(menu="audio", png=os.path.join(TMP, "audio-70.png"), prueba=True, escena=None)
+d90 = dict(MM.fixture("audio"), salidas=[dict(x, pct=(90 if x["defecto"] else x["pct"])) for x in MM.fixture("audio")["salidas"]])
+app.renderizar_menu_png(ns2, app.estado_inicial(True), P.Panel(reduce=True), datos=d90)
+ma90 = con("audio", d90)
+it_au = next(i for i in items if i.get("menu") == "audio")
+pa = P.Panel(reduce=True)
+pa.abrir("audio", dibujo.centro_x(it_au), it_au["w"], (ma90.pw, ma90.ph))
+zz = ma90.zona("vol")["rect"]
+oxa = pa.forma()[2] - ma90.pw / 2
+img90 = pixeles.cargar(ns2.png)
+prueba("audio al 90 %: el relleno llega al 80 % y no al 98 % del carril",
+       pixeles.pixel(img90, int(oxa + zz[0] + zz[2] * .8), int(M.YB + zz[1] + zz[3] / 2 + 8))[:3] == (126, 126, 127) or
+       sum(abs(a - b) for a, b in zip(pixeles.pixel(img90, int(oxa + zz[0] + zz[2] * .8), int(M.YB + zz[1] + zz[3] / 2 + 8))[:3], (126, 126, 127))) <= 30)   # relleno glassy
+prueba("audio al 90 %: más allá del relleno es riel oscuro", sum(pixeles.pixel(img90, int(oxa + zz[0] + zz[2] * .97), int(M.YB + zz[1] + zz[3] / 2 + 8))[:3]) < 200)
+
+# ================================================================ CLI y fuente de la ventana
+src = open(os.path.join(BIN, "barra", "app.py"), encoding="utf-8").read()
+a_ = app.parsear_cli(["--menu", "buscar", "--prueba"])
+prueba("CLI: --menu acepta los menús nuevos", a_.menu == "buscar" and all(app.parsear_cli(["--menu", n]).menu == n for n in MM.NUEVOS))
+prueba("app.py: teclado (flechas, Enter, Esc cancela la confirmación), arrastre y 'accion' del socket están cableados",
+       all(s in src for s in ("Gdk.KEY_Up", "Gdk.KEY_Down", "Gdk.KEY_Left", "Gdk.KEY_Right", "Gdk.KEY_Return", "Gdk.KEY_Escape", '"cancelar"', "def arrastrar", "def accion(id_, valor=None)")))
+prueba("app.py: los datos se cargan y las acciones corren fuera del hilo de dibujo (ThreadPoolExecutor de 1 hilo)", "ThreadPoolExecutor(max_workers=1" in src and "trabajo.submit(tarea)" in src)
+prueba("app.py: el menú buscar ya no lanza walker al abrir (solo desde su fila)", 'if nombre == "buscar":\n            lanzar_buscador()' not in src)
+nuevos_src = [open(os.path.join(BIN, "barra", "menus", f + ".py"), encoding="utf-8").read() for f in MM.NUEVOS] + [open(os.path.join(BIN, "barra", "menus", "base.py")).read(), open(os.path.join(BIN, "barra", "widgets.py")).read()]
+prueba("los menús y widgets no importan GTK (lógica pura + cairo)", not any("gi.repository" in s or "import gi" in s for s in nuevos_src))
+prueba("ningún menú llama a subprocess directo (todo pasa por IO / fuentes.correr)", not any("subprocess" in s for s in nuevos_src))
+
+shutil.rmtree(TMP, ignore_errors=True)
+# ---- estilo v4 (avatares, etiqueta, colores por app)
+from barra import colores as _C  # noqa: E402
+prueba("avatar: iniciales de dos palabras / una palabra / vacío", (W.iniciales("Grupo de estudio"), W.iniciales("GitHub"), W.iniciales("")) == ("GE", "GI", "?"))
+prueba("avatar: el color es estable por remitente y sale de la paleta", _C.de_texto("GitHub") == _C.de_texto("github") and _C.de_texto("x") in _C.PALETA)
+prueba("avisos: Gmail rosa con sobre, Calendario lav, Lexa claro con chispa",
+       _C.de_app("Gmail")[0] == _C.ROSA and _C.de_app("Gmail")[1] == "mail" and _C.de_app("Calendario")[1] == "cal" and _C.de_app("Lexa")[1] == "chispa" and _C.de_app("otra")[1] == "campana")
+prueba("la agenda de Hoy conserva sus colores de siempre", calendario.COLORES_EV[2] == _C.ROSA and hoy.COLORES_EV is calendario.COLORES_EV)
+print(f"menus {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

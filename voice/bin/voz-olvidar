@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+# Borra frases aprendidas de Lexa (~/.config/voz/aprendidas.txt). Backup en aprendidas.txt.bak antes de cambiar.
+#   voz-olvidar            borra la última aprendida
+#   voz-olvidar "frase"    borra la más parecida (similitud >= 0,9)
+#   voz-olvidar lista      muestra todas
+#   voz-olvidar todo       borra todas
+import difflib
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.expanduser("~/.local/bin"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from voz_clave import APRENDIDAS, UMBRAL_APRENDIDA, cargar_aprendidas, guardar_aprendidas, normalizar
+import voz_aviso
+
+
+def avisar(msg):
+    print(msg)
+    voz_aviso.aviso("Lexa", msg, id="lexa")
+
+
+aprendidas = cargar_aprendidas()
+arg = " ".join(sys.argv[1:]).strip()
+
+if arg == "lista":
+    for i, (frase, pares) in enumerate(aprendidas, 1):
+        print(f"{i}. {frase} → " + " · ".join(e for e, _ in pares))
+    print(f"{len(aprendidas)} aprendidas")
+    sys.exit(0)
+
+if not aprendidas:
+    avisar("No hay frases aprendidas")
+    sys.exit(0)
+
+if arg == "todo":
+    borrar = list(aprendidas)
+elif arg:
+    texto = normalizar(arg)
+    puntaje, i = max((difflib.SequenceMatcher(None, texto, f).ratio(), i) for i, (f, _) in enumerate(aprendidas))
+    if puntaje < UMBRAL_APRENDIDA:
+        avisar(f"No encontré una aprendida parecida a: {arg}")
+        sys.exit(1)
+    borrar = [aprendidas[i]]
+else:
+    borrar = [aprendidas[-1]]
+
+shutil.copy2(APRENDIDAS, APRENDIDAS + ".bak")
+guardar_aprendidas([a for a in aprendidas if a not in borrar])
+avisar("Olvidé: " + " | ".join(f for f, _ in borrar))

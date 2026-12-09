@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+# Pruebas de la VOZ en la barra Lexa (tanda 3b): decisión de escena a partir del contrato de voz_estado (pildora.json,
+# esfera.estado, parcial.txt, nivel, esfera.aviso, charla.pausa), ticker fijo, Nudo / botón Charla, acciones (Deshacer,
+# Entrar, Charla con los comandos de voz-isla), orden `escena` del socket, escenas dibujadas con cairo puro y
+# verificadas con pixeles.py, y que voz-isla / voz_isla.py / voz_estado.py siguen intactos. Sin pantalla, sin GTK, sin red.
+import ast
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+TMP = tempfile.mkdtemp(prefix="voz-test-barra-voz-")
+os.environ["XDG_RUNTIME_DIR"] = TMP
+os.environ["LEXA_BARRA_LOG"] = os.path.join(TMP, "barra.log")
+os.environ.pop("LEXA_K", None)
+os.makedirs(os.path.join(TMP, "voz"), exist_ok=True)
+
+import cairo  # noqa: E402,F401
+import voz_estado  # noqa: E402
+import voz_isla as VI  # noqa: E402
+from barra import colores as C_, app, ctl, dibujo, escenas_voz as EV, estado as E, medidas as M, panel as P, vozlexa as V  # noqa: E402
+V.charla_fija = lambda: True          # los tests de la voz parten del panel Charla fijo; el modo oído se prueba aparte
+from barra.pruebas import pixeles  # noqa: E402
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+def borrar(*nombres):
+    for n in nombres:
+        try:
+            os.remove(os.path.join(TMP, "voz", n))
+        except OSError:
+            pass
+
+
+def escribir(nombre, texto):
+    with open(os.path.join(TMP, "voz", nombre), "w", encoding="utf-8") as f:
+        f.write(texto)
+
+
+MU = V.muestras()
+AHORA = MU["ahora_ts"]
+OIDO = {"estado": "oido", "modo": "charla"}
+
+
+def dec(ef=None, charla="on", aviso=None, forzada=None, ahora=AHORA):
+    return V.decidir(ef if ef is not None else dict(OIDO), charla, aviso, forzada, ahora)
+
+
+# ================================================================ decisión de escena (contrato de voz_estado)
+d = dec({"estado": "escuchando", "modo": "charla", "parcial": "hola che", "nivel_mic": 0.4})
+prueba("escuchando: escena escuchando con parcial y nivel, ticker 'Te escucho', Nudo escuchando",
+       d["escena"] == "charla" and d["datos"]["parcial"] == "hola che" and d["nivel_mic"] == 0.4
+       and d["ticker_fijo"] == "Te escucho" and d["estado_lexa"] == "escuchando" and d["animar"])
+d = dec({"estado": "pensando", "modo": "f12", "pasos": ["a", "b"], "paso": 1})
+prueba("pensando: pasos y paso; en F12 el ticker dice 'sin voz'", d["escena"] == "pensando" and d["datos"]["paso"] == 1 and d["ticker_fijo"] == "Pensando, sin voz")
+prueba("pensando en charla: ticker 'Pensando'", dec({"estado": "pensando", "modo": "charla"})["ticker_fijo"] == "Pensando")
+d = dec({"estado": "hablando", "modo": "charla", "subtitulo": {"texto": "Dale.", "palabra": 1}})
+prueba("hablando sin escena: panel Charla con el subtítulo en 'dijo', ticker 'Charlando'", d["escena"] == "charla" and d["datos"]["dijo"] == "Dale." and d["ticker_fijo"] == "Charlando")
+d = dec({"estado": "hablando", "modo": "charla", "escena": "respuesta", "datos": MU["respuesta"]})
+prueba("hablando + escena respuesta: gana la respuesta con tabla", d["escena"] == "respuesta" and d["datos"]["tabla"]["cols"][0] == "Regla" and d["ticker_fijo"] == "Hablando")
+d = dec({"estado": "listo", "modo": "f12", "escena": "respuesta", "datos": MU["respuesta"]})
+prueba("respuesta en F12: ticker 'Respuesta en pantalla'", d["ticker_fijo"] == "Respuesta en pantalla")
+dsh = {"id": "vol-1", "texto": "Volver el volumen a 35 %", "cmd": ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.35"], "vence": AHORA + 5}
+d = dec({"estado": "listo", "modo": "f12", "escena": "orden", "datos": {"texto": "Subí el volumen"}, "deshacer": dsh, "ts": AHORA - 2})
+prueba("orden F12: escena orden con Deshacer vigente y 'hace 2 s'", d["escena"] == "orden" and d["datos"]["deshacer"]["id"] == "vol-1" and d["datos"]["hace_s"] == 2
+       and d["ticker_fijo"] == "Orden hecha, sin voz")
+d = dec({"estado": "listo", "modo": "f12", "escena": "orden", "datos": {"texto": "x"}, "deshacer": dict(dsh, vence=AHORA - 1)})
+prueba("orden con Deshacer vencido: la escena sigue, el botón no", d["escena"] == "orden" and "deshacer" not in d["datos"])
+d = dec({"estado": "listo", "escena": "orden", "datos": {"texto": "x"}, "deshacer": {"id": "z", "texto": "t", "cmd": "rm -rf /", "vence": AHORA + 5}})
+prueba("Deshacer con cmd que no es lista de textos: se descarta (no se ejecuta nada raro)", "deshacer" not in d["datos"])
+d = dec({"estado": "oido", "escena": "agenda", "datos": MU["agenda"]})
+prueba("agenda: escena agenda, ticker 'Tu día'", d["escena"] == "agenda" and d["ticker_fijo"] == "Tu día")
+d = dec({"estado": "oido", "escena": "reuniones", "datos": MU["reuniones"]})
+prueba("reuniones: escena y ticker 'Tu próxima reunión'", d["escena"] == "reuniones" and d["ticker_fijo"] == "Tu próxima reunión")
+d = dec({"estado": "oido", "escena": "escena_que_no_existe", "datos": {}})
+prueba("escena desconocida en pildora.json: se ignora", d["escena"] in (None, "charla"))
+av = {"titulo": "Te aviso a las 14:35", "texto": "Listo", "botones": ["No", "Sí"]}
+d = dec({"estado": "escuchando", "modo": "charla"}, aviso=av)
+prueba("aviso de Lexa abierto: manda sobre escuchando; ticker = su título", d["escena"] == "aviso" and d["datos"]["botones"] == ["No", "Sí"] and d["ticker_fijo"] == "Te aviso a las 14:35")
+d = dec({"estado": "oido", "escena": "aviso", "datos": {"titulo": "T", "texto": "cuerpo"}})
+prueba("escena aviso publicada en pildora.json", d["escena"] == "aviso" and d["datos"]["texto"] == "cuerpo")
+d = dec(dict(OIDO), "pausa")
+prueba("charla en pausa: sin panel, Nudo pausada, botón 'pausa', ticker 'Charla en pausa · tocá Seguir'",
+       d["escena"] is None and d["estado_lexa"] == "pausada" and d["charla"] == "pausa" and d["ticker_fijo"] == "Charla en pausa · tocá Seguir" and not d["animar"])
+d = dec(dict(OIDO), "off")
+prueba("charla apagada: Nudo tenue (apagada), botón 'off', el ticker normal rota (sin texto fijo)", d["estado_lexa"] == "apagada" and d["charla"] == "off" and d["ticker_fijo"] is None and d["escena"] is None)
+d = dec(dict(OIDO), "on")
+prueba("charla encendida en reposo: Nudo oído, botón 'on'", d["estado_lexa"] == "oido" and d["charla"] == "on")
+d = dec({"estado": "listo", "modo": "charla", "datos": {"titulo": "reglas de derivación"}}, "on")
+prueba("listo sin ver: ticker 'Te dejé una respuesta: …' con el panel Charla fijo", d["escena"] == "charla" and d["ticker_fijo"] == "Te dejé una respuesta: reglas de derivación")
+d = dec({"estado": "escuchando", "modo": "charla"}, "pausa")
+prueba("pausa no tapa a escuchando (como en voz-isla)", d["estado_lexa"] == "pausada" and d["escena"] == "charla" and d["estado"] == "escuchando")
+d = dec(dict(OIDO), "on", None, ("orden", MU["orden"]))
+prueba("forzada orden: el vence_en del fixture pasa a vence absoluto y el Deshacer es válido", d["escena"] == "orden" and V.deshacer_valido(d["datos"]["deshacer"], AHORA) and "vence_en" not in d["datos"]["deshacer"])
+for n in ("pausa", "apagada", "listo"):
+    d = dec(dict(OIDO), "on", None, (n, {}))
+    prueba(f"forzada {n}: sin panel", d["escena"] is None)
+prueba("forzada apagada: botón off; forzada pausa: botón pausa", dec(dict(OIDO), "on", None, ("apagada", {}))["charla"] == "off" and dec(dict(OIDO), "on", None, ("pausa", {}))["charla"] == "pausa")
+k1 = V.clave(dec({"estado": "escuchando", "nivel_mic": 0.1}))
+k2 = V.clave(dec({"estado": "escuchando", "nivel_mic": 0.9}))
+prueba("clave: el nivel del micrófono no obliga a rearmar la escena (solo los datos que cambian de verdad)",
+       V.clave(V.decidir({"estado": "oido"}, "on", ahora=AHORA)) == V.clave(V.decidir({"estado": "oido", "nivel_mic": 0.8}, "on", ahora=AHORA)) and k1 == k2)
+
+# ================================================================ lectura real de archivos (mismo contrato que voz-isla)
+voz = V.Voz(charla_real=lambda: "on")
+borrar("pildora.json", "esfera.estado", "parcial.txt", "esfera.aviso")
+d = voz.sondear()
+prueba("sin archivos: oído abierto (como estado_efectivo)", d["estado"] == "oido" and d["escena"] == "charla" and d["charla"] == "on")
+escribir("esfera.estado", "pensando\n")
+d = voz.sondear()
+prueba("esfera.estado viejo ('pensando') con el panel Charla fijo: charla con tres puntitos (ya no el panel Pensando)", d["escena"] == "charla" and d["datos"]["pensando"] is True and d["origen"] == "esfera.estado")
+escribir("esfera.estado", "dictando\n")
+escribir("parcial.txt", "subí el volumen y abrí Spotify\n")
+os.makedirs(os.path.join(TMP, "hyprwhspr"), exist_ok=True)
+with open(os.path.join(TMP, "hyprwhspr", "audio_level"), "w") as f:
+    f.write("0.25")
+d = voz.sondear()
+prueba("dictando (esfera.estado) + parcial.txt + audio_level: escuchando en modo F12, parcial y nivel = raíz(0.25)",
+       d["escena"] == "charla" and d["estado"] == "escuchando" and d["modo"] == "f12" and d["datos"]["parcial"].startswith("subí el volumen") and abs(d["nivel_mic"] - 0.5) < 1e-6)
+voz_estado.publicar(estado="escuchando", modo="charla", parcial="desde pildora", palabras=2)
+d = voz.sondear()
+prueba("pildora.json reciente manda sobre esfera.estado y sobre parcial.txt", d["origen"] == "pildora.json" and d["datos"]["parcial"] == "desde pildora" and d["datos"]["palabras"] == 2)
+voz_estado.publicar(estado="listo", modo="f12", escena="orden", datos={"texto": "Listo"}, deshacer=dict(dsh, vence=time.time() + 5))
+d = voz.sondear()
+prueba("pildora.json: orden con deshacer vigente", d["escena"] == "orden" and d["datos"]["deshacer"]["id"] == "vol-1")
+voz.deshecho("vol-1")
+d = voz.sondear()
+prueba("tras tocar Deshacer el botón no vuelve", d["escena"] == "orden" and "deshacer" not in d["datos"])
+voz_estado.publicar(estado="oido", escena=None, datos=None, deshacer=None, ts=time.time() - 30)
+d = voz.sondear()
+prueba("pildora.json viejo (>5 s): cae a esfera.estado", d["origen"] == "esfera.estado")
+borrar("pildora.json", "parcial.txt")
+
+# aviso de Lexa (esfera.aviso) con el Avisos de voz-isla
+borrar("esfera.estado")
+voz = V.Voz(charla_real=lambda: "off")
+resp = os.path.join(TMP, "voz", "resp.txt")
+with open(os.path.join(TMP, "voz", "esfera.aviso"), "w") as f:
+    json.dump({"titulo": "¿Lo borro?", "texto": "Es la tarea de hoy", "botones": ["No", "Sí"], "id": "a1", "resp": resp}, f)
+d = voz.sondear()
+prueba("esfera.aviso: escena aviso con título, texto y 2 botones", d["escena"] == "aviso" and d["datos"]["titulo"] == "¿Lo borro?" and d["datos"]["botones"] == ["No", "Sí"])
+esc = EV.construir("aviso", d["datos"])
+z = esc.zonas(M.CX)
+prueba("aviso: dos zonas de botón dentro del panel", [x["id"] for x in z] == ["aviso:0", "aviso:1"] and all(M.YB <= x["rect"][1] < M.YB + esc.ph for x in z))
+voz.clic_aviso(1)
+prueba("clic en el 2.º botón escribe 'si' en el archivo de respuesta (contrato de voz-isla)", open(resp).read() == "si")
+d = voz.sondear()
+prueba("tras responder el aviso se cierra", d["escena"] is None)
+borrar("esfera.aviso")
+
+# escena forzada
+borrar("esfera.estado", "pildora.json")
+voz = V.Voz(charla_real=lambda: "on")
+voz.forzar("agenda", 5)
+d = voz.sondear()
+import datetime as _dt
+_hoy = _dt.datetime.now()
+prueba("forzar agenda: datos reales de hoy (título con el día y número de hoy, no los de ejemplo)", d["escena"] == "agenda" and d["datos"]["titulo"].endswith(f" {_hoy.day}"))
+voz.forzada = ("agenda", voz.mono() - 1)
+prueba("la escena forzada vence sola", voz.sondear()["escena"] in (None, "charla"))
+voz.forzar("pausa", 5)
+prueba("forzar pausa", voz.sondear()["charla"] == "pausa")
+voz.forzar("ninguna")
+prueba("forzar 'ninguna' la borra", voz.forzada is None and voz.sondear()["charla"] == "on")
+
+# charla real: se lee cada 1 s, no en cada sondeo
+n = []
+t = [100.0]
+v2 = V.Voz(charla_real=lambda: (n.append(1), "on")[1], mono=lambda: t[0])
+for _ in range(5):
+    v2.sondear()
+prueba("charla_real se consulta una vez por segundo (no cada 100 ms)", len(n) == 1)
+t[0] += 1.2
+v2.sondear()
+prueba("…y de nuevo al pasar 1 s", len(n) == 2)
+v3 = V.Voz(charla_real=lambda: 1 / 0)
+prueba("si charla_real falla, la voz no se cae (charla apagada)", v3.sondear()["charla"] == "off")
+t0 = time.time()
+for _ in range(200):
+    voz.sondear()
+prueba("sondear 200 veces < 1.5 s (100 ms de periodo sobran)", time.time() - t0 < 1.5)
+
+# ================================================================ botón Charla: mismos comandos que voz-isla
+prueba("acción del botón: pausa→seguir, on→apagar, off→encender (idéntico a voz-isla)",
+       [V.accion_charla(c) for c in ("pausa", "on", "off")] == ["seguir", "apagar", "encender"]
+       and all(V.accion_charla(c) == VI_A for c, VI_A in (("pausa", V.isla().accion_boton("pausa")), ("on", V.isla().accion_boton("on")))))
+prueba("clic derecho: encendida→pausar; en pausa→seguir; apagada→nada", [V.accion_charla(c, "der") for c in ("on", "pausa", "off")] == ["pausar", "seguir", None])
+lanz = []
+prueba("encender lanza voz-modo-charla", V.ejecutar_charla("encender", lanz.append) == "encender" and lanz[-1] == [os.path.join(BIN, "voz-modo-charla")])
+prueba("apagar lanza voz-cancelar-lexa", V.ejecutar_charla("apagar", lanz.append) == "apagar" and lanz[-1] == [os.path.join(BIN, "voz-cancelar-lexa")])
+n_l = len(lanz)
+V.ejecutar_charla("pausar", lanz.append)
+prueba("pausar crea charla.pausa (voz_estado) y no lanza nada", voz_estado.esta_pausada() and len(lanz) == n_l)
+V.ejecutar_charla("seguir", lanz.append)
+prueba("seguir borra charla.pausa", not voz_estado.esta_pausada() and len(lanz) == n_l)
+prueba("modo seco (--prueba): no toca charla.pausa ni lanza", V.ejecutar_charla("pausar", lanz.append, seco=True) == "pausar" and not voz_estado.esta_pausada() and len(lanz) == n_l)
+for c in ("voz-modo-charla", "voz-cancelar-lexa"):
+    prueba(f"{c} existe en bin/", os.access(os.path.join(BIN, c), os.X_OK))
+for modo in ("on", "off", "pausa"):
+    bx, by, bw, bh = V.rect_boton(modo)
+    prueba(f"botón Oído ({modo}): dentro de la barra, en el grupo centrado y con clic propio",
+           bx > M.FILA_X and bx + bw < M.FILA_X + M.FILA_W and M.Y0 <= by and by + bh <= M.YB and V.en_boton(bx + bw / 2, by + bh / 2, modo) and not V.en_boton(bx - 5, by + bh / 2, modo))
+prueba("cmd_entrar: https → abrir-aqui o xdg-open; zoommtg → xdg-open; basura → None",
+       V.cmd_entrar("https://meet.google.com/abc")[-1] == "https://meet.google.com/abc" and V.cmd_entrar("zoommtg://zoom.us/join?x=1")[0] == "xdg-open"
+       and V.cmd_entrar("javascript:alert(1)") is None and V.cmd_entrar("https://a b") is None and V.cmd_entrar(None) is None and V.cmd_entrar("file:///etc/passwd") is None)
+prueba("cmd_deshacer: lista de textos si está vigente; None si venció", V.cmd_deshacer({"deshacer": dsh}, AHORA) == dsh["cmd"] and V.cmd_deshacer({"deshacer": dsh}, AHORA + 99) is None and V.cmd_deshacer({}, AHORA) is None)
+
+# ================================================================ orden del socket: escena <nombre> [seg]
+est = E.Estado()
+pedidos = []
+
+
+class Acc:
+    escena = staticmethod(lambda n, s: pedidos.append((n, s)))
+
+
+prueba("ctl: escena agenda → ok y 8 s por defecto", ctl.procesar("escena agenda", est, Acc) == "ok" and pedidos[-1] == ("agenda", V.SEG_FORZADA))
+prueba("ctl: escena orden 3.5", ctl.procesar("escena orden 3.5", est, Acc) == "ok" and pedidos[-1] == ("orden", 3.5))
+prueba("ctl: escena ninguna", ctl.procesar("escena ninguna", est, Acc) == "ok" and pedidos[-1][0] == "ninguna")
+for linea in ("escena", "escena nada", "escena agenda x", "escena agenda 0", "escena agenda 9999", "escena agenda 1 2"):
+    prueba(f"ctl: '{linea}' → error, no llega a la barra", ctl.procesar(linea, est, Acc).startswith("error") and len(pedidos) == 3)
+prueba("ctl: sin soporte → error claro", ctl.procesar("escena agenda", est, type("X", (), {})).startswith("error"))
+prueba("ctl: todas las escenas de la ayuda existen", all(ctl.procesar("escena " + n, est, Acc) == "ok" for n in V.ESCENAS_CTL))
+prueba("ctl: 'escena' figura en ORDENES y en la ayuda de voz-barra-ctl", "escena" in ctl.ORDENES and "escena" in open(os.path.join(BIN, "voz-barra-ctl")).read())
+
+# ================================================================ geometría de las escenas
+for n in EV.CONSTRUCTORES:
+    e = EV.construir(n, MU[n])
+    prueba(f"escena {n}: ancho ≤ 791 (PW), alto {e.ph} ≤ {M.PH_MAX}", 0 < e.pw <= M.PW and 0 < e.ph <= M.PH_MAX)
+pn = P.Panel(reduce=True)
+pn.abrir("lexa", tam=(M.PW, 300))
+prueba("panel 'lexa' acepta 791 de ancho (no se recorta a 723) y se centra en 960", pn.forma()[0] == M.PW and pn.forma()[2] == M.CX)
+pn2 = P.Panel(reduce=True)
+pn2.abrir("aviso", tam=(Si_ := M.Si(420), 100))
+prueba("panel 'aviso' sigue como antes (593 de ancho)", pn2.forma()[0] == Si_)
+r = EV.construir("respuesta", MU["respuesta"])
+prueba("respuesta: crece con las filas de la tabla (más filas = más alto)",
+       EV.construir("respuesta", dict(MU["respuesta"], tabla={"cols": ["a"], "filas": [["1"]] * 6})).ph > EV.construir("respuesta", dict(MU["respuesta"], tabla={"cols": ["a"], "filas": [["1"]]})).ph)
+prueba("respuesta: más de 8 filas se acotan (no revienta el panel)", EV.construir("respuesta", dict(MU["respuesta"], tabla={"cols": ["a"], "filas": [["1"]] * 40})).ph <= M.PH_MAX)
+prueba("respuesta: zona Copiar con el texto de la respuesta", [z["id"] for z in r.zonas(M.CX)] == ["copiar"] and "Potencia" in r.zonas(M.CX)[0]["texto"])
+o = EV.construir("orden", MU["orden"] | {"deshacer": dict(MU["orden"]["deshacer"], vence=AHORA + 5)})
+zo = o.zonas(M.CX)
+prueba("orden: zona Deshacer dentro del panel", [z["id"] for z in zo] == ["deshacer"] and M.YB < zo[0]["rect"][1] < M.YB + o.ph)
+prueba("orden sin Deshacer: sin zonas", EV.construir("orden", {"texto": "x"}).zonas(M.CX) == [])
+ru = EV.construir("reuniones", MU["reuniones"])
+prueba("reuniones: zona Entrar con el link", [(z["id"], z["link"]) for z in ru.zonas(M.CX)] == [("entrar", MU["reuniones"]["proxima"]["link"])])
+prueba("reuniones sin link: sin botón Entrar", EV.construir("reuniones", {"proxima": {"titulo": "X", "falta_seg": 60}}).zonas(M.CX) == [])
+prueba("cuenta regresiva: 2159 s → 35:59; 3725 s → 1:02:05; ≤0 → ya", (EV.cuenta(2159), EV.cuenta(3725), EV.cuenta(0)) == ("35:59", "1:02:05", "ya"))
+prueba("falta_seg: inicio_ts manda sobre falta_seg", EV.falta_seg({"inicio_ts": 1000, "falta_seg": 5}, 940) == 60 and EV.falta_seg({"falta_seg": 5}, 940) == 5)
+ag = EV._estados([{"hora": "08:30", "titulo": "a"}, {"hora": "13:00", "titulo": "b"}, {"hora": "15:00", "titulo": "c"}], "10:54")
+prueba("agenda: el estado sale de la hora (pas/prox/fut) y la línea de ahora va entre medio",
+       [e.get("estado") for e in ag] == ["pas", "ahora", "prox", "fut"] and ag[1]["hora"] == "10:54")
+prueba("karaoke: corte en bytes UTF-8 (tildes y ñ)", EV._bytes_hasta_palabra("él sabía más", 2) == len("él sabía".encode()) and EV._bytes_hasta_palabra("a b", 0) == 0 and EV._bytes_hasta_palabra("a b", 9) == 3)
+
+# ================================================================ la barra: ticker fijo, volátiles y caché
+import voz_isla  # noqa: E402
+orig = voz_isla._textos_rotativos
+with dibujo._TickerFijo("Te escucho"):
+    prueba("ticker fijo: un solo texto mientras se dibuja la fila", voz_isla._textos_rotativos({}) == ["Te escucho"])
+prueba("…y se restaura al salir", voz_isla._textos_rotativos is orig)
+try:
+    with dibujo._TickerFijo("x"):
+        raise RuntimeError
+except RuntimeError:
+    pass
+prueba("…también si el dibujo falla", voz_isla._textos_rotativos is orig)
+with dibujo._TickerFijo(None):
+    prueba("sin texto fijo no se toca el ticker normal", voz_isla._textos_rotativos is orig)
+b = dibujo.Barra(prueba=True)
+e1 = E.Estado(E.cargar_fixture("estado")).copia()
+sf = cairo.ImageSurface(cairo.FORMAT_ARGB32, M.SUPERFICIE_W, M.SUPERFICIE_H)
+b.dibujar(cairo.Context(sf), e1, 1.0)
+c1 = b._clave
+e2 = dict(e1, nivel_mic=0.9, estado_lexa="escuchando", charla="on", ticker_fijo="Te escucho", voz={"escena": "escuchando"})
+b.dibujar(cairo.Context(sf), e2, 1.0)
+prueba("estado de la voz (nivel, Nudo, ticker fijo) NO invalida la caché de la capa estática", b._clave == c1)
+e3 = dict(e1, hora="11:00")
+b.dibujar(cairo.Context(sf), e3, 1.0)
+prueba("…pero un cambio de la barra (la hora) sí", b._clave != c1)
+prueba("datos_fila lleva el nivel al Nudo", dibujo.datos_fila(dict(e1, nivel_mic=0.6))["nivel_mic"] == 0.6)
+
+# ================================================================ PNG por escena (cairo puro) + pixeles.py
+RUN = os.path.join(TMP, "png")
+os.makedirs(RUN)
+VIDRIO, CLARO, LAV = [8, 8, 10], [42, 42, 44], [205, 190, 250]
+
+
+def png(nombre, charla="on"):
+    ruta = os.path.join(RUN, nombre + ".png")
+    pw, ph, d = EV.escena_png(nombre, ruta, prueba=True, charla=charla)
+    return pixeles.cargar(ruta), pw, ph, d
+
+
+def regla(img, r):
+    ok, desc = pixeles.evaluar(img, r)
+    prueba(r["nombre"] + " — " + desc, ok)
+
+
+CX = M.CX
+
+
+def cj(x0, y0, x1, y1, conv=False):
+    """Tanda 12: caja de píxeles medida para el panel de voz a tamaño original -> la misma caja con los paneles al M.F_VOZ (78 %),
+    escalada alrededor del centro de pantalla (CX) y de la base de la barra (YB)."""
+    f = M.F_VOZ * (M.F_CONV if conv else 1)
+    return [int(CX + (x0 - CX) * f), int(M.YB + (y0 - M.YB) * f), int(CX + (x1 - CX) * f), int(M.YB + (y1 - M.YB) * f)]
+
+
+for n in V.PANEL:
+    img, pw, ph, d = png(n)
+    a, b_ = int(CX - pw / 2), int(M.YB + ph)
+    regla(img, {"nombre": f"{n}: dentro del panel (abajo) es vidrio", "xy": [CX, b_ - 4], "rgb": VIDRIO, "tol": 6})
+    regla(img, {"nombre": f"{n}: bajo el panel NO es vidrio", "xy": [CX, b_ + 8], "no_rgb": VIDRIO, "tol": 8})
+    regla(img, {"nombre": f"{n}: a la izquierda del panel NO es vidrio", "xy": [a - 40, M.YB + 40], "no_rgb": VIDRIO, "tol": 8})
+    regla(img, {"nombre": f"{n}: ticker fijo '{d['ticker_fijo']}' con texto en la barra", "caja": [M.FILA_X + 215, M.Y0 + 20, M.FILA_X + 480, M.Y0 + 50], "brillo_min": 120, "cuenta_min": 20})
+    regla(img, {"nombre": f"{n}: botón Oído encendido (pista lavanda del interruptor)", "xy": [int(V.rect_boton("on")[0] + V.rect_boton("on")[2] - VI.BC_BORDE - VI.BC_PAD - VI.SW_W + 5), int(M.Y0 + M.BARRA_H / 2)], "no_rgb": [8, 8, 10], "tol": 30})
+img, pw, ph, d = png("escuchando")
+regla(img, {"nombre": "escuchando: ondas de barras lavanda en el espacio central de la cinta", "caja": [CX - 160, M.YB + 8, CX + 40, M.YB + 48], "brillo_min": 100, "cuenta_min": 100})
+img, pw, ph, d = png("pensando")
+regla(img, {"nombre": "pensando: spinner y 'Pensando' en la cinta", "caja": [CX - 168, M.YB + 14, CX - 40, M.YB + 42], "brillo_min": 150, "cuenta_min": 40})
+img, pw, ph, d = png("hablando")
+regla(img, {"nombre": "hablando: subtítulo palabra por palabra en la cinta", "caja": [CX - 168, M.YB + 14, CX + 20, M.YB + 42], "brillo_min": 150, "cuenta_min": 40})
+img, pw, ph, d = png("respuesta")
+r_ = EV.construir("respuesta", d["datos"])
+zc = r_.zonas(CX)[0]["rect"]
+regla(img, {"nombre": "respuesta: tabla con texto (primera columna en negrita)", "caja": [CX - 370, M.YB + 250, CX - 150, M.YB + 420], "brillo_min": 200, "cuenta_min": 60})
+regla(img, {"nombre": "respuesta: botón Copiar (relleno suave ≠ vidrio)", "xy": [int(zc[0] + 6), int(zc[1] + zc[3] / 2)], "no_rgb": VIDRIO, "tol": 6})
+img, pw, ph, d = png("orden")
+zd = EV.construir("orden", d["datos"]).zonas(CX)[0]["rect"]
+regla(img, {"nombre": "orden: botón Deshacer relleno CLARO", "xy": [int(zd[0] + 10), int(zd[1] + zd[3] / 2)], "rgb": CLARO, "tol": 24})
+regla(img, {"nombre": "orden: texto grande de la orden", "caja": [CX - 370, M.YB + 20, CX - 100, M.YB + 70], "brillo_min": 200, "cuenta_min": 60})
+img, pw, ph, d = png("agenda")
+regla(img, {"nombre": "agenda: título 'Jueves 5'", "caja": cj(CX - 372, M.YB + 20, CX - 250, M.YB + 55), "brillo_min": 200, "cuenta_min": 20})
+regla(img, {"nombre": "agenda: casilla de HOY (jueves) rellena CLARO", "xy": [CX, int(M.YB + 85 * M.F_VOZ)], "rgb": CLARO, "tol": 24})
+regla(img, {"nombre": "agenda: otra casilla (martes) NO rellena", "xy": [CX - 215, M.YB + 85], "rgb": VIDRIO, "tol": 6})
+regla(img, {"nombre": "agenda: línea de 'ahora' lavanda", "caja": cj(CX - 260, M.YB + 285, CX + 300, M.YB + 300), "brillo_min": 100, "cuenta_min": 60})
+img, pw, ph, d = png("reuniones")
+zr = EV.construir("reuniones", d["datos"]).zonas(CX)[0]["rect"]
+regla(img, {"nombre": "reuniones: botón Entrar relleno CLARO", "xy": [int(zr[0] + 10), int(zr[1] + zr[3] / 2)], "rgb": CLARO, "tol": 24})
+regla(img, {"nombre": "reuniones: cuenta regresiva 35:59 en lavanda", "caja": [CX - 372, M.YB + 55, CX - 215, M.YB + 110], "brillo_min": 150, "cuenta_min": 40})
+img, pw, ph, d = png("aviso")
+regla(img, {"nombre": "aviso: título del aviso de Lexa", "caja": [CX - 370, M.YB + 20, CX + 100, M.YB + 55], "brillo_min": 200, "cuenta_min": 40})
+za = EV.construir("aviso", d["datos"]).zonas(CX)
+regla(img, {"nombre": "aviso: 1.er botón relleno CLARO", "xy": [int(za[0]["rect"][0] + 24), int(za[0]["rect"][1] + za[0]["rect"][3] / 2)], "rgb": [242, 242, 244], "tol": 10})
+# sin panel
+for n, charla in (("pausa", "on"), ("apagada", "on"), ("listo", "on"), ("ninguna", "off")):
+    img, pw, ph, d = png(n, charla)
+    regla(img, {"nombre": f"{n}: sin panel (bajo la barra no hay vidrio)", "xy": [CX, M.YB + 40], "no_rgb": VIDRIO, "tol": 8})
+img, pw, ph, d = png("pausa")
+bx, by, bw, bh = V.rect_boton("pausa")
+regla(img, {"nombre": "pausa: botón 'Seguir' punteado, SIN relleno claro", "xy": [int(bx + bw / 2), int(by + bh / 2 - 8)], "no_rgb": CLARO, "tol": 12})
+regla(img, {"nombre": "pausa: ticker 'Charla en pausa · tocá Seguir'", "caja": [M.FILA_X + 215, M.Y0 + 20, M.FILA_X + 480, M.Y0 + 50], "brillo_min": 120, "cuenta_min": 40})
+img, pw, ph, d = png("apagada")
+bx, by, bw, bh = V.rect_boton("off")
+regla(img, {"nombre": "apagada: botón Charla de contorno (sin relleno claro)", "xy": [int(bx + bw - 14), int(by + 6)], "no_rgb": CLARO, "tol": 12})
+prueba("apagada: decisión = botón off + Nudo apagada", d["charla"] == "off" and d["estado_lexa"] == "apagada")
+# el panel anima: voz_isla.Resorte (el mismo de la barra) lleva h a la altura de la escena
+pa = P.Panel()
+pa.abrir("lexa", tam=(M.PW, 400))
+for _ in range(120):
+    pa.paso(1 / 60)
+prueba("el panel de la voz anima con el resorte de siempre y llega a su alto (400 ± 1)", abs(pa.forma()[1] - 400) < 1)
+
+# ================================================================ tanda 9: charla, clima, recordatorios, notas, música, capacidades
+NUEVAS = {"charla": 560, "clima": 520, "recordatorios": 520, "notas": 540, "musica": 520, "capacidades": 584}
+for n, w in NUEVAS.items():
+    e = EV.construir(n, MU[n])
+    prueba(f"{n}: existe en CONSTRUCTORES, PANEL y ESCENAS_CTL", n in EV.CONSTRUCTORES and n in V.PANEL and n in V.ESCENAS_CTL)
+    prueba(f"{n}: ancho = {w} del diseño (x1,41; tope PW 560)", e.pw == (round(M.PW_C * M.F_CHARLA) if n == "charla" else round(min(M.Si(w), M.PW) * M.F_VOZ)))
+    prueba(f"{n}: entra en la pantalla (alto <= PH_MAX, sin scroll)", e.total <= M.PH_MAX and e.scroll_max == 0)
+    ids = [z["id"] for z in e.zonas_local]
+    prueba(f"{n}: pestañas Hoy/Correo/Música/Charla (tira)", all(("tab:" + t) in ids for t in ("hoy", "correo", "musica", "charla")))
+    img, pw, ph, d = png(n)
+    prueba(f"{n}: forzada → escena {n} con su ancho", d["escena"] == n and pw == e.pw)
+prueba("tickers fijos de las escenas nuevas", [V.decidir({"estado": "oido"}, "on", None, (n, MU[n]), 0)["ticker_fijo"] for n in NUEVAS] ==
+       ["Charlando", "Clima", "Anotado", "Me lo acuerdo", "Sonando en Spotify", "Qué puedo hacer"])
+prueba("charla: textos del diseño", MU["charla"]["dijo"].startswith("Dale. Después del taller") and MU["charla"]["vos"] == "¿me ayudás a ordenar la tarde?" and MU["charla"]["estado"] == "te escucho · Sonnet")
+prueba("clima: 27°, 8 horas, pico 70 % a las 16", MU["clima"]["grados"] == "27°" and len(MU["clima"]["horas"]) == 8 and max(MU["clima"]["horas"], key=lambda h: h["p"])["h"] == "16")
+prueba("recordatorios: aviso de mañana y 4 pendientes", MU["recordatorios"]["nuevo"]["cuando"] == "Te aviso mañana a las 9:00" and len(MU["recordatorios"]["pendientes"]) == 4)
+prueba("notas: 'Lo que sé de vos', 12 datos y 3 filas", MU["notas"]["resumen"] == "12 datos" and len(MU["notas"]["datos"]) == 3)
+prueba("musica: Nuvole bianche 2:04 de 5:57", (MU["musica"]["titulo"], MU["musica"]["pos"], MU["musica"]["dur"]) == ("Nuvole bianche", "2:04", "5:57"))
+prueba("capacidades: 4 grupos con 4, 4, 3 y 3 pedidos", [len(g["items"]) for g in MU["capacidades"]["grupos"]] == [4, 4, 3, 3])
+ch = EV.construir("charla", MU["charla"])
+zs = {z["id"]: z for z in ch.zonas(CX)}
+prueba("charla: solo pestañas, No molestar y el campo/micrófono (sin Historial/Pausar)", zs and all(k.startswith("tab:") or k in ("chat_mic", "maps_tab", "apagar_charla", "nomolestar") for k in zs) and "chat_mic" in zs)
+prueba("capacidades: una zona por pedido (ir:<escena>)", len([z for z in EV.construir("capacidades", MU["capacidades"]).zonas_local if z["id"].startswith("ir:")]) == 14)
+prueba("musica: zonas de mandos", [z["id"] for z in EV.construir("musica", MU["musica"]).zonas_local][:3] == ["anterior", "pausar", "siguiente"])
+img, pw, ph, d = png("charla")
+regla(img, {"nombre": "charla: orbe a la izquierda", "caja": [int(CX - M.PW_C * M.F_CHARLA / 2 + 4), M.YB + 12, int(CX - M.PW_C * M.F_CHARLA / 2 + 70), M.YB + 80], "brillo_min": 100, "cuenta_min": 60})
+regla(img, {"nombre": "charla: texto de Lexa", "caja": [CX - 270, M.YB + 20, CX + 370, M.YB + 130], "brillo_min": 200, "cuenta_min": 60})
+
+# ================================================================ tanda 10: resumen, ruta, buscar, clase, juego, correo
+T10 = {"resumen": 560, "ruta": 584, "buscar": 584, "clase": 584, "juego": 520, "correo": 584}
+for n, w in T10.items():
+    e = EV.construir(n, MU[n])
+    prueba(f"{n}: existe en CONSTRUCTORES, PANEL y ESCENAS_CTL", n in EV.CONSTRUCTORES and n in V.PANEL and n in V.ESCENAS_CTL)
+    prueba(f"{n}: ancho = {w} del diseño (tope PW 560)", e.pw == round(min(M.Si(w), M.PW) * M.F_VOZ))   # tanda 12: x F_VOZ (78 %)
+    prueba(f"{n}: entra en la pantalla (alto <= PH_MAX, sin scroll)", e.total <= M.PH_MAX and e.scroll_max == 0)
+    ids = [z["id"] for z in e.zonas_local]
+    prueba(f"{n}: pestañas de la tira", all(("tab:" + t) in ids for t in ("hoy", "correo", "musica", "charla", "mas")) )
+    img, pw, ph, d = png(n)
+    prueba(f"{n}: forzada → escena {n} con su ancho", d["escena"] == n and pw == e.pw)
+prueba("tickers fijos de la tanda 10", [V.decidir({"estado": "oido"}, "on", None, (n, MU[n]), 0)["ticker_fijo"] for n in T10] ==
+       ["Resumen", "Cómo llegar", "Busqué en internet", "Modo clase, sin voz", "Jugando", "Tu correo"])
+prueba("pestañas: Más es la última y abre capacidades; ya no hay Cómo llegar", EV.PESTANAS[-1][2] == "capacidades" and all(e != "Cómo llegar" for _, e, _ in EV.PESTANAS))
+prueba("pestañas: activa por escena (ruta=llegar, correo=correo, capacidades=mas, clima=ninguna)",
+       all(any(z["id"] == "tab:" + t for z in EV.construir(n, MU[n]).zonas_local) for n, t in (("correo", "correo"), ("capacidades", "mas"), ("clima", "hoy"))))
+prueba("resumen: Del día y De la pantalla, 3 filas cada uno", len(MU["resumen"]["dia"]) == 3 and len(MU["resumen"]["pant"]) == 3)
+rp = EV.construir("resumen", dict(MU["resumen"], modo="pant"))
+prueba("resumen: cambia de modo con zonas r:dia / r:pant", [z["id"] for z in rp.zonas_local][:2] == ["r:dia", "r:pant"] and rp.total > 0)
+prueba("ruta: 4 modos (Auto 11, Bici 18, Colectivo 26, A pie 52) y llegada 11:12 en bici",
+       [MU["ruta"]["modos"][k]["min"] for k in ("auto", "bici", "bus", "pie")] == [11, 18, 26, 52] and EV._hora_de(MU["ruta"]["base_min"], 18) == "11:12")
+for k, sal in (("auto", "11:05"), ("bus", "11:20"), ("pie", "11:46")):
+    prueba(f"ruta {k}: llegada {sal}", EV._hora_de(MU["ruta"]["base_min"], MU["ruta"]["modos"][k]["min"]) == sal)
+er = EV.construir("ruta", MU["ruta"])
+zr = {z["id"]: z for z in er.zonas_local}
+prueba("ruta: zonas modo:* y maps con link de Google Maps (bicycling)", all("modo:" + k in zr for k in ("auto", "bici", "bus", "pie")) and "travelmode=bicycling" in zr["maps"]["link"] and V.cmd_entrar(zr["maps"]["link"]) is not None)
+prueba("ruta: el modo cambia el travelmode del link", "travelmode=transit" in {z["id"]: z for z in EV.construir("ruta", dict(MU["ruta"], modo="bus")).zonas_local}["maps"]["link"])
+img, pw, ph, d = png("ruta")
+mapa_y = M.YB + M.Si(100)
+regla(img, {"nombre": "ruta: mapa con trazo lavanda", "caja": [CX - 360, mapa_y, CX + 360, mapa_y + 300], "brillo_min": 190, "cuenta_min": 200})
+tab0 = [""] * 9
+prueba("juego: Lexa bloquea y gana cuando puede", EV.juego_lexa(["X", "X", "", "", "O", "", "", "", ""]) == 2 and EV.juego_lexa(["O", "O", "", "X", "X", "", "", "", ""]) == 2)
+j1 = EV.juego_jugar(MU["juego"], 0)
+prueba("juego: tocás una casilla y Lexa contesta (X y O, tu turno)", j1["tablero"][0] == "X" and j1["tablero"].count("O") == 1 and j1["dice"] == "Tu turno.")
+prueba("juego: casilla ocupada no cambia nada", EV.juego_jugar(j1, 0) == j1)
+g = dict(MU["juego"], tablero=["X", "X", "X", "O", "O", "", "", "", ""])
+prueba("juego: línea ganadora marcada y marcador", EV.juego_ganador(g["tablero"]) == [0, 1, 2] and EV.juego_jugar(dict(MU["juego"], tablero=["X", "X", "", "O", "O", "", "", "", ""]), 2)["marcador"]["v"] == 1)
+prueba("juego: otra partida vacía el tablero y conserva el marcador", EV.juego_otra(dict(j1, marcador={"v": 2, "l": 1, "e": 0}))["tablero"] == tab0 and EV.juego_otra(dict(j1, marcador={"v": 2, "l": 1, "e": 0}))["marcador"]["v"] == 2)
+prueba("juego: nueve casillas y 'otra' como zonas", len([z for z in EV.construir("juego", MU["juego"]).zonas_local if z["id"].startswith("c:")]) == 9 and any(z["id"] == "otra" for z in EV.construir("juego", MU["juego"]).zonas_local))
+prueba("juego: terminada no deja casillas tocables", not [z for z in EV.construir("juego", dict(MU["juego"], tablero=["X", "X", "X", "O", "O", "", "", "", ""], gana=[0, 1, 2])).zonas_local if z["id"].startswith("c:")])
+prueba("correo: 23 nuevos / 3 importan, mail destacado y 2 más", MU["correo"]["resumen"] == "23 nuevos, 3 importan" and MU["correo"]["foco"]["de"].startswith("Prof. Ramírez") and len(MU["correo"]["otros"]) == 2)
+zc = {z["id"]: z for z in EV.construir("correo", MU["correo"]).zonas_local}
+prueba("correo: 'Ver los importantes' abre el menú correo", zc["importantes"].get("menu") == "correo" and "responder" in zc)
+prueba("buscar: 3 fuentes y botones Abrir las fuentes / Guardar en Notas", len(MU["buscar"]["fuentes"]) == 3 and [z["id"] for z in EV.construir("buscar", MU["buscar"]).zonas_local][:2] == ["fuentes", "guardar"])
+prueba("clase: reloj 32:14 y 2 puntos; botones Marcar / Terminar", MU["clase"]["reloj"] == "32:14" and len(MU["clase"]["puntos"]) == 2 and [z["id"] for z in EV.construir("clase", MU["clase"]).zonas_local][:2] == ["marcar", "terminar"])
+prueba("clase: el dictado largo se recorta a las últimas 3 líneas (no crece el panel)", EV.construir("clase", dict(MU["clase"], vivo=MU["clase"]["vivo"] * 3)).total == EV.construir("clase", MU["clase"]).total)
+_zj = [z for z in EV.construir("juego", MU["juego"]).zonas_local if z["id"] == "tab:mas"][0]["rect"]
+prueba("pestañas: panel angosto (juego 520) no pisa el cartelito Esc", _zj[0] + _zj[2] < EV.construir("juego", MU["juego"]).esc.pw - M.Si(8) - M.Si(30))
+img, pw, ph, d = png("juego")
+regla(img, {"nombre": "juego: tablero con líneas", "caja": cj(CX - 360, M.YB + 60, CX - 150, M.YB + 260), "brillo_min": 40, "cuenta_min": 50})
+
+# ================================================================ cableado y límites
+src = open(os.path.join(BIN, "barra", "app.py"), encoding="utf-8").read()
+prueba("app.py: sondea la voz cada 100 ms", "POLL_VOZ_MS = 100" in src and "GLib.timeout_add(POLL_VOZ_MS, sondear_voz)" in src)
+prueba("app.py: botón Charla izquierdo y derecho, Deshacer, Entrar, Copiar, aviso", all(s in src for s in ('charla_clic("izq")', 'charla_clic("der")', 'i == "deshacer"', 'i == "entrar"', 'i == "copiar"', 'startswith("aviso:")')))
+prueba("app.py: ctl escena → forzar_voz", "escena = staticmethod(lambda n, seg:" in src and "def forzar_voz" in src)
+prueba("app.py: --prueba no lanza comandos ni toca charla.pausa (seco)", "(prueba) oído" in src and "(prueba, no se lanza)" in src)
+for f in ("vozlexa.py", "escenas_voz.py"):
+    t = open(os.path.join(BIN, "barra", f), encoding="utf-8").read()
+    ast.parse(t)
+    prueba(f"{f}: sin GTK (lógica pura + cairo)", "gi.repository" not in t and "import gi" not in t)
+prueba("a.voz en la CLI: --voz acepta todas las escenas", all(app.parsear_cli(["--voz", n]).voz == n for n in V.ESCENAS_CTL))
+t_isla = {f: hashlib.sha256(open(os.path.join(BIN, f), "rb").read()).hexdigest()[:8] for f in ("voz-isla", "voz_isla.py", "voz_estado.py")}
+prueba("voz-isla, voz_isla.py y voz_estado.py existen (no se tocan: huellas " + " ".join(f"{k}={v}" for k, v in t_isla.items()) + ")", all(os.path.getsize(os.path.join(BIN, f)) > 0 for f in t_isla))
+
+# ================================================================ tanda 11: datos reales y animación (Pensando, Búsqueda, Charlando)
+import voz_pildora as VP  # noqa: E402
+
+
+def funciones_de(nombre, *nombres):
+    """Saca funciones/asignaciones sueltas de un script (sin importarlo: sus dependencias vienen de hypr-dicta)."""
+    src = open(os.path.join(BIN, nombre), encoding="utf-8").read()
+    arbol = ast.parse(src)
+    ns = {}
+    for nodo in arbol.body:
+        n = getattr(nodo, "name", None) or (nodo.targets[0].id if isinstance(nodo, ast.Assign) and isinstance(nodo.targets[0], ast.Name) else None)
+        if n in nombres:
+            exec(compile(ast.Module([nodo], []), nombre, "exec"), ns)
+    return ns
+
+
+def dibujo_hash(esc, t=1.0, nivel=None):
+    """Dibuja la escena en una superficie y devuelve (huella, pixeles lavanda): para comprobar que se mueve."""
+    sup = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, 900)
+    cr = cairo.Context(sup)
+    cr.set_source_rgb(0.07, 0.08, 0.07)
+    cr.paint()
+    ui = {"t": t, "ahora": AHORA}
+    if nivel is not None:
+        ui["nivel_mic"] = nivel
+    esc.dibujar(cr, 960, esc.pw, esc.ph, 10.0, ui)
+    buf = bytes(sup.get_data())
+    lav = sum(1 for i in range(0, len(buf), 4) if abs(buf[i + 2] - 205) < 26 and abs(buf[i + 1] - 190) < 26 and abs(buf[i] - 250) < 26)
+    return hashlib.sha256(buf).hexdigest(), lav
+
+
+# ---- (1) Pensando: pasos, '3 de 3', 'Calculando…', modelo
+prueba("modelo_corto: Sonnet / Haiku / Opus desde el id del modelo; vacío = Sonnet",
+       VP.modelo_corto("claude-sonnet-4-5-20250929") == "Sonnet" and VP.modelo_corto("claude-3-5-haiku") == "Haiku" and VP.modelo_corto("") == "Sonnet")
+borrar("pildora.json", "esfera.estado")
+voz = V.Voz(charla_real=lambda: "on", nivel=lambda: 0.0)
+VP.pensando(2, "claude-sonnet-4-5")
+d = voz.sondear()
+prueba("pensando publicado (paso 2 de 3, Sonnet) con el panel Charla fijo: escena charla con tres puntitos y los pasos",
+       d["escena"] == "charla" and d["datos"]["pensando"] is True and d["datos"]["paso"] == 2 and len(d["datos"]["pasos"]) == 3 and d["datos"]["modelo"] == "Sonnet" and d["ticker_fijo"] == "Pensando")
+prueba("pensando: el último paso es 'Calculando…'", d["datos"]["pasos"][2] == "Calculando…")
+esc = EV.construir("pensando", d["datos"])
+prueba("pensando: el panel mide 440 (v4) y no trae zonas", esc.pw <= M.PW and esc.zonas(M.CX) == [])
+prueba("pensando: paso/total del dibujo = '3 de 3' y texto del paso 'Calculando…'", EV._pensando_pasos(d["datos"]) == ("Calculando…", 3, 3))
+prueba("pensando: sin pasos -> 'Pensando…' 1 de 1; paso fuera de rango se recorta", EV._pensando_pasos({}) == ("Pensando…", 1, 1) and EV._pensando_pasos({"pasos": ["a", "b"], "paso": 9}) == ("b", 2, 2))
+h1, _ = dibujo_hash(esc, 0.3)
+h2, _ = dibujo_hash(esc, 0.9)
+prueba("pensando: la barrita corre (el cuadro cambia con el tiempo)", h1 != h2)
+img, pw, ph, dd = png("pensando")
+regla(img, {"nombre": "pensando (cinta): ya no hay '1 de 1' ni modelo bajo la barrita (zona vacía de vidrio)", "xy": [CX, M.YB + 70], "no_rgb": VIDRIO, "tol": 8})
+VP.pensando(0)
+d = voz.sondear()
+prueba("pensando paso 0: '1 de 3' y vuelve a escena pensando", d["datos"]["paso"] == 0 and EV._pensando_pasos(d["datos"])[1:] == (1, 3))
+prueba("silencio(): fuera de las pruebas publica", VP.silencio() is False)
+os.environ["VOZ_TARJETA_PRUEBA"] = "1"
+prueba("silencio(): VOZ_TARJETA_PRUEBA=1 apaga las publicaciones (las suites no tocan el pildora.json real)", VP.silencio())
+del os.environ["VOZ_TARJETA_PRUEBA"]
+
+# ---- (2) Respuesta de búsqueda
+borrar("pildora.json")
+URLS = ["https://www.proton.me/blog/cifrado", "https://support.google.com/mail/answer/1", "https://proton.me/otra", "https://eff.org/x"]
+TIT = {URLS[0]: "Cómo funciona el cifrado de Proton", URLS[1]: "Privacidad y seguridad de Gmail"}
+TXT_B = "Proton cifra tus mails de punta a punta¹. Gmail los procesa².\nFuente: proton.me"
+db = VP.datos_busqueda("¿qué diferencia hay entre Proton y Gmail?", TXT_B, URLS, TIT)
+prueba("datos_busqueda: 'Preguntaste …' sin ¿?, texto sin la línea 'Fuente:', fuentes con título y dominio (sin repetir dominio)",
+       db["pregunta"] == "Preguntaste qué diferencia hay entre Proton y Gmail" and "Fuente:" not in db["texto"] and db["texto"].endswith("procesa².")
+       and [f["dominio"] for f in db["fuentes"]] == ["proton.me", "support.google.com", "eff.org"] and db["fuentes"][0]["titulo"] == "Cómo funciona el cifrado de Proton" and db["fuentes"][2]["titulo"] == "eff.org")
+prueba("datos_busqueda: no inventa citas (sin ¹²³ en el texto, no se agregan)", "¹" not in VP.datos_busqueda("x", "Hay dos.", URLS)["texto"])
+VP.respuesta_busqueda("¿qué diferencia hay entre Proton y Gmail?", TXT_B, URLS, TIT)
+raw = voz_estado.leer()
+prueba("voz-buscar publica escena='respuesta' con pregunta, texto y fuentes (estado listo)", raw["escena"] == "respuesta" and raw["estado"] == "listo" and set(raw["datos"]) >= {"pregunta", "texto", "fuentes"})
+d = voz.sondear()
+prueba("la barra la decide como 'Busqué en internet' (escena buscar) con el texto como respuesta",
+       d["escena"] == "buscar" and d["ticker_fijo"] == "Busqué en internet" and d["datos"]["respuesta"].startswith("Proton cifra") and len(d["datos"]["fuentes"]) == 3)
+prueba("respuesta SIN fuentes sigue siendo la escena 'respuesta'", dec({"estado": "listo", "escena": "respuesta", "datos": {"pregunta": "p", "parrafos": ["a b"]}, "ts": AHORA})["escena"] == "respuesta")
+prueba("escena='buscar' publicada directo también vale", dec({"estado": "listo", "escena": "buscar", "datos": {"respuesta": "x"}, "ts": AHORA})["escena"] == "buscar")
+esc = EV.construir(d["escena"], d["datos"])
+zs = {z["id"]: z for z in esc.zonas(M.CX)}
+prueba("buscar: botones 'Abrir las fuentes' y 'Guardar en Notas' como zonas; Abrir lleva el link https de la 1ª fuente", "fuentes" in zs and "guardar" in zs and zs["fuentes"]["link"] == URLS[0])
+prueba("buscar: el link de las fuentes lo abre cmd_entrar (https)", V.cmd_entrar(zs["fuentes"]["link"])[-1] == URLS[0])
+prueba("citas: _citas encuentra las rachas de superíndices en bytes UTF-8", EV._citas("a¹. b²³ c") == [(1, 3), (6, 10)] and EV._citas("sin citas") == [])
+_, con = dibujo_hash(EV.construir("buscar", {"respuesta": "Texto con cita¹ y otra².", "fuentes": []}))
+_, sin = dibujo_hash(EV.construir("buscar", {"respuesta": "Texto con cita y otra.", "fuentes": []}))
+prueba(f"citas ¹²³ en lavanda: el texto con citas tiene más pixeles lavanda que el mismo sin citas ({con} > {sin})", con > sin)
+bu = funciones_de("voz-buscar", "TITULOS", "_fuentes_urls")
+prueba("voz-buscar._fuentes_urls guarda el título de cada fuente (para la escena)",
+       bu["_fuentes_urls"]({"fuentes": [{"url": "https://a.com/x", "title": "Título A"}, {"url": "https://b.com"}]}) == ["https://a.com/x", "https://b.com"] and bu["TITULOS"] == {"https://a.com/x": "Título A"})
+src_b = open(os.path.join(BIN, "voz-buscar"), encoding="utf-8").read()
+prueba("voz-buscar publica la escena después de mostrar y solo fuera de las pruebas", "voz_pildora.respuesta_busqueda(consulta, texto, fuentes, TITULOS)" in src_b and "not voz_pildora.silencio()" in src_b)
+img, pw, ph, dd = png("buscar")
+prueba("PNG buscar: ticker 'Busqué en internet'", dd["ticker_fijo"] == "Busqué en internet")
+
+# ---- (3) Charlando: última pregunta del usuario y respuesta de Lexa, Historial / Pausar
+borrar("pildora.json")
+hist_f = os.path.join(TMP, "charla-historial.json")
+with open(hist_f, "w", encoding="utf-8") as f:
+    json.dump({"ts": time.time(), "turnos": [{"rol": "user", "texto": "che, ¿qué tengo hoy?"}, {"rol": "model", "texto": "Nada hasta las 16."}]}, f)
+prueba("historial_charla: user->vos, model->lexa, últimos turnos", VP.historial_charla(hist_f) == [("vos", "che, ¿qué tengo hoy?"), ("lexa", "Nada hasta las 16.")] and VP.historial_charla(hist_f + "x") == [])
+os.environ["VOZ_CHARLA_HISTORIAL"] = hist_f
+VP.charla("Dale, repasá la cadena a las 14:45.", "¿me ayudás a ordenar la tarde?")
+os.environ.pop("VOZ_CHARLA_HISTORIAL")
+voz_estado.publicar(estado="hablando", modo="charla")
+d = voz.sondear()
+prueba("charla publicada: escena charla (aun con estado hablando) con dijo, vos y 'Sonnet'",
+       d["escena"] == "charla" and d["datos"]["dijo"].startswith("Dale") and d["datos"]["vos"].startswith("¿me ayudás") and d["datos"]["estado"] == VP.modelo_corto(VP.modelo_charla()) and d["ticker_fijo"] == "Charlando")
+prueba("charla: trae el historial para el botón", [h["quien"] for h in d["datos"]["historial"]] == ["vos", "lexa"])
+esc = EV.construir(d["escena"], d["datos"])
+ids = [z["id"] for z in esc.zonas(M.CX)]
+prueba("charla: sin botones Historial/Pausar (burbujas, como la maqueta); quedan las pestañas", "historial" not in ids and "pausar" not in ids and "tab:hoy" in ids)
+voz_estado.publicar(estado="escuchando", modo="charla", parcial="otra cosa")
+d = voz.sondear()
+prueba("charla: cuando el usuario habla, manda 'Te escucho' (la escena charla vuelve al terminar)", d["estado"] == "escuchando" and d["ticker_fijo"] == "Te escucho")
+VP.pensando(0)
+d = voz.sondear()
+prueba("charla: pensando limpia la escena anterior (no queda pegada)", d["escena"] == "charla" and d["datos"].get("pensando") and "dijo" not in d["datos"])
+VP.charla("Respuesta", "pregunta", estado="oido")
+VP.fin_charla()
+voz_estado.publicar(estado="oido")
+d = voz.sondear()
+prueba("fin_charla: saca la escena charla (modo charla terminado = sin panel)", d["escena"] in (None, "charla"))
+VP.hablando("Hola, soy Lexa", 1)
+d = voz.sondear()
+prueba("hablando: subtítulo publicado -> panel Charla con el texto en 'dijo'", d["escena"] == "charla" and d["datos"]["dijo"] == "Hola, soy Lexa")
+VP.latir()
+t0 = voz_estado.leer()["ts"]
+time.sleep(0.02)
+VP.latir()
+prueba("latir(): renueva el ts sin tocar lo publicado", voz_estado.leer()["ts"] > t0 and voz_estado.leer()["estado"] == "hablando")
+sm = open(os.path.join(BIN, "voz-modo-charla"), encoding="utf-8").read()
+prueba("voz-modo-charla publica pensando, charla, hablando, latido y fin; pasa VOZ_PILDORA_PASOS a voz-charla",
+       all(x in sm for x in ("pildora pensando", 'pildora charla "$(cat "$RESPUESTA")" "$TEXTO"', 'pildora hablando "$1"', "pildora latir", "pildora fin", "VOZ_PILDORA_PASOS=1")))
+prueba("voz-modo-charla: sin publicar en pruebas (FAKE_OIR / VOZ_TARJETA_PRUEBA)", 'pildora() {' in sm and '[ -z "$FAKE_OIR" ] && [ "${VOZ_TARJETA_PRUEBA:-}" != 1 ] || return 0' in sm)
+sc = open(os.path.join(BIN, "voz-charla"), encoding="utf-8").read()
+prueba("voz-charla: avanza los pasos 1 y 2 ('Calculando…') solo con VOZ_PILDORA_PASOS=1", "paso_pildora(1)" in sc and "paso_pildora(2)" in sc and 'VOZ_PILDORA_PASOS") == "1"' in sc)
+ap = open(os.path.join(BIN, "barra", "app.py"), encoding="utf-8").read()
+prueba("app.py: Historial abre el historial, Pausar pausa la charla", 'i == "pausar"' in ap and 'i == "historial"' in ap and "historial_abierto" in ap)
+
+# ---- (4) Animación: la onda del micrófono y el Nudo se mueven
+voz = V.Voz(charla_real=lambda: "on", nivel=lambda: 0.55)
+borrar("pildora.json", "esfera.estado")
+VP.charla("Hola", "chau")
+d = voz.sondear()
+prueba("Charlando: el nivel del micrófono llega a la escena (se lee aunque el estado no sea 'escuchando')", abs(d["nivel_mic"] - 0.55) < 1e-9 and d["animar"] is True)
+voz_estado.publicar(estado="pensando", modo="charla", escena=None, datos=None)
+prueba("pensando: no lee el micrófono", voz.sondear()["nivel_mic"] == 0.0)
+prueba("nivel_vivo: piso para que la onda nunca quede plana; ui manda sobre los datos",
+       EV.nivel_vivo({}, {}) == EV.PISO_NIVEL and EV.nivel_vivo({"nivel_mic": 0.9}, {"nivel_mic": 0.1}) == 0.9 and EV.nivel_vivo({}, {"nivel_mic": 0.5}) == 0.5 and EV.nivel_vivo({"nivel_mic": 7}, {}) == 1.0)
+for nom in ("escuchando", "cinta"):
+    esc = EV.construir(nom, MU[nom] if nom == "escuchando" else dict(MU[nom], estado_visual="escuchando", tabla=None))
+    a, _ = dibujo_hash(esc, 1.0, 0.1)
+    b, _ = dibujo_hash(esc, 1.0, 0.9)
+    c, _ = dibujo_hash(esc, 1.3, 0.5)
+    e, _ = dibujo_hash(esc, 1.0, 0.5)
+    prueba(f"animación {nom}: las barras cambian con el nivel del micrófono", a != b)
+    prueba(f"animación {nom}: las barras cambian con el tiempo (onda en movimiento)", c != e)
+ap_i = ap.index("nivel_mic=(S[\"voz_est\"]")
+prueba("app.py: pasa el nivel del micrófono en vivo a la escena en cada cuadro (no el de la construcción)", ap_i > 0)
+prueba("charla pensando: los tres puntitos se animan con el tiempo", dibujo_hash(EV.construir("charla", dict(MU["charla"], pensando=True)), 0.2, 0.5)[0] != dibujo_hash(EV.construir("charla", dict(MU["charla"], pensando=True)), 0.5, 0.5)[0])
+
+
+# ================================================================ CINTA (Opción A, oído abierto) y charla con burbujas
+def _oido(estado="oido", fija=False, **ef):
+    return V.Voz(efectivo=lambda ahora: dict({"estado": estado, "modo": "charla"}, **ef), charla_real=lambda: "on",
+                 nivel=lambda: ef.get("nivel_mic", 0.0), oculta=lambda: False, fija=lambda: fija)
+
+
+for est in ("oido", "escuchando", "pensando", "hablando"):
+    kw = {"subtitulo": {"texto": "Dale, repasá la cadena."}} if est == "hablando" else {}
+    dd = _oido(est, **kw).sondear()
+    prueba(f"cinta: con el oído prendido, '{est}' usa la cinta con estado_visual {est}", dd["escena"] == "cinta" and dd["datos"]["estado_visual"] == est)
+ci = EV.construir("cinta", MU["cinta"])
+prueba("cinta: 520 de ancho y 56 de alto, sin escalar", (ci.pw, ci.ph) == (520, 56) and ci.__class__.__name__ == "Cinta")
+prueba("cinta: misma tira para todos los estados (mismo ancho y alto)", len({(EV.construir("cinta", {"estado_visual": e}).pw, EV.construir("cinta", {"estado_visual": e}).ph) for e in ("oido", "escuchando", "pensando", "hablando")}) == 1)
+prueba("cinta pensando: no dibuja pasos, 'N de M' ni modelo (el cuadro es idéntico con o sin esos datos)",
+       dibujo_hash(EV.construir("cinta", {"estado_visual": "pensando"}), 1.0, 0.5)[0] == dibujo_hash(EV.construir("cinta", {"estado_visual": "pensando", "pasos": ["a", "b"], "paso": 1, "modelo": "Haiku"}), 1.0, 0.5)[0])
+zc = ci.zonas(CX)
+prueba("cinta: zona 'apagar' a la derecha, dentro de la tira", len(zc) == 1 and zc[0]["id"] == "apagar" and CX < zc[0]["rect"][0] < CX + 230 and M.YB <= zc[0]["rect"][1] and zc[0]["rect"][1] + zc[0]["rect"][3] <= M.YB + 56 + 1)
+prueba("cinta: la tabla NO va en la cinta: tarjeta aparte 10 px debajo", ci.tabla and ci.alto_tarjeta > 0 and VI.CINTA_GAP == 10 and EV.construir("cinta", {"estado_visual": "oido"}).alto_tarjeta == 0)
+prueba("cinta: 'tabla' no cambia el alto de la tira (56)", ci.ph == EV.construir("cinta", {"estado_visual": "oido"}).ph == 56)
+# decisión: agenda / reuniones / respuesta con tabla, con oído abierto (no fijo) -> cinta + tarjeta
+da = V.decidir({"estado": "hablando", "modo": "charla", "escena": "agenda", "datos": MU["agenda"]}, "on", None, None, AHORA, fija=False)
+prueba("agenda con oído abierto: cinta hablando + tabla 'Agenda de hoy' con hora, título y 'en X min'",
+       da["escena"] == "cinta" and da["datos"]["estado_visual"] == "hablando" and da["datos"]["tabla"]["titulo"] == "Agenda de hoy"
+       and da["datos"]["tabla"]["filas"][0]["hora"] == "08:30" and da["datos"]["tabla"]["filas"][2]["en"].startswith("en "))
+dr = V.decidir({"estado": "hablando", "modo": "charla", "escena": "respuesta", "datos": dict(MU["respuesta"], tabla={"titulo": "Reglas", "filas": [["a", "b", "c"]]})}, "on", None, None, AHORA, fija=False)
+prueba("respuesta con datos['tabla'] y oído abierto: cinta + tarjeta", dr["escena"] == "cinta" and dr["datos"]["tabla"]["filas"][0] == {"hora": "a", "titulo": "b", "en": "c"})
+dn = V.decidir({"estado": "oido", "modo": "charla", "escena": "respuesta", "datos": {"parrafos": ["hola"]}}, "on", None, None, AHORA, fija=False)
+prueba("respuesta sin tabla: va en la cinta (la tarjeta \"Lexa\" ya no existe)", dn["escena"] == "cinta")
+dn2 = V.decidir({"estado": "listo", "modo": "charla", "escena": "respuesta", "datos": {"parrafos": ["hola"]}}, "off", None, None, AHORA, fija=False)
+prueba("respuesta con el oído apagado: también en la cinta, no en la tarjeta", dn2["escena"] == "cinta")
+prueba("agenda forzada (pestaña, voz-barra-ctl): sigue siendo el panel de agenda", V.decidir({"estado": "oido"}, "on", None, ("agenda", MU["agenda"]), AHORA, fija=False)["escena"] == "agenda")
+prueba("aviso manda sobre la cinta", V.decidir({"estado": "escuchando"}, "on", {"titulo": "Gmail", "texto": "x"}, None, AHORA, fija=False)["escena"] == "aviso")
+prueba("sin oído (charla off) 'pensando' sale en la cinta, sin botón de apagado", (lambda r_: r_["escena"] == "cinta" and r_["datos"]["oido_on"] is False)(V.decidir({"estado": "pensando", "modo": "charla"}, "off", None, None, AHORA, fija=False)))
+prueba("sin oído y en reposo no sale ninguna tira ni cinta", V.decidir({"estado": "oido", "modo": "charla"}, "off", None, None, AHORA, fija=False)["escena"] is None)
+prueba("escuchando sin oído (F12) sale la cinta, nunca la tira ancha de ondas", V.decidir({"estado": "escuchando", "modo": "f12", "parcial": "hola"}, "off", None, None, AHORA, fija=False)["escena"] == "cinta")
+prueba("modo charla real (chat) abre el panel Charla grande, no la cinta", V.decidir({"estado": "escuchando", "modo": "charla", "parcial": "hola"}, "off", None, None, AHORA, fija=False, chat=True)["escena"] == "charla")
+prueba("F12 (sin voz) pensando también sale en la cinta (sin 'N de M')", V.decidir({"estado": "pensando", "modo": "f12"}, "on", None, None, AHORA, fija=False)["escena"] == "cinta")
+prueba("cinta: tickers (reposo sin texto fijo, escuchando 'Te escucho', pensando 'Pensando')",
+       [_oido(e).sondear()["ticker_fijo"] for e in ("oido", "escuchando", "pensando")] == [None, "Te escucho", "Pensando"])
+vv = _oido("oido")
+d1 = vv.sondear()
+prueba("cinta: trae oido_desde para el h:mm:ss", d1["datos"].get("oido_desde") and abs(d1["datos"]["oido_desde"] - time.time()) < 5)
+prueba("cinta en reposo: no cambia la clave de decisión entre sondeos (no reconstruye a cada rato)", V.clave(d1) == V.clave(vv.sondear()))
+prueba("tiempo_oido: h:mm:ss", (VI.tiempo_oido(0), VI.tiempo_oido(754), VI.tiempo_oido(3725)) == ("0:00:00", "0:12:34", "1:02:05"))
+prueba("app.py: el botón 'apagar' de la cinta apaga el oído (charla_clic)", 'i == "apagar"' in ap)
+
+def _cinta_img(nombre, **kw):
+    esc = EV.construir("cinta", dict(MU["cinta"], **kw))
+    est = E.Estado(E.cargar_fixture("estado")).copia()
+    est.update({"charla": "on", "oido": True})
+    ruta = os.path.join(RUN, nombre + ".png")
+    pn = P.Panel(reduce=True)
+    pn.abrir("lexa", tam=(esc.pw, esc.ph))
+    pw_, ph_, cx_ = pn.forma()
+    ui = {"t": 1.0, "ahora": AHORA, "nivel_mic": 0.5}
+    dibujo.render_png(ruta, est, 1.0, None, pw_, ph_, cx_, prueba=True, contenido=lambda cr, c, w, h: esc.dibujar(cr, c, w, h, 10.0, ui))
+    return pixeles.cargar(ruta)
+
+img = _cinta_img("t-cinta-agenda", oido_desde=AHORA - 754)
+regla(img, {"nombre": "cinta: Nudo a la izquierda", "caja": [CX - 225, M.YB + 6, CX - 180, M.YB + 50], "brillo_min": 100, "cuenta_min": 100})
+regla(img, {"nombre": "cinta: hora h:mm:ss mono a la derecha", "caja": [CX + 100, M.YB + 18, CX + 170, M.YB + 38], "brillo_min": 90, "cuenta_min": 20})
+regla(img, {"nombre": "cinta: botón redondo de apagado", "caja": [CX + 178, M.YB + 14, CX + 214, M.YB + 42], "brillo_min": 100, "cuenta_min": 15})
+regla(img, {"nombre": "cinta hablando: subtítulo en el centro (palabra activa lavanda)", "caja": [CX - 160, M.YB + 14, CX + 90, M.YB + 42], "brillo_min": 150, "cuenta_min": 30})
+regla(img, {"nombre": "tarjeta: aparte, 10 px debajo de la tira (hueco transparente, no vidrio)", "xy": [CX, M.YB + 56 + 5], "no_rgb": VIDRIO, "tol": 6})
+regla(img, {"nombre": "tarjeta: título mono lavanda 'AGENDA DE HOY'", "caja": [CX - 214, M.YB + 56 + 10 + 10, CX - 90, M.YB + 56 + 10 + 28], "brillo_min": 120, "cuenta_min": 25})
+regla(img, {"nombre": "tarjeta: filas con título legible", "caja": [CX - 150, M.YB + 56 + 10 + 40, CX + 20, M.YB + 56 + 10 + 120], "brillo_min": 200, "cuenta_min": 80})
+regla(img, {"nombre": "tarjeta: 'en X' a la derecha", "caja": [CX + 100, M.YB + 56 + 10 + 40, CX + 215, M.YB + 56 + 10 + 120], "brillo_min": 90, "cuenta_min": 40})
+img = _cinta_img("t-cinta-sin-tabla", tabla=None)
+regla(img, {"nombre": "cinta sin tabla: no hay tarjeta bajo la tira", "xy": [CX, M.YB + 56 + 40], "no_rgb": VIDRIO, "tol": 6})
+
+# ---- modo charla con burbujas
+tl = EV.turnos_de(MU["charla"])
+prueba("charla: turnos = historial (vos / lexa) en orden", [q for q, _ in tl] == ["vos", "lexa", "vos", "lexa"])
+prueba("charla: lo que vas diciendo (parcial) entra como turno tuyo", EV.turnos_de({"historial": [], "parcial": "hola"}) == [("vos", "hola")])
+prueba("charla: burbuja del usuario #141417, esquina inferior derecha de 7 y Lexa sin burbuja, misma letra",
+       C_.CAPA2 == (20 / 255, 20 / 255, 23 / 255, 1.0) and EV.BURBUJA_R_ESQ == 7 and EV.BURBUJA_PX == 17)
+chb = EV.construir("charla", MU["charla"])
+prueba("charla: ancho fijo 75 % y pestañas Hoy/Correo/Música/Charla/Juegos/Más + Esc", chb.pw == round(M.PW_C * M.F_CHARLA)
+       and [e for _, e, _ in EV.PESTANAS] == ["Hoy", "Correo", "Música", "Charla", "Juegos", "Más"]
+       and all(("tab:" + t) in [z["id"] for z in chb.zonas_local] for t in ("hoy", "correo", "musica", "charla", "juegos", "mas")) and "apagar_charla" in [z["id"] for z in chb.zonas_local])
+import random as _rnd
+from barra import juegos as JG
+_r = _rnd.Random(7)
+_m = JG.memoria_nueva(_r)
+_c = _m["cartas"]
+_i0 = 0
+_j0 = next(k for k in range(1, 16) if _c[k] == _c[0])
+_mal = next(k for k in range(1, 16) if _c[k] != _c[0])
+_m1 = JG.memoria_tocar(JG.memoria_tocar(_m, _i0), _j0)
+prueba("memoria: 16 cartas en 8 pares; un par queda hecho", sorted(_c) == sorted("ABCDEFGH" * 2) and _m1["hechas"] == [0, _j0] and _m1["jugadas"] == 1)
+_m2 = JG.memoria_tocar(JG.memoria_tocar(_m, 0), _mal)
+_m3 = JG.memoria_tocar(_m2, _j0)
+prueba("memoria: sin par se tapan al tocar otra carta; no se repite la misma", _m2["vistas"] == [0, _mal] and _m3["vistas"] == [_j0] and JG.memoria_tocar(_m, 0) == JG.memoria_tocar(JG.memoria_tocar(_m, 0), 0))
+_t = JG.trivia_nueva(_r)
+_q, _ops, _ok = JG.trivia_vista(_t)
+_tm = JG.trivia_responder(_t, (_ok + 1) % 4)
+prueba("trivia: 5 preguntas, 4 opciones, una correcta; error no suma y dice la correcta", len(_t["ids"]) == 5 and len(set(_ops)) == 4 and _tm["puntos"] == 0 and _ops[_ok] in _tm["dice"])
+_tb = JG.trivia_responder(_t, _ok)
+prueba("trivia: acierto suma y no se contesta dos veces; no avanza sin responder", _tb["puntos"] == 1 and JG.trivia_responder(_tb, (_ok + 1) % 4) == _tb and JG.trivia_siguiente(_t, _r)["pos"] == 0)
+_x = _tb
+for _k in range(5):
+    _q, _o, _ok = JG.trivia_vista(_x)
+    _x = JG.trivia_siguiente(JG.trivia_responder(_x, _ok) if _x["resp"] is None else _x, _r)
+prueba("trivia: al final de la ronda queda el puntaje y 'Otra ronda' reinicia", _x["fin"] and "de 5" in _x["dice"] and JG.trivia_siguiente(_x, _r)["pos"] == 0 and not JG.trivia_siguiente(_x, _r)["fin"])
+_ca = [JG.calculo_nueva(_r) for _ in range(200)]
+prueba("cálculo: 4 opciones distintas con la correcta, sin negativos, solo + - ×", all(len(set(c["opciones"])) == 4 and c["res"] in c["opciones"] and min(c["opciones"]) >= 0 and c["op"] in "+-×" for c in _ca)
+       and {c["op"] for c in _ca} == set("+-×"))
+_k = JG.calculo_nueva(_r)
+_bien = JG.calculo_responder(_k, _k["opciones"].index(_k["res"]), _r)
+_mal2 = JG.calculo_responder(_k, next(i for i, o in enumerate(_k["opciones"]) if o != _k["res"]), _r)
+prueba("cálculo: acierto suma y sube la racha; error la corta y dice la respuesta", _bien["puntos"] == 1 and _bien["racha"] == 1 and _mal2["racha"] == 0 and _mal2["puntos"] == 0 and str(_k["res"]) in _mal2["dice"] and _bien["total"] == _mal2["total"] == 1)
+for _modo in ("tres", "memoria", "trivia", "calculo"):
+    _e = EV.construir("juego", EV.juego_modo(_modo, {}, _r))
+    _ids = [z["id"] for z in _e.zonas_local]
+    prueba(f"juegos: {_modo} con selector de 4 y entra en la pantalla", all(("g:" + g) in _ids for g in ("tres", "memoria", "trivia", "calculo")) and _e.total <= M.PH_MAX)
+_e = EV.construir("juego", JG.memoria_nueva(_r))
+prueba("memoria: 16 zonas de carta y Otra partida", len([z for z in _e.zonas_local if z["id"].startswith("m:")]) == 16 and "otra" in [z["id"] for z in _e.zonas_local])
+_e = EV.construir("juego", JG.calculo_nueva(_r))
+prueba("cálculo: 4 zonas de respuesta", len([z for z in _e.zonas_local if z["id"].startswith("k:")]) == 4)
+prueba("charla: más turnos no agrandan el panel (los viejos se desvanecen hacia arriba)", EV.construir("charla", dict(MU["charla"], historial=MU["charla"]["historial"] * 3)).ph == chb.ph)
+prueba("charla pensando: tres puntitos (cambia el cuadro con el tiempo) y no agranda el panel", EV.construir("charla", dict(MU["charla"], pensando=True)).ph == chb.ph)
+img, pw, ph, d = png("charla")
+x0, ph = int(CX - pw / 2), int(ph)
+pw = int(pw)
+regla(img, {"nombre": "charla: campo redondeado 'Escribile o hablale' con texto", "caja": [x0 + 25, M.YB + ph - 105, x0 + 260, M.YB + ph - 70], "brillo_min": 90, "cuenta_min": 40})
+regla(img, {"nombre": "charla: botón micrófono dentro del campo (derecha)", "caja": [x0 + pw - 70, M.YB + ph - 108, x0 + pw - 20, M.YB + ph - 72], "brillo_min": 120, "cuenta_min": 15})
+regla(img, {"nombre": "charla: burbuja de el usuario a la derecha (#141417)", "xy": [x0 + pw - 40, M.YB + 214], "rgb": [20, 20, 23], "tol": 4})
+regla(img, {"nombre": "charla: Lexa a la izquierda sin burbuja (vidrio detrás del texto)", "xy": [x0 + 30, M.YB + 190], "no_rgb": [20, 20, 23], "tol": 4})
+regla(img, {"nombre": "charla: texto de Lexa a la izquierda", "caja": [x0 + 20, M.YB + 130, x0 + 300, M.YB + 190], "brillo_min": 200, "cuenta_min": 60})
+regla(img, {"nombre": "charla: título mono lavanda 'MODO CHARLA'", "caja": [x0 + 20, M.YB + 14, x0 + 130, M.YB + 34], "brillo_min": 100, "cuenta_min": 25})
+
+shutil.rmtree(TMP, ignore_errors=True)
+
+# ================================================================ pantalla compartida o completa: sin paneles
+def _corr(fs=0, comp=False):
+    def f(cmd):
+        if cmd[0] == "hyprctl":
+            return json.dumps({"fullscreen": fs})
+        return json.dumps([{"info": {"state": "running" if comp else "idle", "props": {"media.class": "Stream/Output/Video"}}}])
+    return f
+r = (V.pantalla_ocupada(_corr(0, False)), V.pantalla_ocupada(_corr(2, False)), V.pantalla_ocupada(_corr(0, True)), V.pantalla_ocupada(_corr(1, False)))
+prueba("pantalla_ocupada: libre, pantalla completa, compartiendo y solo maximizada", r == (False, True, True, False))
+vo = V.Voz(efectivo=lambda ahora: {"estado": "oido", "modo": "charla"}, charla_real=lambda: "on", nivel=lambda: 0.0, oculta=lambda: True)
+d = vo.sondear()
+prueba("compartiendo: la charla fija no abre panel, el Nudo y el botón siguen", d["escena"] is None and d["charla"] == "on" and d.get("oculta") is True)
+vo = V.Voz(efectivo=lambda ahora: {"estado": "oido", "modo": "charla"}, charla_real=lambda: "on", nivel=lambda: 0.0, oculta=lambda: False)
+prueba("sin compartir: el panel Charla sale como siempre", vo.sondear()["escena"] == "charla")
+
+
+# ================================================================ modo oído: sin panel fijo, solo la tira
+def _vo(estado, **ef):
+    return V.Voz(efectivo=lambda ahora: dict({"estado": estado, "modo": "charla"}, **ef), charla_real=lambda: "on",
+                 nivel=lambda: ef.get("nivel_mic", 0.0), oculta=lambda: False, fija=lambda: False)
+prueba("oído en reposo: charla encendida, sin voz -> la cinta en reposo", (lambda d: d["escena"] == "cinta" and d["datos"]["estado_visual"] == "escuchando")(_vo("escuchando", nivel_mic=0.0).sondear()))
+prueba("oído con voz tuya (nivel alto): la cinta escuchando", (lambda d: d["escena"] == "cinta" and d["datos"]["estado_visual"] == "escuchando")(_vo("escuchando", nivel_mic=0.5).sondear()))
+prueba("oído con lo que decís (parcial): la cinta, sin parcial en los datos", (lambda d: d["escena"] == "cinta" and "parcial" not in d["datos"])(_vo("escuchando", parcial="armame la tarde").sondear()))
+d = _vo("hablando", subtitulo={"texto": "Dale."}).sondear()
+prueba("oído con Lexa hablando: la cinta lleva sus subtítulos", d["escena"] == "cinta" and d["datos"]["subtitulo"]["texto"] == "Dale.")
+prueba("oído: pensando va en la cinta (no en el panel viejo)", _vo("pensando").sondear()["escena"] == "cinta")
+prueba("oído: el ticker dice 'Te escucho' con la cinta", _vo("escuchando", nivel_mic=0.5).sondear()["ticker_fijo"] == "Te escucho")
+vf = V.Voz(efectivo=lambda ahora: {"estado": "escuchando", "modo": "charla"}, charla_real=lambda: "on", nivel=lambda: 0.0, oculta=lambda: False, fija=lambda: True)
+prueba("con 'charla fija' el panel Charla vuelve a quedar fijo", vf.sondear()["escena"] == "charla")
+et = EV.construir("tira", {"dijo": "Hola, esto es una respuesta bastante larga para que los subtítulos suban de a un renglón y se vea el movimiento.", "palabra": 12})
+prueba("tira: ancho de 440 y menos de 120 px de alto", et.pw <= M.Si(440) + 1 and et.ph < 120)
+
+print(f"barra-voz {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

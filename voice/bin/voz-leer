@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# Lexa lee en voz alta el texto seleccionado o copiado (voz-hablar, Piper local: sin internet, sin IA, 0 tokens).
+# Uso: voz-leer seleccion  (selección con el mouse; si la app no la publica, la copia con un Ctrl+C simulado
+#                           y después deja el portapapeles como estaba; nunca lee un portapapeles viejo)
+#      voz-leer copiado    (directo el portapapeles)
+#      voz-leer seguir     (sigue una lectura larga; sin nada pendiente no hace ni dice nada)
+# Texto largo: lee ~1500 caracteres hasta una oración completa y dice "Hay más. Decí seguí."
+# Lo que falta queda solo en RAM (/run/user/$UID/voz-leer-resto, chmod 600), vence a los 10 minutos y se borra al terminar.
+# En modo clase o con VOZ_HABLA=0 no habla: muestra el texto en una ventana.
+# El texto NUNCA se guarda en logs. Pruebas: VOZ_HABLA_PRUEBA=1 solo imprime; VOZ_LEER_SIMULADO=1 toma el texto de
+# VOZ_LEER_SELECCION / VOZ_LEER_PORTAPAPELES en vez del portapapeles real, la ventana de VOZ_LEER_VENTANA
+# y lo que copiaría Ctrl+C de VOZ_LEER_CTRLC.
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import voz_path  # noqa: F401,E402  (suma ~/.local/bin después de este bin/)
+import voz_aviso
+import voz_portapapeles
+
+CONFIG = os.environ.get("VOZ_CONFIG") or os.path.expanduser("~/.config/voz/config.txt")
+MODO_CLASE = os.environ.get("VOZ_MODO_CLASE") or os.path.expanduser("~/.cache/voz/modo-clase")
+VOZ_HABLAR = os.path.expanduser("~/.local/bin/voz-hablar")
+RESTO = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "voz-leer-resto")
+MAX_TRAMO = 1500      # caracteres por tramo (corta en oración completa)
+MAX_TEXTO = 100000    # tope de lo que se toma del portapapeles
+VENCE_S = 600         # el resto pendiente vence a los 10 minutos
+HAY_MAS = "Hay más. Decí seguí."
+NADA = "No hay nada para leer."
+PRUEBA = os.environ.get("VOZ_HABLA_PRUEBA") == "1"
+SIMULADO = os.environ.get("VOZ_LEER_SIMULADO") == "1"
+# Acá Ctrl+C no copia: corta el programa que está corriendo. Nunca se simula.
+TERMINALES = {"kitty", "alacritty", "foot", "footclient", "konsole", "wezterm", "ghostty", "xterm", "urxvt", "st",
+              "tilix", "terminator", "yakuake", "ptyxis", "rio", "contour", "warp"}
+PISTAS_TERMINAL = ("term", "konsole", "kitty", "wezterm", "ghostty", "alacritty")
+# Editores con terminal adentro (Ctrl+C también puede cortar un programa): se tratan como terminal.
+EDITORES = {"cursor", "code", "code-oss", "codium", "vscodium"}
+# Chrome es el navegador de trabajo: de ahí no se copia ni se lee nada. La ventana no dice qué perfil es,
+# así que vale para cualquier ventana de Chrome.
+CHROME = ("google-chrome",)
+
+
+def pegar(primaria):
+    if SIMULADO:
+        return os.environ.get("VOZ_LEER_SELECCION" if primaria else "VOZ_LEER_PORTAPAPELES", "")
+    datos = voz_portapapeles.leer(primaria)
+    return datos.decode("utf-8", "replace") if datos else ""
+
+
+def ventana_activa():
+    """Clase de la ventana activa en minúsculas ("" si no se pudo saber)."""
+    if SIMULADO:
+        return os.environ.get("VOZ_LEER_VENTANA", "app-inventada").lower()
+    try:
+        r = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2, check=False)
+        return str(json.loads(r.stdout).get("class") or "").lower()
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return ""
+
+
+def es_terminal(clase):
+    return clase in TERMINALES or clase in EDITORES or any(p in clase for p in PISTAS_TERMINAL)
+
+
+def guardar_portapapeles():
+    """(tipo, datos) del portapapeles actual, o (None, b"") si está vacío."""
+    tipos = voz_portapapeles.tipos()
+    if not tipos:
+        return None, b""
+    tipo = next((t for t in ("text/plain;charset=utf-8", "text/plain") if t in tipos), tipos[0])
+    datos = voz_portapapeles.leer(False, tipo)
+    return (tipo, datos) if datos is not None else (None, b"")
+
+
+def poner_portapapeles(tipo, datos):
+    """Deja el portapapeles con (tipo, datos); con tipo None lo vacía."""
+    if tipo is None:
+        voz_portapapeles.vaciar()
+    else:
+        voz_portapapeles.escribir(datos, tipo)
+
+
+def copiar_seleccion():
+    """Ctrl+C simulado en la ventana activa: devuelve lo que se copió ("" si no había nada marcado) y deja
+    el portapapeles como estaba. El portapapeles se vacía antes: así un texto viejo nunca pasa por selección."""
+    if SIMULADO:
+        return os.environ.get("VOZ_LEER_CTRLC", "")
+    tipo, datos = guardar_portapapeles()
+    nuevo = ""
+    try:
+        poner_portapapeles(None, b"")
+        if not voz_portapapeles.teclear(["-M", "ctrl", "c", "-m", "ctrl"]):
+            return ""   # sin herramienta para teclear (ya avisó): no se lee nada viejo
+        time.sleep(0.15)
+        for _ in range(8):  # 150 ms y, si la app tarda, hasta ~0,5 s
+            nuevo = pegar(False)
+            if nuevo.strip():
+                break
+            time.sleep(0.05)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        poner_portapapeles(tipo, datos)
+    return nuevo
+
+
+def seleccion_sin_primaria():
+    """La app no publicó la selección. Devuelve el texto marcado, o None si ya mostró un cartel y no hay que leer."""
+    clase = ventana_activa()
+    if es_terminal(clase):
+        avisar("En la terminal copiá con Ctrl+Shift+C y decí: leeme lo copiado")
+        return None
+    if any(clase.startswith(c) for c in CHROME):
+        avisar("No leo páginas de trabajo")
+        return None
+    texto = copiar_seleccion().strip() if clase else ""
+    if not texto:
+        avisar("No encontré texto marcado")
+        return None
+    return texto
+
+
+def en_silencio():
+    """Modo clase o VOZ_HABLA=0: no se habla."""
+    if os.path.exists(MODO_CLASE):
+        return True
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            return any(re.fullmatch(r"\s*VOZ_HABLA\s*=\s*0\s*", line.rstrip("\n")) for line in f)
+    except FileNotFoundError:
+        return False
+
+
+def partir(texto):
+    """(tramo, resto): hasta MAX_TRAMO caracteres terminando en oración o renglón completo."""
+    if len(texto) <= MAX_TRAMO:
+        return texto, ""
+    corte = 0
+    for m in re.finditer(r"(?<=[.!?…])\s+|\n+", texto):
+        if m.start() > MAX_TRAMO:
+            break
+        corte = m.end()
+    if not corte:  # una sola oración larguísima: cortar en un espacio
+        corte = texto.rfind(" ", 0, MAX_TRAMO) + 1 or MAX_TRAMO
+    return texto[:corte].strip(), texto[corte:].strip()
+
+
+def borrar_resto():
+    try:
+        os.remove(RESTO)
+    except FileNotFoundError:
+        pass
+
+
+def guardar_resto(resto):
+    borrar_resto()
+    fd = os.open(RESTO, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(resto)
+    if not PRUEBA:  # a los 10 minutos se borra solo, aunque nadie diga "seguí"
+        subprocess.Popen([sys.argv[0], "--vencer"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def resto_pendiente():
+    """El texto que falta leer, o "" si no hay o ya venció (y entonces lo borra)."""
+    try:
+        if time.time() - os.stat(RESTO).st_mtime >= VENCE_S:
+            borrar_resto()
+            return ""
+        with open(RESTO, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def decir(texto):
+    if PRUEBA:
+        print(f"[leería] {texto}")
+        return
+    # Por stdin (no queda en la lista de procesos) y sin esperar; voz-hablar corta la voz anterior.
+    p = subprocess.Popen([VOZ_HABLAR], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env={**os.environ, "VOZ_HABLAR_MAX": str(MAX_TRAMO * 3)})
+    p.stdin.write(texto.encode("utf-8"))
+    p.stdin.close()
+
+
+def mostrar(texto):
+    if PRUEBA:
+        print(f"[ventana] {texto}")
+        return
+    p = subprocess.Popen(["zenity", "--text-info", "--title=Lexa lee", "--width=640", "--height=420"],
+                         start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    p.stdin.write(texto.encode("utf-8"))
+    p.stdin.close()
+
+
+def avisar(texto):
+    if PRUEBA:
+        print(f"[aviso] {texto}")
+        return
+    voz_aviso.aviso("Lexa", texto, id="lexa")
+
+
+def cartel_origen(origen):
+    """Cartel corto (solo visual) que dice de dónde salió el texto: selección o portapapeles."""
+    if PRUEBA:
+        print(f"[origen] {origen}")
+        return
+    voz_aviso.aviso("Lexa lee", origen, segundos=3, id="lexa")
+
+
+def main():
+    modo = sys.argv[1] if len(sys.argv) == 2 else ""
+    origen = ""
+    if modo == "--vencer":
+        time.sleep(VENCE_S + 1)
+        resto_pendiente()
+        return 0
+    if modo == "seguir":
+        texto = resto_pendiente()
+        if not texto:
+            return 0
+    elif modo == "seleccion":
+        texto, origen = pegar(True).strip(), "selección"
+        if not texto:
+            texto, origen = seleccion_sin_primaria(), "selección (copiada)"
+            if texto is None:
+                return 0
+    elif modo == "copiado":
+        texto, origen = pegar(False).strip(), "portapapeles"
+    else:
+        print("Uso: voz-leer seleccion|copiado|seguir", file=sys.stderr)
+        return 2
+    borrar_resto()
+    texto = texto[:MAX_TEXTO]
+    if texto and origen:
+        cartel_origen(origen)
+
+    if en_silencio():
+        if texto:
+            mostrar(texto)
+        else:
+            avisar(NADA)
+        return 0
+    if not texto:
+        decir(NADA)
+        return 0
+    tramo, resto = partir(texto)
+    if resto:
+        guardar_resto(resto)
+        tramo = tramo + ("" if tramo[-1:] in ".!?…" else ".") + " " + HAY_MAS
+    decir(tramo)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

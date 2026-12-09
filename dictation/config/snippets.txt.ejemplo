@@ -1,0 +1,6 @@
+# Snippets del dictado. Una línea: disparador|otro disparador=texto que se pega
+# El dictado se compara sin tildes ni puntuación. Usá \n para un renglón nuevo.
+# Si la frase entera es un disparador, se pega esto y no se llama a la IA (Haiku).
+# Si el disparador va en el medio de una frase, se reemplaza ahí.
+firma|mi firma=Saludos,\nNombre
+mail corto=Quedo a disposición.\nGracias.

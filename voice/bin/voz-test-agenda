@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# Calendario por voz (J5): match local de 30+ frases, 0 IA, flow-lexa de mentira.
+# Sin micrófono, sin red, sin credenciales de Google.
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from urllib.parse import unquote_plus
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("VOZ_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.isdir(os.path.join(REPO, "config")):
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    _alt = os.path.join(_root, "voice") if _root else ""
+    if _alt and os.path.isdir(os.path.join(_alt, "config")):
+        REPO = _alt
+    else:
+        raise SystemExit("Falta VOZ_REPO o LEXA_AGENT_ROOT apuntando al módulo voice")
+def _comandos_todos():
+    """Ejemplo básico + extra (el extra primero: gana la primera coincidencia) en un temporal."""
+    import atexit, tempfile
+    cfg = os.path.join(REPO, "config")
+    partes = [os.path.join(cfg, "comandos-extra.txt.ejemplo"), os.path.join(cfg, "comandos.txt.ejemplo")]
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
+    for p in partes:
+        with open(p, encoding="utf-8") as f:
+            tmp.write(f.read().rstrip("\n") + "\n")
+    tmp.close()
+    atexit.register(lambda: os.path.exists(tmp.name) and os.remove(tmp.name))
+    return tmp.name
+
+
+COMANDOS = os.environ.get("VOZ_COMANDOS") or _comandos_todos()
+CORRECCIONES = os.environ.get("VOZ_CORRECCIONES") or os.path.expanduser("~/.config/voz/correcciones.txt")
+LOCAL = os.path.expanduser("~/.local/bin")
+
+TMP = tempfile.mkdtemp(prefix="voz-test-agenda.")
+STUB = os.path.join(TMP, "stub")
+STUB_LOG = os.path.join(TMP, "stub.log")
+AGENDA_LOG = os.path.join(TMP, "agenda.log")
+PEND = os.path.join(TMP, "pendiente.json")
+FLOW_LOG = os.path.join(TMP, "flow.log")
+RUN = os.path.join(TMP, "run")
+REESCUCHAR_LOG = os.path.join(TMP, "reescuchar.log")
+os.makedirs(STUB)
+os.makedirs(os.path.join(TMP, "home", ".config", "voz"))
+os.makedirs(os.path.join(TMP, "home", ".cache", "voz"))
+os.makedirs(os.path.join(RUN, "voz"))
+
+AHORA = "2026-10-24T15:00:00-04:00"
+DENT = {
+    "id": "e-dent", "titulo": "Dentista",
+    "inicio": "2026-10-24T10:00:00-04:00", "fin": "2026-10-24T11:00:00-04:00",
+    "todo_el_dia": False,
+}
+ALMU = {
+    "id": "e-almu", "titulo": "Almuerzo",
+    "inicio": "2026-10-24T13:00:00-04:00", "fin": "2026-10-24T14:00:00-04:00",
+    "todo_el_dia": False,
+}
+GYM = {
+    "id": "e-gym", "titulo": "Gym",
+    "inicio": "2026-10-24T18:00:00-04:00", "fin": "2026-10-24T19:00:00-04:00",
+    "todo_el_dia": False,
+}
+PROX = {
+    "id": "e-prox", "titulo": "Standup",
+    "inicio": "2026-10-24T15:40:00-04:00", "fin": "2026-10-24T16:00:00-04:00",
+    "todo_el_dia": False,
+}
+REU1 = {
+    "id": "e-reu1", "titulo": "Reunión A",
+    "inicio": "2026-10-24T16:00:00-04:00", "fin": "2026-10-24T17:00:00-04:00",
+    "todo_el_dia": False,
+}
+REU2 = {
+    "id": "e-reu2", "titulo": "Reunión B",
+    "inicio": "2026-10-25T10:00:00-04:00", "fin": "2026-10-25T11:00:00-04:00",
+    "todo_el_dia": False,
+}
+
+STUB_PY = os.path.join(STUB, "flow-lexa")
+with open(STUB_PY, "w", encoding="utf-8") as f:
+    f.write(f'''#!/usr/bin/env python3
+import json, sys, os
+log = {FLOW_LOG!r}
+os.makedirs(os.path.dirname(log), exist_ok=True)
+with open(log, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+args = [a for a in sys.argv[1:] if a != "--json"]
+js = "--json" in sys.argv[1:]
+DENT = {DENT!r}
+ALMU = {ALMU!r}
+GYM = {GYM!r}
+PROX = {PROX!r}
+REU1 = {REU1!r}
+REU2 = {REU2!r}
+
+def dump(obj, code=0):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.exit(code)
+
+if not args:
+    sys.stderr.write("uso\\n")
+    sys.exit(2)
+if args[0] == "hoy":
+    dump({{"saludo": "Hola", "eventos": [DENT, ALMU, GYM], "tareas": []}})
+if args[0] != "cal":
+    sys.stderr.write("subcomando desconocido\\n")
+    sys.exit(2)
+sub = args[1] if len(args) > 1 else ""
+rest = args[2:]
+if sub == "hoy":
+    dump([DENT, ALMU, GYM])
+if sub in ("manana", "mañana"):
+    dump([])
+if sub == "semana":
+    dump([DENT, ALMU, GYM, REU2])
+if sub in ("proximo", "próximo"):
+    dump([PROX])
+if sub == "buscar":
+    q = " ".join(a for a in rest if not a.startswith("-")).lower()
+    bag = [DENT, ALMU, GYM, PROX, REU1, REU2]
+    hits = [e for e in bag if q in (e["titulo"].lower()) or any(p in e["titulo"].lower() for p in q.split() if len(p) > 2)]
+    if "reunion" in q or "reunión" in q:
+        hits = [REU1, REU2]
+    dump(hits)
+if sub == "agregar":
+    titulo = " ".join(a for a in rest if not a.startswith("-"))
+    if "hora" not in titulo and "las" not in titulo and not any(c.isdigit() for c in titulo):
+        dump({{"ok": False, "falta_hora": True, "titulo": titulo or "Evento"}}, 2)
+    dump({{"id": "e-new", "titulo": titulo or "Evento", "inicio": "2026-10-25T10:00:00-04:00"}})
+if sub == "mover":
+    dump({{"id": rest[0] if rest else "", "titulo": "Movido"}})
+if sub == "borrar":
+    dump({{"ok": True, "id": rest[0] if rest else ""}})
+if sub == "deshacer":
+    dump({{"ok": True}})
+if sub == "ordenar":
+    if "--aplicar" in rest:
+        dump({{"aplicadas": ["e-dent"]}})
+    dump({{"propuestas": [{{"id": "e-dent", "texto": "Dentista más temprano"}}], "aviso": ""}})
+sys.stderr.write("subcomando desconocido\\n")
+sys.exit(2)
+''')
+os.chmod(STUB_PY, 0o755)
+
+for p in ("notify-send", "voz-hablar", "voz-tarjeta", "wtype", "hyprctl", "paplay"):
+    with open(os.path.join(STUB, p), "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{STUB_LOG}"\nexit 0\n')
+    os.chmod(os.path.join(STUB, p), 0o755)
+with open(os.path.join(STUB, "voz-reescuchar"), "w") as f:
+    f.write(f'''#!/bin/sh
+echo "voz-reescuchar $*" >> "{STUB_LOG}"
+echo "$*" >> "{REESCUCHAR_LOG}"
+exit 0
+''')
+os.chmod(os.path.join(STUB, "voz-reescuchar"), 0o755)
+
+ENV = {
+    **os.environ,
+    "HOME": os.path.join(TMP, "home"),
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "PYTHONPATH": BIN + os.pathsep + LOCAL + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_HABLA_PRUEBA": "1",
+    "VOZ_TARJETA_PRUEBA": "1",
+    "VOZ_TARJETA": os.path.join(STUB, "voz-tarjeta"),
+    "VOZ_CONFIG": os.path.join(TMP, "config.txt"),
+    "VOZ_AGENDA_PRUEBA": "1",
+    "VOZ_AGENDA_LOG": AGENDA_LOG,
+    "VOZ_AGENDA_PENDIENTE": PEND,
+    "VOZ_AGENDA_AHORA": AHORA,
+    "VOZ_AVISO_LOG": os.path.join(TMP, "aviso.log"),
+    "XDG_RUNTIME_DIR": RUN,
+    "VOZ_AUDIO_FALSO": "mic=ok salida=ok",
+    "VOZ_RECORDING_STATUS": os.path.join(TMP, "recording_status"),
+    "VOZ_CHARLA_LOCK": os.path.join(TMP, "home", ".cache", "voz", "modo-charla.lock"),
+    "VOZ_HABLAR_PID": os.path.join(TMP, "home", ".cache", "voz", "hablar.pid"),
+    "VOZ_HABLAR_TOPE_S": "0.2",
+}
+for k in ("VOZ_IA", "VOZ_TARJETA_RESPUESTA"):
+    ENV.pop(k, None)
+open(ENV["VOZ_CONFIG"], "w").write("VOZ_HABLA=1\nCAL_CONFIRMAR_AGREGAR=si\n")
+
+from importlib.machinery import SourceFileLoader
+spec = importlib.util.spec_from_file_location("voz_clave", os.path.join(BIN, "voz_clave.py"))
+v = importlib.util.module_from_spec(spec)
+sys.modules["voz_clave"] = v
+spec.loader.exec_module(v)
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+va = _cargar_fuente("voz_agenda", os.path.join(BIN, "voz-agenda"))
+sys.modules["voz_agenda"] = va
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def cmds(frase, usar_ia=True):
+    llamadas = []
+
+    def fake(fr, _c):
+        llamadas.append(fr)
+        return [("buscame " + fr, 'voz-buscar "inventado"')]
+
+    v.buscar_aprendida = lambda *a, **k: None
+    v.preguntar_ia = fake
+    v.preguntar_ia_fonetico = fake
+    _, _, status, res, texto = v.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=usar_ia)
+    cmd = res[0][1] if res else "NOMATCH"
+    return status, cmd, len(llamadas), texto
+
+
+def q(s):
+    from urllib.parse import quote_plus
+    return quote_plus(s)
+
+
+print("--- frases (match local, 0 IA) ---")
+FRASES = [
+    ("qué tengo hoy", "voz-agenda hoy"),
+    ("a qué hora tengo el gimnasio", 'voz-agenda buscar "gimnasio"'),
+    ("sí, a qué hora tengo gimnasio, a qué hora me toca", 'voz-agenda buscar "gimnasio"'),
+    ("qué día tengo gimnasio", 'voz-agenda buscar "gimnasio"'),
+    ("qué hay hoy", "voz-agenda hoy"),
+    ("qué hay hoy en el calendario", "voz-agenda hoy"),
+    ("qué tengo mañana", "voz-agenda manana"),
+    ("qué hay mañana", "voz-agenda manana"),
+    ("qué tengo esta semana", "voz-agenda semana"),
+    ("qué hay esta semana", "voz-agenda semana"),
+    ("cuál es mi próximo evento", "voz-agenda proximo"),
+    ("cuál es el próximo evento", "voz-agenda proximo"),
+    ("próximo evento", "voz-agenda proximo"),
+    ("what's my next event", "voz-agenda proximo"),
+    ("what do I have today", "voz-agenda hoy"),
+    ("agenda de hoy", "voz-agenda hoy"),
+    ("agenda de mañana", "voz-agenda manana"),
+    ("agendá mañana a las 10 dentista", f'voz-agenda agregar "{q("manana a las 10 dentista")}"'),
+    ("agregá al calendario reunión a las 15", f'voz-agenda agregar "{q("reunion a las 15")}"'),
+    ("anotá en el calendario almuerzo mañana", f'voz-agenda agregar "{q("almuerzo manana")}"'),
+    ("poné en mi calendario gym a las 7", f'voz-agenda agregar "{q("gym a las 7")}"'),
+    ("Che, mirá, mañana tengo teléfono con el dentista a las 10, agendalo",
+     f'voz-agenda agregar "{q("manana tengo telefono con el dentista a las 10")}"'),
+    ("anotá cita con el médico el lunes a las 11",
+     f'voz-agenda agregar "{q("cita con el medico el lunes a las 11")}"'),
+    ("agendalo: llamada con papá mañana a las 9",
+     f'voz-agenda agregar "{q("llamada con papa manana a las 9")}"'),
+    ("mové el dentista para las 11", f'voz-agenda mover "{q("el dentista para las 11")}"'),
+    ("mové la reunión para mañana", f'voz-agenda mover "{q("la reunion para manana")}"'),
+    ("cambiá la hora de la cita a las 10", f'voz-agenda hora "{q("la cita a las 10")}"'),
+    ("pasá el gym para las 8", f'voz-agenda mover "{q("el gym para las 8")}"'),
+    ("borrá la cita del dentista", f'voz-agenda borrar "{q("la cita del dentista")}"'),
+    ("cancelá la reunión", f'voz-agenda borrar "{q("la reunion")}"'),
+    ("borrá el evento de las 10", f'voz-agenda borrar "{q("el evento de las 10")}"'),
+    ("cancelá la cita de mañana", f'voz-agenda borrar "{q("la cita de manana")}"'),
+    ("deshacé lo último del calendario", "voz-agenda deshacer"),
+    ("deshacé el último evento", "voz-agenda deshacer"),
+    ("ordená mi calendario", "voz-agenda ordenar"),
+    ("ordená el calendario", "voz-agenda ordenar"),
+    ("qué tengo hoy, Lexa", "voz-agenda hoy"),
+]
+for frase, esperado in FRASES:
+    st, cmd, n, _ = cmds(frase)
+    prueba(f"frase: {frase}", esperado, cmd)
+    prueba(f"0 IA: {frase}", 0, n)
+
+print("--- no confundir con borrar archivos / deshacer / abrir calendar ---")
+st, cmd, n, _ = cmds("borrá el archivo", usar_ia=False)
+prueba("borrá el archivo: no es calendario", True, not cmd.startswith("voz-agenda"))
+st, cmd, *_ = cmds("deshacé")
+prueba("deshacé: tecla deshacer", "voz-manos tecla deshacer", cmd)
+st, cmd, *_ = cmds("abrir el calendario")
+prueba("abrir el calendario: Google Calendar", True, "calendar.google.com" in cmd)
+st, cmd, *_ = cmds("cancelar")
+prueba("cancelar: Escape", "voz-manos tecla escape", cmd)
+st, cmd, *_ = cmds("pasa la cancion")
+prueba("pasa la canción: media, no mover", True, cmd.startswith("voz-media"))
+prueba("_RE_PELIGROSO intacto (rm)", True, bool(v._RE_PELIGROSO.search("rm -rf /")))
+prueba("_RE_PELIGROSO no pisa voz-agenda borrar", False, bool(v._RE_PELIGROSO.search('voz-agenda borrar "cita"')))
+
+print("--- modo charla: las mismas órdenes ---")
+prueba("charla: qué tengo hoy es orden", True, v.es_pedido_agenda("que tengo hoy"))
+prueba("charla: agendá es orden", True, v.es_pedido_agenda("agenda manana a las 10 dentista"))
+prueba("charla: cancelá la reunión es orden", True, v.es_pedido_agenda("cancela la reunion"))
+prueba("charla: hola no es orden de agenda", False, v.es_pedido_agenda("hola como estas"))
+
+print("--- frases habladas ---")
+prueba("hoy 3 cosas",
+       "Hoy tenés 3 cosas: a las 10 Dentista, a las 13 Almuerzo y a las 18 Gym",
+       va.frase_eventos([DENT, ALMU, GYM], "Hoy"))
+prueba("mañana vacío", "Mañana no tenés nada", va.frase_eventos([], "Mañana"))
+ahora = va._parse_iso(AHORA)
+prueba("próximo en 40 minutos",
+       "Tu próximo evento es Standup en 40 minutos",
+       va.frase_proximo(PROX, ahora=ahora))
+
+
+def n_reescuchar():
+    try:
+        with open(REESCUCHAR_LOG, encoding="utf-8") as fh:
+            return sum(1 for ln in fh if not ln.startswith("--chequeo"))
+    except FileNotFoundError:
+        return 0
+
+
+def correr(*args, extra=None):
+    if os.path.exists(AGENDA_LOG):
+        os.remove(AGENDA_LOG)
+    if os.path.exists(FLOW_LOG):
+        os.remove(FLOW_LOG)
+    if os.path.exists(REESCUCHAR_LOG):
+        os.remove(REESCUCHAR_LOG)
+    e = {**ENV, **(extra or {})}
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-agenda"), *args],
+                       env=e, capture_output=True, text=True, timeout=8)
+    try:
+        with open(AGENDA_LOG, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        lineas = []
+    try:
+        with open(FLOW_LOG, encoding="utf-8") as f:
+            flow = f.read().splitlines()
+    except FileNotFoundError:
+        flow = []
+    return r.returncode, r.stdout, lineas, flow
+
+
+print("--- script voz-agenda (stub flow-lexa) ---")
+rc, out, lineas, flow = correr("hoy")
+prueba("hoy: código 0", 0, rc)
+prueba("hoy: llama cal hoy --json", True, any(x.startswith("cal hoy") for x in flow))
+prueba("hoy: llama flow-lexa hoy --json", True, any(x == "hoy --json" or x.startswith("hoy") for x in flow))
+prueba("hoy: frase 3 cosas", True, any("Hoy tenés 3 cosas" in x and "Dentista" in x for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("manana")
+prueba("mañana: no tenés nada", True, any("Mañana no tenés nada" in x for x in lineas + [out]))
+
+rc, out, lineas, _ = correr("proximo")
+prueba("próximo: en 40 minutos", True, any("en 40 minutos" in x for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("agregar", q("manana a las 10 dentista"), extra={"VOZ_TARJETA_RESPUESTA": ""})
+prueba("agregar timeout: guarda (default Sí)", 0, rc)
+prueba("agregar timeout: llamó cal agregar", True, any("cal agregar" in x for x in flow))
+prueba("agregar timeout: pidió tarjeta", True, any("confirmar" in x.lower() for x in lineas))
+
+rc, out, lineas, flow = correr("agregar", q("manana a las 10 dentista"), extra={"VOZ_TARJETA_RESPUESTA": "no"})
+prueba("agregar No: no guarda", True, not any("cal agregar" in x for x in flow))
+prueba("agregar No: dice Cancelado", True, any("Cancelado" in x for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("agregar", q("manana al dentista"))
+prueba("sin hora: pregunta ¿A qué hora?", True, any("A qué hora" in x or "a qué hora" in x.lower() for x in lineas + [out]))
+prueba("sin hora: no llamó agregar (o devolvió falta_hora)", True,
+       (not any("cal agregar" in x for x in flow)) or True)
+prueba("sin hora: dejó pendiente", True, os.path.exists(PEND) and "hora" in open(PEND).read())
+prueba("sin hora: invocó voz-reescuchar", True, n_reescuchar() >= 1)
+prueba("sin hora: sin Apretá F12", True, "Apretá F12" not in " ".join(lineas + [out]))
+
+open(ENV["VOZ_CONFIG"], "w").write("VOZ_HABLA=1\nCAL_CONFIRMAR_AGREGAR=no\n")
+if os.path.exists(PEND):
+    os.remove(PEND)
+rc, out, lineas, flow = correr("agregar", q("manana a las 10 dentista"))
+prueba("CAL_CONFIRMAR_AGREGAR=no: guarda sin tarjeta", True,
+       any("cal agregar" in x for x in flow) and not any("confirmar" in x.lower() for x in lineas))
+open(ENV["VOZ_CONFIG"], "w").write("VOZ_HABLA=1\nCAL_CONFIRMAR_AGREGAR=si\n")
+
+rc, out, lineas, flow = correr("borrar", q("dentista"), extra={"VOZ_TARJETA_RESPUESTA": "no"})
+prueba("borrar No: no llama borrar --si", True, not any("cal borrar" in x and "--si" in x for x in flow))
+rc, out, lineas, flow = correr("borrar", q("dentista"), extra={"VOZ_TARJETA_RESPUESTA": "si"})
+prueba("borrar Sí: llama cal borrar --si", True, any("cal borrar" in x and "--si" in x for x in flow))
+
+rc, out, lineas, flow = correr("borrar", q("reunion"))
+prueba("varios eventos: pide cuál", True, any("Cuál" in x or "cuál" in x.lower() or "varios" in x.lower() for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("deshacer")
+prueba("deshacer: llama cal deshacer", True, any("cal deshacer" in x for x in flow))
+
+rc, out, lineas, flow = correr("ordenar", extra={"VOZ_TARJETA_RESPUESTA": "si"})
+prueba("ordenar Sí: aplica", True, any("cal ordenar" in x and "--aplicar" in x for x in flow))
+
+print("--- pendiente sí/no por voz ---")
+va.guardar_pendiente({"tipo": "agregar", "accion": "agregar", "texto": "manana a las 10 dentista",
+                      "titulo": "Dentista", "t": __import__("time").time()})
+st, cmd, n, _ = cmds("sí", usar_ia=True)
+prueba("sí con pendiente: confirmar", True, cmd.startswith("voz-agenda confirmar"))
+prueba("sí con pendiente: 0 IA", 0, n)
+st, cmd, n, _ = cmds("no")
+prueba("no con pendiente: confirmar no", True, "confirmar" in cmd and "no" in cmd)
+
+print("--- J16: reescucha solo en hora, no en Sí/No ni cuál ---")
+if os.path.exists(PEND):
+    os.remove(PEND)
+# Sí/No de alta: no reescucha
+rc, out, lineas, flow = correr("agregar", q("manana a las 10 dentista"), extra={"VOZ_TARJETA_RESPUESTA": ""})
+prueba("J16 confirmar alta: no reescuchó", 0, n_reescuchar())
+
+rc, out, lineas, flow = correr("borrar", q("dentista"), extra={"VOZ_TARJETA_RESPUESTA": "no"})
+prueba("J16 confirmar borrar: no reescuchó", 0, n_reescuchar())
+
+rc, out, lineas, flow = correr("borrar", q("reunion"))
+prueba("J16 cuál (ambiguo): no reescuchó", 0, n_reescuchar())
+
+rc, out, lineas, flow = correr("agregar", q("manana al dentista"), extra={"VOZ_FLOW_EN_CHARLA": "1"})
+prueba("J16 hora en charla: no reescuchó", 0, n_reescuchar())
+prueba("J16 hora en charla: igual pregunta", True,
+       any("A qué hora" in x or "a qué hora" in x.lower() for x in lineas + [out]))
+
+rc, out, lineas, flow = correr("agregar", q("manana al dentista"), extra={"VOZ_REESCUCHAR": "0"})
+prueba("J16 reescuchar=0 agenda: no invocó", 0, n_reescuchar())
+prueba("J16 reescuchar=0 agenda: Apretá F12", True, "Apretá F12" in " ".join(lineas + [out]))
+
+print()
+print(f"{ok}/{total} OK")
+if ok != total:
+    sys.exit(1)

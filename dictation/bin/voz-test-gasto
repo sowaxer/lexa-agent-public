@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+# Pruebas de voz_key + voz_gasto + voz-ia: sin red, sin audio, sin tocar uso.jsonl real.
+# Mockea voz_llm._pedir y escribe en LEXA_BOT_DATA temporal.
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+AGENT_ROOT = os.environ.get("LEXA_AGENT_ROOT") or str(Path(__file__).resolve().parents[2])
+LOCAL_BIN = os.path.expanduser("~/.local/bin")
+TMP = tempfile.mkdtemp(prefix="voz-test-gasto.")
+DATA = os.path.join(TMP, "lexa-bot")
+USO = os.path.join(DATA, "uso.jsonl")
+CONFIG = os.path.join(TMP, "config.txt")
+CASA = os.path.join(TMP, "home")
+ENVF = os.path.join(CASA, ".config", "voz", ".env")
+LLAMADAS = os.path.join(TMP, "llamadas")
+API_LOG = os.path.join(TMP, "api.log")
+CORREDOR = os.path.join(TMP, "corredor.py")
+VENTANA = os.path.join(TMP, "ventana.json")
+HOY = date.today().isoformat()
+
+os.makedirs(os.path.join(TMP, "stub"), exist_ok=True)
+for p in ("notify-send", "voz-hablar", "hyprctl", "zenity", "voz-tarjeta", "curl", "wget"):
+    with open(os.path.join(TMP, "stub", p), "w") as f:
+        if p in ("curl", "wget"):
+            f.write(f'#!/bin/sh\necho "RED $0" >> "{LLAMADAS}"\nexit 1\n')
+        else:
+            f.write(f'#!/bin/sh\necho "{p} $*" >> "{LLAMADAS}"\n')
+    os.chmod(os.path.join(TMP, "stub", p), 0o755)
+os.makedirs(os.path.join(CASA, ".config", "voz"), exist_ok=True)
+with open(ENVF, "w") as f:
+    f.write("LEXA_ANTHROPIC_KEY=clave-de-mentira\n")
+os.chmod(ENVF, 0o600)
+os.makedirs(DATA, exist_ok=True)
+with open(VENTANA, "w") as f:
+    json.dump({"class": "firefox", "title": "prueba"}, f)
+hypr = os.path.join(TMP, "stub", "hyprctl")
+with open(hypr, "w") as f:
+    f.write(f'#!/bin/sh\ncat "{VENTANA}"\n')
+os.chmod(hypr, 0o755)
+
+os.environ.update({
+    "HOME": CASA,
+    "LEXA_ENV": ENVF,
+    "VOZ_ENV": ENVF,
+    "LEXA_AGENT_ROOT": AGENT_ROOT,
+    "LEXA_BOT_DATA": DATA,
+    "LEXA_BOT_BUDGET_USD": "60",
+    "LEXA_BOT_HOY": HOY,
+    "VOZ_GASTO_HOY": HOY,
+    "VOZ_GASTO": os.path.join(TMP, "sin-legacy-gasto"),
+    "VOZ_CONFIG": CONFIG,
+    "VOZ_MODO_CLASE": os.path.join(TMP, "modo-clase"),
+    "PATH": os.path.join(TMP, "stub") + ":" + BIN + ":" + LOCAL_BIN + ":" + os.environ.get("PATH", ""),
+    "VOZ_TARJETA": os.path.join(TMP, "stub", "voz-tarjeta"),
+    "VOZ_TARJETA_PRUEBA": "1",
+    "VOZ_BIN": BIN,
+    "XDG_RUNTIME_DIR": os.path.join(TMP, "run"),
+    "VOZ_INDICADOR_DIR": os.path.join(TMP, "indicador"),
+    "VOZ_INDICADOR_PRUEBA": "1",
+})
+os.makedirs(os.environ["XDG_RUNTIME_DIR"], exist_ok=True)
+os.makedirs(os.environ["VOZ_INDICADOR_DIR"], exist_ok=True)
+for k in ("VOZ_IA", "VOZ_HABLA_PRUEBA", "ANTHROPIC_API_KEY"):
+    os.environ.pop(k, None)
+with open(CONFIG, "w") as f:
+    f.write("DICTADO_IA_DESDE=0\n")
+
+# Orden: BIN y voice antes que ~/.local/bin (puede tener voz_key viejo).
+for p in (LOCAL_BIN, str(Path(AGENT_ROOT) / "voice" / "bin"), BIN):
+    if p in sys.path:
+        sys.path.remove(p)
+    sys.path.insert(0, p)
+import voz_key
+import voz_gasto as g
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def lineas_uso():
+    try:
+        with open(USO, encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def borrar_uso():
+    try:
+        os.remove(USO)
+    except OSError:
+        pass
+
+
+def llamadas():
+    import time
+    time.sleep(0.2)
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    try:
+        os.remove(LLAMADAS)
+    except OSError:
+        pass
+    return lineas
+
+
+def _http(body, key, timeout):
+    with open(API_LOG, "a") as f:
+        f.write(f"messages|{timeout}\n")
+    if os.environ.get("API_FALLA") == "1":
+        raise TimeoutError("sin red (prueba)")
+    return {
+        "content": [{"type": "text", "text": os.environ.get("API_TEXTO", "Hola, mundo.")}],
+        "usage": {
+            "input_tokens": int(os.environ.get("API_IN", "900")),
+            "output_tokens": int(os.environ.get("API_OUT", "20")),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        },
+    }
+
+
+import voz_llm  # noqa: E402
+
+voz_llm._pedir = _http
+voz_llm._http_messages = _http
+
+# --- key ---
+print("--- key ---")
+prueba("lee LEXA_ANTHROPIC_KEY del .env", "clave-de-mentira", voz_key.leer_key(avisar_falta=False))
+os.environ["ANTHROPIC_API_KEY"] = "NO-USAR"
+prueba("ignora ANTHROPIC_API_KEY", "clave-de-mentira", voz_key.leer_key(avisar_falta=False))
+os.environ.pop("ANTHROPIC_API_KEY", None)
+
+# --- voz_gasto leer / costo ---
+print("--- voz_gasto ---")
+borrar_uso()
+prueba("sin uso: 0 USD hoy", 0.0, g.leer()["usd"])
+prueba("leer no exige archivo previo", True, g.permitir("prueba"))
+TOKENS = {"usage": {"input_tokens": 1000, "output_tokens": 100}}
+prueba("costo con tokens reales: no estimado", False, g.costo(TOKENS)[1])
+prueba("costo sin tokens: estimación", True, g.costo({})[1])
+
+texto, meta = voz_key.llamar_llm("reglas", "hola", "clave-de-mentira", timeout=4)
+prueba("llamar_llm devuelve texto", True, bool(texto))
+prueba("llamar_llm registró uso.jsonl", True, len(lineas_uso()) >= 1)
+e = g.leer()
+prueba("sumar/leer: al menos 1 llamada hoy", True, e["llamadas"] >= 1)
+
+# --- voz-ia (corredor) ---
+print("--- voz-ia ---")
+VENTANA = os.path.join(TMP, "ventana.json")
+PROMPT = os.path.join(TMP, "prompt.txt")
+with open(VENTANA, "w") as f:
+    json.dump({"class": "firefox", "title": "prueba"}, f)
+PROMPT = os.path.join(TMP, "prompt.txt")
+with open(CORREDOR, "w") as f:
+    f.write(f'''import json, os, runpy, sys
+# BIN al frente (insert al revés: local → voice → BIN).
+for _p in ({LOCAL_BIN!r}, os.path.join({AGENT_ROOT!r}, "voice", "bin"), {BIN!r}):
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
+import voz_llm
+def _http(body, key, timeout):
+    open({API_LOG!r}, "a").write(f"ia|{{timeout}}\\n")
+    if os.environ.get("API_FALLA") == "1":
+        raise TimeoutError("x")
+    return {{"content": [{{"type": "text", "text": os.environ.get("API_TEXTO", "Hola, mundo.")}}],
+            "usage": {{"input_tokens": 80, "output_tokens": 15,
+                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}}}
+voz_llm._pedir = _http
+voz_llm._http_messages = _http
+os.environ.update({{
+    "HOME": {CASA!r},
+    "LEXA_ENV": {ENVF!r},
+    "VOZ_ENV": {ENVF!r},
+    "LEXA_AGENT_ROOT": {AGENT_ROOT!r},
+    "LEXA_BOT_DATA": {DATA!r},
+    "LEXA_BOT_HOY": {HOY!r},
+    "VOZ_GASTO_HOY": {HOY!r},
+    "VOZ_GASTO": {os.environ["VOZ_GASTO"]!r},
+    "VOZ_CONFIG": {CONFIG!r},
+    "VOZ_IA_PROMPT": {PROMPT!r},
+    "VOZ_SNIPPETS": {os.path.join(TMP, "snippets.txt")!r},
+    "VOZ_EXPORT_DIR": {os.path.join(TMP, "export")!r},
+    "XDG_RUNTIME_DIR": {os.environ["XDG_RUNTIME_DIR"]!r},
+    "VOZ_INDICADOR_DIR": {os.environ["VOZ_INDICADOR_DIR"]!r},
+    "VOZ_INDICADOR_PRUEBA": "1",
+    "PATH": {os.path.join(TMP, "stub")!r} + ":" + {BIN!r} + ":" + {LOCAL_BIN!r},
+}})
+open({os.path.join(TMP, "snippets.txt")!r}, "a").close()
+os.makedirs({os.path.join(TMP, "export")!r}, exist_ok=True)
+script = os.path.join({BIN!r}, "voz-ia")
+sys.argv = [script] + sys.argv[1:]
+runpy.run_path(script, run_name="__main__")
+''')
+
+
+def correr_ia(frase, falla=False, texto="Hola, mundo."):
+    if os.path.exists(API_LOG):
+        os.remove(API_LOG)
+    antes = len(lineas_uso())
+    r = subprocess.run(
+        [sys.executable, CORREDOR, frase],
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, "API_FALLA": "1" if falla else "0", "API_TEXTO": texto},
+    )
+    api = len(open(API_LOG).read().splitlines()) if os.path.exists(API_LOG) else 0
+    return r.stdout.strip(), r.returncode, api, len(lineas_uso()) - antes
+
+
+borrar_uso()
+out, cod, api, delta = correr_ia("eh hola este mundo")
+prueba("dictado (voz-ia): exit 0", 0, cod)
+prueba("dictado: llamó a la API", True, api >= 1)
+prueba("dictado: registró gasto", True, delta >= 1)
+
+out, cod, api, _ = correr_ia("eh hola este mundo", falla=True)
+prueba("dictado API caída: limpieza local", "Hola este mundo.", out)
+prueba("dictado API caída: exit 0", 0, cod)
+
+# presupuesto agotado
+print("--- presupuesto ---")
+borrar_uso()
+servicio = Path(AGENT_ROOT) / "service"
+sys.path.insert(0, str(servicio))
+from lexa_bot import gasto as bg
+
+bg.registrar(
+    "claude-haiku-5-5",
+    input_tokens=10_000_000,
+    output_tokens=10_000_000,
+    uso_path=Path(USO),
+    ahora=datetime.fromisoformat(HOY + "T12:00:00"),
+)
+os.environ["LEXA_BOT_BUDGET_USD"] = "0.0000001"
+prueba("permitir False con presupuesto agotado", False, g.permitir("dictado"))
+out, cod, api, _ = correr_ia("eh hola este mundo", texto="NO DEBERIA")
+prueba("tope: pega limpieza local", "Hola este mundo.", out)
+prueba("tope: no llamó a la API", 0, api)
+os.environ["LEXA_BOT_BUDGET_USD"] = "60"
+
+# --- voz-gasto script ---
+print("--- voz-gasto ---")
+borrar_uso()
+borrar_uso()
+bg.registrar(
+    "claude-haiku-5-5", input_tokens=100, output_tokens=20,
+    uso_path=Path(USO), ahora=datetime.fromisoformat(HOY + "T12:00:00"),
+)
+out = subprocess.run([os.path.join(BIN, "voz-gasto")], capture_output=True, text=True).stdout
+lines = out.splitlines()
+prueba("voz-gasto: 3 líneas", 3, len(lines))
+prueba("voz-gasto: menciona Mes y Queda", True, any(l.startswith("Mes:") for l in lines) and any(l.startswith("Queda:") for l in lines))
+
+prueba(".env de mentira intacto", "LEXA_ANTHROPIC_KEY=clave-de-mentira\n", open(ENVF).read())
+
+# --- fail-closed: sin poder medir el gasto no hay IA paga ---
+print("--- fail-closed ---")
+import voz_aviso as _va
+_avisos = []
+_aviso_orig = _va.aviso
+_va.aviso = lambda *a, **k: _avisos.append(a)
+_gm_orig = voz_llm._gasto_mod
+_xdg_orig = os.environ.get("XDG_CACHE_HOME")
+os.environ["XDG_CACHE_HOME"] = os.path.join(TMP, "cache")
+
+
+def _no_mide():
+    raise RuntimeError("sin servicio")
+
+
+def _n_avisos():
+    return sum(1 for a in _avisos if "No puedo medir" in str(a))
+
+
+voz_llm._gasto_mod = _no_mide
+prueba("sin poder medir: voz_gasto.permitir False", False, g.permitir("dictado", voz=False))
+prueba("sin poder medir: avisó 1 vez", 1, _n_avisos())
+g.permitir("dictado", voz=False)
+g.permitir("comando", voz=False)
+prueba("avisa una sola vez por día", 1, _n_avisos())
+Path(TMP, "cache", "voz", "gasto-sin-medir").write_text("2000-01-01\n")
+g.permitir("dictado", voz=False)
+prueba("día nuevo: vuelve a avisar", 2, _n_avisos())
+_ensure_orig = g._ensure_llm_gasto
+
+
+def _ensure_roto():
+    raise RuntimeError("no hay voz_llm")
+
+
+g._ensure_llm_gasto = _ensure_roto
+prueba("ni voz_llm importa: permitir False", False, g.permitir("dictado", voz=False))
+g._ensure_llm_gasto = _ensure_orig
+voz_llm._gasto_mod = _gm_orig
+prueba("midiendo de nuevo: permitir True", True, g.permitir("dictado", voz=False))
+_va.aviso = _aviso_orig
+if _xdg_orig is None:
+    os.environ.pop("XDG_CACHE_HOME", None)
+else:
+    os.environ["XDG_CACHE_HOME"] = _xdg_orig
+
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"\ngasto {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

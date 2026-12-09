@@ -1,0 +1,12 @@
+{
+  "hora": "10:54", "fecha": "jue 5 nov",
+  "ws": {"n": 5, "activo": 2, "ocupados": [1, 2, 4]},
+  "ram": {"gib": 7.4, "texto": "7.4 GiB"},
+  "bateria": {"presente": true, "pct": 57, "cargando": false},
+  "wifi": {"conectado": true, "ssid": "Casa", "senal": 78},
+  "vpn": true,
+  "volumen": {"pct": 70, "mute": false},
+  "avisos": 3, "dnd": false,
+  "ticker": ["11:30 Grupo de estudio · en 36 min", "13:30 Taller de Cálculo", "Parcial 2 de MAT101 · martes 10", "3 mails importan hoy"],
+  "prueba": true
+}

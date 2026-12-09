@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# Estadísticas del dictado y de Lexa, tipo Wispr Flow. Todo local, 0 tokens.
+# Uso: voz-estadisticas          resumen en la terminal
+#      voz-estadisticas --json   lo mismo en JSON (lo usa voz-panel)
+# Lee ~/.local/state/voz/estadisticas.jsonl (voz-ia suma una línea por dictado, sin el texto), el log de Lexa
+# (~/.config/voz/log.txt, líneas "| OK") y el gasto de Claude/Anthropic de hoy (voz_gasto → uso.jsonl).
+# VOZ_ESTADISTICAS, VOZ_LOG y VOZ_HOY (AAAA-MM-DD) cambian las rutas y el día (tests).
+import collections
+import datetime
+import json
+import os
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import voz_dictado
+
+ESCRIBIR_PPM = 40   # palabras por minuto tipeando (promedio)
+HABLAR_PPM = 150    # palabras por minuto hablando
+
+
+def leer_dictados(path=None):
+    """Una entrada por dictado. Si todavía no hay estadísticas (nadie dictó desde que existen), usa el historial."""
+    out = []
+    ruta = pathlib.Path(path or voz_dictado.estadisticas_path())
+    if not ruta.exists():
+        for e in voz_dictado.leer_historial(n=voz_dictado.MAX_HISTORIAL):
+            out.append({"dia": str(e.get("fecha", ""))[:10], "app": e.get("app", ""),
+                        "palabras": len(str(e.get("texto", "")).split()), "fuente": "historial"})
+        return out
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            for linea in f:
+                try:
+                    e = json.loads(linea)
+                    e["dia"] = str(e.get("fecha", ""))[:10]
+                    e["palabras"] = int(e.get("palabras") or 0)
+                    out.append(e)
+                except (ValueError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def leer_ordenes(path=None):
+    """Días de las órdenes de Lexa que salieron bien (log.txt: "fecha hora | dicho | OK...")."""
+    dias = []
+    try:
+        with open(path or os.environ.get("VOZ_LOG") or os.path.expanduser("~/.config/voz/log.txt"),
+                  encoding="utf-8", errors="replace") as f:
+            for linea in f:
+                partes = linea.split(" | ")
+                if len(partes) >= 3 and partes[-1].startswith("OK"):
+                    dias.append(partes[0][:10])
+    except OSError:
+        pass
+    return dias
+
+
+def racha(dias, hoy):
+    """Días seguidos con al menos un dictado, contando hasta hoy (o hasta ayer si hoy todavía no)."""
+    dias = set(dias)
+    d = hoy if hoy.isoformat() in dias else hoy - datetime.timedelta(days=1)
+    n = 0
+    while d.isoformat() in dias:
+        n += 1
+        d -= datetime.timedelta(days=1)
+    return n
+
+
+def calcular(dictados=None, ordenes=None, hoy=None):
+    hoy = hoy or datetime.date.fromisoformat(os.environ.get("VOZ_HOY") or datetime.date.today().isoformat())
+    dictados = leer_dictados() if dictados is None else dictados
+    ordenes = leer_ordenes() if ordenes is None else ordenes
+    dictados = [e for e in dictados if e.get("fuente") != "edicion"]
+    semana = (hoy - datetime.timedelta(days=6)).isoformat()
+    total = sum(e["palabras"] for e in dictados)
+    apps = collections.Counter()
+    for e in dictados:
+        apps[(e.get("app") or "?").lower()] += e["palabras"]
+    por_dia = collections.Counter()
+    for e in dictados:
+        por_dia[e["dia"]] += e["palabras"]
+    ultimos = [(hoy - datetime.timedelta(days=i)).isoformat() for i in range(13, -1, -1)]
+    fuentes = collections.Counter(e.get("fuente", "?") for e in dictados)
+    sin_ia = fuentes["local"] + fuentes["snippet"]
+    con_ia = fuentes["ia"] + fuentes.get("claude", 0)
+    # Historial viejo podía usar otras etiquetas de fuente IA: contar como IA sin hardcodear el nombre.
+    otros_ia = sum(n for f, n in fuentes.items() if f not in ("local", "snippet", "historial", "edicion", "ia", "claude", "?"))
+    con_fuente = sin_ia + con_ia + otros_ia
+    return {
+        "hoy": hoy.isoformat(),
+        "palabras_hoy": por_dia[hoy.isoformat()],
+        "palabras_semana": sum(e["palabras"] for e in dictados if e["dia"] >= semana),
+        "palabras_total": total,
+        "dictados_total": len(dictados),
+        "minutos_ahorrados": round(total / ESCRIBIR_PPM - total / HABLAR_PPM),
+        "racha_dias": racha(por_dia, hoy),
+        "apps": apps.most_common(5),
+        "por_dia": [[d, por_dia[d]] for d in ultimos],
+        "sin_ia_pct": round(100 * sin_ia / con_fuente) if con_fuente else 0,
+        "ordenes_total": len(ordenes),
+        "ordenes_hoy": sum(1 for d in ordenes if d == hoy.isoformat()),
+        "claude_usd_hoy": _gasto_hoy(),
+    }
+
+
+def _gasto_hoy():
+    try:
+        import voz_gasto
+        return round(float(voz_gasto.leer()["usd"]), 4)
+    except Exception:
+        return None
+
+
+def miles(n):
+    return f"{n:,}".replace(",", ".")
+
+
+def plural(n, una, varias):
+    return f"{miles(n)} {una if n == 1 else varias}"
+
+
+def texto(e):
+    lineas = [
+        f"Hoy: {plural(e['palabras_hoy'], 'palabra dictada', 'palabras dictadas')} · "
+        f"{plural(e['ordenes_hoy'], 'orden', 'órdenes')} a Lexa",
+        f"Últimos 7 días: {miles(e['palabras_semana'])} palabras",
+        f"Total: {miles(e['palabras_total'])} palabras en {miles(e['dictados_total'])} dictados"
+        f" · {plural(e['ordenes_total'], 'orden', 'órdenes')} a Lexa",
+        f"Tiempo ahorrado vs. tipear: ~{miles(e['minutos_ahorrados'])} min",
+        f"Racha: {plural(e['racha_dias'], 'día', 'días seguidos')} dictando",
+    ]
+    if e["claude_usd_hoy"] is not None:
+        lineas.append(f"Claude hoy: {e['claude_usd_hoy']:.4f} USD".replace(".", ","))
+    if e["apps"]:
+        lineas.append("Apps: " + ", ".join(f"{a} {miles(n)}" for a, n in e["apps"]))
+    return "\n".join(lineas)
+
+
+def main():
+    e = calcular()
+    if "--json" in sys.argv[1:]:
+        print(json.dumps(e, ensure_ascii=False))
+    else:
+        print(texto(e))
+
+
+if __name__ == "__main__":
+    main()

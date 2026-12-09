@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# lexa: un solo comando para todo Lexa. Despacha a los scripts del repo sin moverlos.
+# Va a vivir como symlink (~/.local/bin/lexa -> <repo>/bin/lexa): resolvemos la raíz siguiendo links.
+# Si el script no está en el repo, cae al de ~/.local/bin. LEXA_PYTHON cambia el python (tests).
+set -u
+YO="$(readlink -f "${BASH_SOURCE[0]}")"
+RAIZ="$(dirname "$(dirname "$YO")")"
+LOCAL_BIN="${HOME:-/nonexistent}/.local/bin"
+
+AYUDA="lexa: comando único de Lexa
+
+  lexa [hub]                 abre la app (flow-lexa); lexa tareas --json, lexa hoy, lexa agenda... pasan tal cual
+  lexa dictar test           prueba del dictado
+  lexa hablar [...]          la voz de Lexa (voice/bin/voz)
+  lexa gasto                 gasto de IA
+  lexa estadisticas          estadísticas del dictado
+  lexa diccionario sync      sincroniza el diccionario con hyprwhspr
+  lexa atajos [...]          atajos de Hyprland (instalar, ver...)
+  lexa barra                 barra de Lexa
+  lexa doctor [--json] [--arreglar]   diagnóstico (solo lectura; --arreglar = botón Arreglar, sin sudo)
+  lexa config [--json]       cada ruta que usa Lexa y si existe (nunca muestra claves)
+  lexa actualizar [--comprobar]   actualiza Lexa ya; con --comprobar solo dice si hay una nueva (0 = hay, 1 = no hay, 2 = error)
+  lexa --version | --help"
+
+# Ejecuta <ruta relativa al repo>; si no existe, el mismo nombre en ~/.local/bin.
+correr() {
+    local rel="$1"; shift
+    local destino="$RAIZ/$rel"
+    if [ ! -f "$destino" ]; then
+        destino="$LOCAL_BIN/$(basename "$rel")"
+        if [ ! -f "$destino" ]; then
+            echo "lexa: no encuentro $rel (ni en $LOCAL_BIN)" >&2
+            exit 127
+        fi
+    fi
+    exec "$destino" "$@"
+}
+
+version() {
+    local v
+    v="$(head -1 "$RAIZ/VERSION" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$v" ] || v="$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' "$RAIZ/app/flow_lexa/__init__.py" 2>/dev/null | head -1)"
+    echo "lexa ${v:-desconocida}"
+}
+
+python_lexa() {  # doctor / config no necesitan GTK ni pantalla
+    cd "$RAIZ/app" 2>/dev/null || { echo "lexa: no encuentro $RAIZ/app" >&2; exit 127; }
+    PYTHONPATH="$RAIZ/app${PYTHONPATH:+:$PYTHONPATH}" exec "${LEXA_PYTHON:-python3}" -m flow_lexa.cli "$@"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    "" ) correr app/bin/flow-lexa ;;
+    hub) shift; correr app/bin/flow-lexa "$@" ;;
+    -h|--help|help|ayuda) echo "$AYUDA" ;;
+    -V|--version|version) version ;;
+    dictar)
+        shift
+        case "${1:-}" in
+            test) shift; correr dictation/bin/voz-test-dictado "$@" ;;
+            *) echo "uso: lexa dictar test" >&2; exit 2 ;;
+        esac ;;
+    hablar) shift; correr voice/bin/voz "$@" ;;
+    gasto) shift; correr dictation/bin/voz-gasto "$@" ;;
+    estadisticas|estadísticas) shift; correr dictation/bin/voz-estadisticas "$@" ;;
+    diccionario)
+        shift
+        case "${1:-}" in
+            sync) shift; correr dictation/bin/voz-sincronizar-diccionario "$@" ;;
+            *) echo "uso: lexa diccionario sync" >&2; exit 2 ;;
+        esac ;;
+    barra) shift; correr voice/bin/voz-barra "$@" ;;
+    doctor|config|actualizar) python_lexa "$@" ;;
+    *) correr app/bin/flow-lexa "$@" ;;  # tareas, hoy, agenda, atajos, cal, nota... los entiende flow-lexa
+esac

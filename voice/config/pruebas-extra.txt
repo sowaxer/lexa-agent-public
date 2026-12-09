@@ -1,0 +1,37 @@
+# Pruebas de config/comandos-extra.txt.ejemplo (comandos de ejemplo específicos del autor), mismo formato que pruebas.txt.
+# Algunas combinan comandos básicos con extra, así que corren contra los dos archivos concatenados (el extra primero: gana el primer comando que coincide):
+#   cd voice && cat config/comandos-extra.txt.ejemplo config/comandos.txt.ejemplo > "$TMPDIR/comandos-todos.txt"
+#   VOZ_BIN=$PWD/bin VOZ_COMANDOS="$TMPDIR/comandos-todos.txt" bin/voz-test config/pruebas-extra.txt
+abri mi proton mail y aparte entra a youtube y busca musica lexa=>setsid -f librewolf https://mail.proton.me ;; setsid -f xdg-open "https://www.youtube.com/results?search_query=musica"
+open proton meil lexa=>setsid -f librewolf https://mail.proton.me
+open yahoo finance and then the workspace free lesson=>setsid -f librewolf https://finance.yahoo.com ;; hyprctl dispatch 'hl.dsp.focus({ workspace = 3 })'
+abri noticias tambien abri proton vpn lexa=>setsid -f librewolf https://edition.cnn.com ;; setsid -f protonvpn-app
+Espero que abras Chrome, después el Gmail y también Netflix y el workspace dos, gracias Alexa=>setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" ;; setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://mail.google.com ;; setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" https://www.netflix.com ;; hyprctl dispatch 'hl.dsp.focus({ workspace = 2 })'
+Buscá el dólar hoy en Twitter, Lexa=>setsid -f librewolf "https://x.com/search?q=el+dolar+hoy"
+buscá inteligencia artificial en X, Lexa=>setsid -f librewolf "https://x.com/search?q=inteligencia+artificial"
+Buscá Breaking Bad en Netflix, Lexa=>setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" "https://www.netflix.com/search?q=breaking+bad"
+Buscá el recibo en mis mails, Lexa=>setsid -f librewolf "https://mail.proton.me/u/0/all-mail#keyword=el+recibo"
+Abrí Proton, Lexa=>setsid -f librewolf https://mail.proton.me
+No, yo quiero que abras mi email.=>setsid -f librewolf https://mail.proton.me
+VPN, Lexa=>setsid -f protonvpn-app
+Abrí la VPN, Lexa=>setsid -f protonvpn-app
+Abrí Proton BPN, Lexa=>setsid -f protonvpn-app
+Abrí el WhatsApp, Lexa=>setsid -f librewolf https://web.whatsapp.com
+Abrí guatsap, Lexa=>setsid -f librewolf https://web.whatsapp.com
+Abrir what's up, Lexa=>setsid -f librewolf https://web.whatsapp.com
+Abrí IG, Lexa=>setsid -f librewolf https://www.instagram.com
+Abrí tuiter, Lexa=>setsid -f librewolf https://x.com
+Abrí mis suscripciones, Lexa=>setsid -f librewolf https://www.youtube.com/feed/subscriptions
+Abrí mis repos, Lexa=>setsid -f librewolf https://github.com/repos
+Abrí ver cell, Lexa=>setsid -f librewolf https://vercel.com/dashboard
+Abrí verse, Lexa=>setsid -f librewolf https://vercel.com/dashboard
+Abrí mis proyectos de Supabase, Lexa=>setsid -f librewolf https://supabase.com/dashboard
+Abrí el Discord, Lexa=>setsid -f librewolf https://discord.com/app
+Abrir this cord, Lexa=>setsid -f librewolf https://discord.com/app
+Abrí kursor, Lexa=>setsid -f cursor
+Abrí el editor, Lexa=>setsid -f cursor
+Abrí Netflix, Lexa=>setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" https://www.netflix.com
+abrí un google docs nuevo lexa=>voz-manos doc-nuevo google
+nuevo google docs=>voz-manos doc-nuevo google
+abrí writer en blanco=>voz-manos doc-nuevo writer
+abrir el calendario=>setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://calendar.google.com

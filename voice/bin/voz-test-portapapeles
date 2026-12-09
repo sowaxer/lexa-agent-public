@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# voz_portapapeles: elige herramienta según la sesión (Wayland / X11 / GNOME) y avisa si falta. Con ejecutables falsos.
+import os
+import subprocess
+import sys
+import tempfile
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, AQUI)
+import voz_portapapeles as P  # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="voz-test-portapapeles.")
+LOG = os.path.join(TMP, "log")
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    bien = esperado == obtenido
+    ok += bien
+    print(("✅ " if bien else "❌ ") + nombre)
+    if not bien:
+        print(f"     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def falsos(*nombres):
+    d = tempfile.mkdtemp(dir=TMP)
+    for n in nombres:
+        with open(os.path.join(d, n), "w") as f:
+            f.write(f'#!/bin/sh\necho "{n} $*" >> "{LOG}"\n[ "{n}" = xclip ] && echo -n datos-x\n[ "{n}" = wl-paste ] && echo -n datos-w\nexit 0\n')
+        os.chmod(os.path.join(d, n), 0o755)
+    return d
+
+
+def entorno(sesion, escritorio, *herramientas):
+    os.environ["PATH"] = falsos(*herramientas)
+    os.environ["XDG_SESSION_TYPE"] = sesion
+    os.environ["XDG_CURRENT_DESKTOP"] = escritorio
+    P._avisados.clear()
+    open(LOG, "w").close()
+
+
+def log():
+    return open(LOG).read().strip().replace("\n", "|")
+
+
+entorno("wayland", "Hyprland", "wl-copy", "wl-paste", "wtype")
+P.escribir(b"hola")
+P.teclear(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
+prueba("wayland: wl-copy y wtype", "wl-copy |wtype -M ctrl -k v -m ctrl", log())
+prueba("wayland: wl-paste", b"datos-w", P.leer(True))
+
+entorno("x11", "XFCE", "xclip", "xdotool")
+P.escribir(b"hola")
+prueba("x11: xclip", True, log().startswith("xclip -selection clipboard -in"))
+prueba("x11: leer con xclip primaria", b"datos-x", P.leer(True))
+open(LOG, "w").close()
+P.teclear(["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"])
+prueba("x11: xdotool key ctrl+shift+v", "xdotool key --clearmodifiers ctrl+shift+v", log())
+
+open(LOG, "w").close()
+P.tipear("Ñandú ¿Qué? Ü")
+prueba("x11: mayúsculas no ASCII por key shift+ (xdotool type las pasa a minúscula)", True,
+       "shift+U00f1" in log() and "shift+U00fc" in log() and "andú ¿Qué?" in log())
+prueba("x11: tipear parte el texto", [("key", "shift+U00f1"), ("type", "andú "), ("key", "shift+U00e1")], P._xdo_trozos("Ñandú Á"))
+
+entorno("wayland", "GNOME", "wl-copy", "wl-paste", "wtype", "ydotool")
+P.teclear(["-M", "ctrl", "c", "-m", "ctrl"])
+prueba("GNOME: ydotool (no wtype), ctrl+c con evdev", "ydotool key 29:1 46:1 46:0 29:0", log())
+
+entorno("wayland", "KDE", "wl-copy", "wl-paste", "ydotool")
+P.teclear(["-k", "Return"])
+prueba("sin wtype: ydotool", "ydotool key 28:1 28:0", log())
+
+entorno("x11", "MATE")
+prueba("x11 sin xclip: leer da None, no explota", None, P.leer())
+prueba("x11 sin xclip: escribir da False", False, P.escribir(b"x"))
+prueba("x11 sin xdotool: teclear da False", False, P.tipear("hola"))
+prueba("x11: avisó falta xclip", True, any("xclip" in m for m in P._avisados))
+entorno("wayland", "sway")
+P.leer()
+prueba("wayland sin wl-clipboard: avisa", True, any("wl-clipboard" in m for m in P._avisados))
+
+print(f"portapapeles {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

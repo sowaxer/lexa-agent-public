@@ -1,0 +1,54 @@
+{
+ "reglas": [
+  {
+   "nombre": "(700,96) vidrio (panel de 593 centrado en 960) (barra 14 px más baja)",
+   "xy": [
+    700,
+    96
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "(650,110) fuera del panel != vidrio",
+   "xy": [
+    650,
+    110
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "título [680,90,1240,140] >= 30 px brillantes",
+   "caja": [
+    680,
+    90,
+    1240,
+    140
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "icono lav (círculo 40) en (692,135)",
+   "xy": [
+    692,
+    135
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  }
+ ]
+}

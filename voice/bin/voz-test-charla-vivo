@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Pruebas de voz-modo-charla-vivo: micrófono, Groq, Claude y voz de mentira. No gastan ni suenan."""
+import math, os, signal, stat, struct, subprocess, sys, tempfile, time
+BIN = os.path.dirname(os.path.realpath(__file__))
+ok = mal = 0
+def prueba(n, c, extra=""):
+    global ok, mal
+    if c: ok += 1; print("✅", n)
+    else: mal += 1; print("❌", n, str(extra)[:600])
+R = 16000
+def silencio(s): return bytes(int(s * R) * 2)
+def voz(s, a=4000): return b"".join(struct.pack("<h", int(a * math.sin(i * 0.2) * (0.6 + 0.4 * math.sin(i / 400)))) for i in range(int(s * R)))
+def stub(d, nombre, cuerpo):
+    p = os.path.join(d, nombre)
+    with open(p, "w") as f: f.write("#!/bin/bash\n" + cuerpo + "\n")
+    os.chmod(p, 0o755)
+def correr(audio, oidos, primera="Qué onda", hablar_seg=0.2, antes=None, term_en=None, silencio_cfg=15):
+    d = tempfile.mkdtemp(prefix="vivo-", dir=os.environ.get("XDG_RUNTIME_DIR"))
+    h = os.path.join(d, "hechos")
+    sb = os.path.join(d, "bin"); os.mkdir(sb)
+    stub(sb, "voz-hablar", f'echo "voz $*" >> {h}; if [ "$1" = --flujo ]; then while read -r l; do echo "dice $l" >> {h}; done; fi; sleep {hablar_seg}')
+    for c in ("voz-media", "voz-ir-a", "voz-tarjeta", "setsid", "voz-indicador", "hyprctl"): stub(sb, c, f'echo "{c} $*" >> {h}')
+    stub(sb, "pactl", 'echo "[]"')
+    with open(os.path.join(d, "audio.raw"), "wb") as f: f.write(audio)
+    with open(os.path.join(d, "mic.py"), "w") as f:
+        f.write("import sys,time\nd=open(sys.argv[1],'rb')\nwhile (c:=d.read(960)):\n sys.stdout.buffer.write(c);sys.stdout.buffer.flush();time.sleep(0.03)\n")
+    with open(os.path.join(d, "oidos"), "w") as f: f.write("\n".join(oidos) + "\n")
+    stub(sb, "transcribir", f'n=$(cat {d}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > {d}/n; sed -n "${{n}}p" {d}/oidos')
+    with open(os.path.join(d, "config.txt"), "w") as f: f.write(f"CHARLA_BURBUJA_SILENCIO={silencio_cfg}\n")
+    st = os.path.join(d, "status"); open(st, "w").write("false\n")
+    e = {**os.environ, "PATH": sb + ":" + os.environ["PATH"], "VOZ_CHARLA_FAKE": "1", "VOZ_CHARLA_FAKE_RESPUESTA": "Respuesta larga, con coma. Y otra frase.",
+         "VOZ_OIR_MIC": f"python3 {d}/mic.py {d}/audio.raw", "VOZ_OIR_TRANSCRIBIR": os.path.join(sb, "transcribir"), "VOZ_CONFIG": os.path.join(d, "config.txt"),
+         "VOZ_CHARLA_DEBUG": os.path.join(d, "dbg"), "VOZ_CHARLA_LOG": os.path.join(d, "log"), "VOZ_CHARLA_LOCK": os.path.join(d, "lock"),
+         "VOZ_CHARLA_HISTORIAL": os.path.join(d, "hist"), "VOZ_TARJETA": os.path.join(sb, "voz-tarjeta"), "VOZ_RECORDING_STATUS": st,
+         "VOZ_MODO_CLASE": os.path.join(d, "no-clase"), "XDG_RUNTIME_DIR": d, "PYTHONDONTWRITEBYTECODE": "1"}
+    os.makedirs(os.path.join(d, "voz"), exist_ok=True)
+    p = subprocess.Popen([os.path.join(BIN, "voz-modo-charla-vivo"), primera], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    if antes: antes(st, p)
+    if term_en:
+        time.sleep(term_en); p.send_signal(signal.SIGTERM)
+    try:
+        _o, err = p.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL); _o, err = p.communicate(); err = "COLGADO " + err
+    leer = lambda n: open(os.path.join(d, n)).read() if os.path.exists(os.path.join(d, n)) else ""
+    return dict(h=leer("hechos"), dbg=leer("dbg"), err=err, rc=p.returncode, lock=os.path.exists(os.path.join(d, "lock")), d=d)
+
+# dos turnos y chao
+r = correr(silencio(1) + voz(1) + silencio(2.5) + voz(1) + silencio(2.5) + voz(1) + silencio(2), ["Contame algo.", "Y te voy a decir, chao."])
+prueba("el primer turno viene de la burbuja y contesta", "texto='Qué onda' tipo=CHARLA" in r["dbg"], r["dbg"] + r["err"])
+prueba("oye el turno siguiente sin Lexa", "Contame algo." in r["dbg"], r["dbg"])
+prueba("habla en flujo por frases", "dice Respuesta larga, con coma." in r["h"] and "dice Y otra frase." in r["h"], r["h"])
+prueba("la despedida cierra sin decir Chau", "sale: chau" in r["dbg"] and "voz Chau" not in r["h"], r["dbg"] + r["h"])
+prueba("sale limpio y borra el lock", r["rc"] == 0 and not r["lock"], r)
+
+# Mezcla, Lexa sola, voz sin texto
+r = correr(silencio(1) + voz(1) + silencio(1.5) + voz(1) + silencio(1.5) + voz(1) + silencio(1.5) + voz(1) + silencio(1.5), ["Una comedia, pero subí el volumen al máximo.", "E Lexa", "", "chau"], hablar_seg=0.1)
+prueba("mezcla: ejecuta la orden", "voz-media volumen 100" in r["h"], r["h"] + r["dbg"])
+prueba("mezcla: y charla con el resto", "'una comedia'" in r["dbg"], r["dbg"])
+prueba("Lexa sola: Decime", "voz Decime." in r["h"], r["h"])
+prueba("voz sin texto: ¿Cómo?", "voz ¿Cómo?" in r["h"], r["h"] + r["dbg"])
+
+# Silencio
+r = correr(silencio(5), [], silencio_cfg=2)
+prueba("sale por silencio", "segundos de silencio" in r["dbg"], r["dbg"] + r["err"])
+
+# Interrupción: habla 4 s y se le habla encima
+r = correr(silencio(1.2) + voz(1.2, 9000) + silencio(2) + voz(1) + silencio(1.5), ["Pará, otra cosa.", "chau"], hablar_seg=6, silencio_cfg=20)
+prueba("interrumpirla corta el turno", "[vivo] interrumpida" in r["dbg"], r["dbg"] + r["h"])
+prueba("lo dicho encima es el turno nuevo", "Pará, otra cosa." in r["dbg"], r["dbg"])
+
+# Copilot
+def copilot(st, p):
+    time.sleep(1.2); open(st, "w").write("true\n"); time.sleep(1.5); open(st, "w").write("false\n")
+r = correr(silencio(1) + voz(1.5, 9000) + silencio(3) + voz(1) + silencio(1.5), ["chau"], hablar_seg=5, antes=copilot, silencio_cfg=20)
+prueba("Copilot: se calla y suelta el micrófono", "Copilot: se calla" in r["dbg"], r["dbg"])
+prueba("Copilot: no oye lo dictado y sigue después", "sale: chau" in r["dbg"], r["dbg"])
+
+# TERM
+r = correr(silencio(20), [], hablar_seg=8, term_en=1.5)
+prueba("TERM: sale sin lock", r["rc"] == 0 and not r["lock"] and "sale: F12" in r["dbg"], r)
+time.sleep(0.2)
+vivos = subprocess.run(["pgrep", "-f", r["d"]], capture_output=True, text=True).stdout.split()
+prueba("TERM: el micrófono no queda abierto", not vivos, vivos)
+
+# Transcripción adelantada: se usa si la pausa cierra el turno, y se tira si seguís hablando
+os.environ["VOZ_OIR_ADELANTO"] = "1"
+r = correr(silencio(1) + voz(1.5, 9000) + silencio(1.5), ["Hola che.", "Hola che."], silencio_cfg=2)
+prueba("adelanto: se usa al cerrar el turno", "adelanto usado" in r["dbg"] and "Hola che." in r["dbg"], r["dbg"] + r["err"])
+r = correr(silencio(1) + voz(1, 9000) + silencio(0.45) + voz(1, 9000) + silencio(1.5), ["Primera parte.", "Frase entera."], silencio_cfg=2)
+prueba("adelanto: seguir hablando lo descarta", "texto='Primera parte.'" not in r["dbg"] or "adelanto usado" not in r["dbg"], r["dbg"])
+os.environ.pop("VOZ_OIR_ADELANTO")
+
+print(f"vivo {ok}/{ok + mal} OK")
+sys.exit(0 if not mal else 1)

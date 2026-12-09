@@ -1,0 +1,18 @@
+# Correcciones de dictado: mal escuchado=correcto (lo mismo que diccionario.txt; se lee si existe).
+# Varias formas a la izquierda: mal1|mal2=correcto. Agregá las tuyas; voz-aprender propone más.
+
+rein me dis|rin mi dis|rid mi dis|rin me dis|rid me dis|rein mi dis|reed me dis|ri mi dis=read me this
+rinme dis|rinme this|rinmi dis|ridme dis|reinme dis=read me this
+alex a|a lex a|a lexa|e lexa|elexa|leksa|lek sa|lec sa|le xa|lex a|luxa|laksa|loxa|lexy|lexi|halexa|olexa|alixa|aliksa|aleksa|al exa|alexa=lexa
+woolcrome|ulchrom|ulchrome|wool chrome|wool crome=chrome
+a su estereo|sodo stereo|soda estereo|soda estreo|su de estereo|so de estereo|su stereo|show estero=soda stereo
+dale pelea|dale peda|dale plei|dale pley=dale play
+la extra|el exo|el exa|la exa=lexa
+moch charlie|moch charli|mocho charla|moto charla|mod charla=modo charla
+modestla|modesta la|modo estla=modo charla
+modolexa|modo lexá=modo lexa
+whats app|wasap|guasap=whatsapp
+git hub|guit hub=github
+you tube|yutub=youtube
+baja y volumen|bajar y volumen|bajale y volumen=baja volumen
+subi y volumen|sube y volumen|subir y volumen|subile y volumen=subi volumen

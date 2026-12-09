@@ -1,0 +1,7 @@
+#!/bin/sh
+# Lexa, solo en Budgie 10.10 (labwc): wtype tipea bien, pero los atajos con modificador (Ctrl+V) no llegan a las
+# apps y igual devuelve 0, así hyprwhspr cree que pegó y el dictado se pierde. Este wtype rechaza los atajos (-M)
+# para que hyprwhspr pegue con ydotool, que sí anda; lo demás va al wtype de verdad.
+case " $* " in *" -M "*) exit 1 ;; esac
+for w in /usr/bin/wtype /usr/local/bin/wtype; do [ -x "$w" ] && exec "$w" "$@"; done
+exit 127

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Pruebas del diccionario de Lexa (sitios, carpetas, navegador, terminal, último PDF) con los comandos de ejemplo:
+# en seco, sin audio, sin micrófono, sin IA. No abre nada. Nombres inventados.
+# VOZ_BIN / VOZ_COMANDOS / VOZ_CORRECCIONES permiten probar copias (por defecto, este repo).
+BIN="${VOZ_BIN:-$(cd "$(dirname "$(realpath "$0")")" && pwd)}"  # por defecto, este repo
+COMANDOS="${VOZ_COMANDOS:-$BIN/../config/comandos.txt.ejemplo}"
+CORRECCIONES="${VOZ_CORRECCIONES:-$BIN/../../dictation/config/correcciones.txt.ejemplo}"
+TMP=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/voz-test-diccionario.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+unset VOZ_IA
+export VOZ_TARJETA_PRUEBA=1
+
+# --- 1) Frases -> destino. NADA = no abre nada directo (sin match, o match parcial que voz no ejecuta solo). ---
+python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" > "$TMP/frases" <<'PY'
+import re, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+
+# Con los comandos de ejemplo del repo (los que recibe cualquier usuario nuevo): nada de cuentas ni apps del autor.
+NAV = "xdg-open "  # el navegador / gestor de archivos del sistema
+CASOS = [
+    (NAV + "https://github.com", ["abrí github", "abrí git hub", "abrir github", "open github"]),
+    (NAV + "https://www.youtube.com", ["abrí youtube", "open youtube"]),
+    (NAV + "https://www.google.com/search?q=cuanto+es+2+mas+2", ["google cuánto es 2 más 2"]),
+    (NAV + "https://www.google.com/search?q=recetas+de+pizza", ["google recetas de pizza", "buscá recetas de pizza en google"]),
+    ("voz-spotify https://open.spotify.com", ["abrí spotify", "poné música"]),
+    ("voz-ultimo-pdf", ["abrí el último pdf", "abrí el último documento"]),
+    (NAV + "~/Documents", ["abrí documentos", "abrí mi biblioteca"]),
+    (NAV + "~/Downloads", ["abrí descargas", "open downloads"]),
+    ("voz-app navegador", ["abrí el navegador", "open the browser"]),
+    ("voz-app terminal", ["abrí una terminal", "abrí la terminal"]),
+    ("NADA", ["equis", "equis cosas para hacer", "ari tiene frío", "ariel come pan", "el mar está lindo",
+              "el mail de pepe llegó tarde", "tengo un mail nuevo", "los docs están listos", "mi biblioteca es grande"]),
+]
+
+
+def destino(c):
+    if not c.startswith("setsid -f "):
+        return c
+    c = c[len("setsid -f "):]
+    m = re.match(r'google-chrome-stable --profile-directory="([^"]+)" ?(.*)', c)
+    return f"chrome {m.group(1)} {m.group(2)}".strip() if m else c.replace('"', "")
+
+
+ok = total = 0
+for esperado, frases in CASOS:
+    for f in frases:
+        _, _, status, res, texto = v.procesar(f, sys.argv[2], sys.argv[3], usar_ia=False)
+        entero = status == "MATCH" and v.cobertura(texto, res) > 0.5
+        obtenido = " ;; ".join(destino(c) for _, c in res) if entero else "NADA"
+        total += 1
+        if obtenido == esperado:
+            ok += 1
+            print(f"✅ {f} → {obtenido}")
+        else:
+            print(f"❌ {f}\n     esperado:  {esperado}\n     obtenido:  {obtenido}")
+print(f"RESUMEN {ok} {total}")
+PY
+grep -v '^RESUMEN' "$TMP/frases"
+read -r _ OK TOTAL < <(grep '^RESUMEN' "$TMP/frases")
+OK=${OK:-0}; TOTAL=${TOTAL:-1}
+
+prueba() {  # nombre, esperado, obtenido
+    TOTAL=$((TOTAL + 1))
+    if [ "$2" = "$3" ]; then OK=$((OK + 1)); echo "✅ $1"
+    else echo "❌ $1"; echo "     esperado:  '$2'"; echo "     obtenido:  '$3'"; fi
+}
+
+# --- 2) voz-ultimo-pdf en seco: carpeta inventada, no abre nada ---
+D="$TMP/descargas"; mkdir "$D"
+export VOZ_SECO=1 VOZ_PDF_DIR="$D" VOZ_SOFFICE=true   # "true" = un programa que existe; en seco no se ejecuta
+prueba "sin PDFs: avisa y no abre nada" "[aviso] No hay ningún PDF en Descargas" "$("$BIN/voz-ultimo-pdf")"
+printf '%%PDF-1.7 inventado\n' > "$D/viejo.pdf";            touch -d '3 days ago' "$D/viejo.pdf"
+printf '%%PDF-1.7 inventado\n' > "$D/nuevo inventado.PDF";   touch -d '2 days ago' "$D/nuevo inventado.PDF"
+printf 'esto no es un pdf\n'   > "$D/disfrazado.pdf";        touch -d '1 day ago'  "$D/disfrazado.pdf"
+printf '%%PDF-1.7 inventado\n' > "$D/informe.docx"
+printf 'texto\n'               > "$D/notas.txt"
+mkdir "$D/carpeta.pdf"
+prueba "abre el .pdf más reciente (no .docx, .txt, carpetas ni falsos PDF)" "[abriría con LibreOffice Draw] $D/nuevo inventado.PDF" "$("$BIN/voz-ultimo-pdf")"
+prueba "sin LibreOffice: cartel y no abre nada" "[aviso] No encuentro LibreOffice (soffice): no abro el PDF" "$(VOZ_SOFFICE=programa-inventado-que-no-existe "$BIN/voz-ultimo-pdf")"
+prueba "nunca usa xdg-open ni el navegador" "0" "$(grep -v '^#' "$BIN/voz-ultimo-pdf" | grep -c 'xdg-open\|chrome\|librewolf')"
+prueba "voz-ultimo-pdf no está bloqueado y sale de comandos.txt" "True" "$(python3 - "$BIN" "$COMANDOS" <<'PY'
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import voz_clave as v
+print(v.comando_permitido("voz-ultimo-pdf", sys.argv[2]))
+PY
+)"
+
+echo
+echo "diccionario $OK/$TOTAL OK"
+[ "$OK" = "$TOTAL" ]

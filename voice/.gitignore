@@ -1,0 +1,28 @@
+# Secretos y datos personales: nunca al repo
+.env
+*.key
+contactos.txt
+aprendidas.txt
+snippets.txt
+diccionario.txt
+estilos.txt
+edicion.txt
+rechazadas.txt
+log.txt
+*.log
+
+# Audios
+*.wav
+*.raw
+*.oga
+*.mp3
+
+# Backups
+*.bak*
+
+# Config personal (ZONA) y contadores/búsquedas
+config.txt
+*.count
+ultima-busqueda.*
+__pycache__/
+.obrero/

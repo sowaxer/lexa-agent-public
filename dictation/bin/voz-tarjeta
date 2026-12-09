@@ -1,0 +1,2297 @@
+#!/usr/bin/env python3
+# Tarjetas de vidrio de Lexa (aviso, respuesta, confirmar, charla) sobre Hyprland.
+# Una ventana gtk4-layer-shell por invocación (proceso corto, sin daemon), capa OVERLAY,
+# namespace lexa-tarjeta. Si GTK o layer-shell fallan: notify-send o zenity --question
+# (charla: no hace nada y sale 0).
+#   voz-tarjeta aviso TITULO [SUBTITULO] [--segundos N=4] [--id aviso]
+#   voz-tarjeta respuesta TEXTO [--titulo Lexa] [--consulta Q] [--fuentes a.com,b.org]
+#                              [--segundos N=0] [--centro] [--id NOMBRE]
+#   voz-tarjeta confirmar PREGUNTA [DETALLE] [--segundos 20] [--cerca X,Y]
+#                              [--si Tocar] [--no No] [--id NOMBRE]
+#   voz-tarjeta mirar PREGUNTA [--miniatura RUTA] [--segundos N=45] [--id ojos]   (la de voz-ojos mirar)
+#   voz-tarjeta charla [--id charla]
+#   voz-tarjeta charla-enviar JSON
+#   voz-tarjeta cerrar NOMBRE
+# --id: una sola tarjeta por nombre (reemplaza la anterior). Pid en
+# $XDG_RUNTIME_DIR/voz/tarjeta-NOMBRE.pid; al matar se verifica /proc/PID/cmdline.
+# mirar: una tarjeta oscura (lavanda) con la pregunta, la miniatura de lo que Lexa miró y "Pensando"; lee por stdin líneas
+# JSON: {"texto": TODO lo visible} (reemplaza), {"fin":1,"texto":...,"opciones":[{nombre,precio,motivo,recomendada}]},
+# {"error":"..."}. EOF = fin. Las opciones solo ofrecen buscar el NOMBRE en Google (abrir_google); jamás una URL del
+# modelo. --segundos cuenta desde el fin. La miniatura (en $XDG_RUNTIME_DIR/voz) se borra al cerrar. Tema claro:
+# VOZ_TARJETA_TEMA=claro. Si GTK falla sale con 3. Sale 0 al cerrar.
+# Charla: ventana persistente; lee $XDG_RUNTIME_DIR/voz/charla.fifo (lo crea).
+# Mensajes: {"estado":"escuchando|pensando|hablando"}, {"yo":"..."}, {"lexa":"..."}, {"cerrar":1}.
+# Esc/X manda SIGTERM a $XDG_RUNTIME_DIR/voz/modo-charla.pid si existe.
+# charla-enviar escribe una línea al FIFO sin bloquear (sin lector: sale 0).
+# Texto con prefijo b64: = base64 url-safe. VOZ_TARJETA_PRUEBA=1 no abre ventana: una línea JSON.
+# Confirmar en prueba: VOZ_TARJETA_RESPUESTA=si|no. Exit: 0 Tocar/aviso/respuesta/charla; 1 No/Escape/tiempo; 2 uso.
+import base64
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_path  # noqa: F401,E402
+import threading
+import time
+import urllib.parse
+
+USO = """uso: voz-tarjeta aviso TITULO [SUBTITULO] [--segundos N] [--id aviso]
+       voz-tarjeta respuesta TEXTO [--titulo Lexa] [--consulta Q] [--fuentes a.com,b.org] [--segundos N] [--centro] [--id NOMBRE]
+       voz-tarjeta confirmar PREGUNTA [DETALLE] [--segundos N] [--cerca X,Y] [--si Tocar] [--no No] [--id NOMBRE]
+       voz-tarjeta mirar PREGUNTA [--miniatura RUTA] [--segundos N] [--id NOMBRE]
+       voz-tarjeta charla [--id charla]
+       voz-tarjeta charla-enviar JSON
+       voz-tarjeta cerrar NOMBRE"""
+
+ANCHO_DERECHA = 430
+ANCHO_CENTRO = 650
+ANCHO_CONFIRMAR = 400
+ANCHO_CHARLA = 200
+MARGEN_SOMBRA = 24
+MARGEN_ESQUINA = 40
+NS = "lexa-tarjeta"
+ESTADOS_CHARLA = ("escuchando", "pensando", "hablando")
+TEXTOS_ESTADO = {
+    "escuchando": "Te escucho",
+    "pensando": "Pensando",
+    "hablando": "Hablando",
+}
+
+CSS = """
+window.lexa-tarjeta, window.lexa-tarjeta * {
+    font-family: "Figtree", "Adwaita Sans", "Cantarell", sans-serif;
+    letter-spacing: -0.15px;
+    font-weight: 450;
+}
+label.titulo, label.titulo-confirmar, label.hoy-saludo {
+    font-weight: 650;
+    letter-spacing: -0.35px;
+}
+window.lexa-tarjeta {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}
+box.tarjeta {
+    /* 0.90: sobre un fondo de pantalla oscuro, más transparente se ve gris (la maqueta era sobre fondo claro). */
+    background-color: rgba(238, 240, 244, 0.80);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.70) 0%,
+                                      rgba(255, 255, 255, 0.25) 45%,
+                                      rgba(255, 255, 255, 0.08) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.90);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90),
+                0 0 0 1px rgba(16, 18, 27, 0.08),
+                0 2px 6px rgba(16, 18, 27, 0.06),
+                0 18px 40px rgba(16, 18, 27, 0.22);
+}
+box.tarjeta.aviso { border-radius: 26px; padding: 18px 22px 18px 16px; }
+label.cuerpo-aviso { color: #2c2c2e; font-size: 16px; }
+box.tarjeta.hoy { border-radius: 26px; padding: 20px 22px 16px; }
+label.hoy-saludo { color: #1d1d1f; font-weight: 600; font-size: 19px; }
+label.hoy-fecha { color: #6e6e73; font-size: 13px; }
+label.hoy-seccion {
+    color: #8e8e93; font-size: 11px; font-weight: 700; letter-spacing: 0.9px;
+}
+label.hoy-hora { color: #1d1d1f; font-weight: 600; font-size: 15px; font-feature-settings: "tnum"; }
+label.hoy-item { color: #1d1d1f; font-size: 15px; }
+label.hoy-lugar { color: #6e6e73; font-size: 12.5px; }
+label.hoy-vacio { color: #8e8e93; font-size: 14px; }
+label.hoy-pie { color: #6e6e73; font-size: 12.5px; }
+label.hoy-punto { color: #a3a9b4; font-size: 15px; }
+label.hoy-pastilla {
+    color: #3a3a3c; font-size: 12px; font-weight: 600;
+    background-color: rgba(118, 118, 128, 0.14);
+    border-radius: 10px; padding: 2px 8px;
+}
+box.hoy-linea { min-height: 1px; background-color: rgba(60, 60, 67, 0.12); }
+box.tarjeta.respuesta { border-radius: 26px; padding: 19px 22px 17px; }
+box.tarjeta.centro { border-radius: 29px; padding: 10px; }
+box.tarjeta.confirmar { border-radius: 29px; padding: 24px; }
+box.tarjeta.charla { border-radius: 26px; padding: 8px 12px 12px; }
+label.titulo { color: #1d1d1f; font-weight: 600; font-size: 17px; }
+label.titulo-confirmar { color: #1d1d1f; font-weight: 600; font-size: 20px; }
+label.subtitulo, label.meta, label.segundos, label.etiqueta {
+    color: #4a4a4f; font-size: 14px;
+}
+label.etiqueta { font-weight: 600; letter-spacing: 0.4px; }
+label.cuerpo { color: #1d1d1f; font-size: 18px; }
+label.cuerpo-grande { color: #1d1d1f; font-size: 23px; }
+label.estado-charla {
+    color: #6e6e73; font-size: 12px; font-weight: 600; letter-spacing: 0.6px;
+    text-transform: uppercase;
+}
+label.yo-charla { color: #6e6e73; font-size: 16px; }
+label.lexa-charla { color: #1d1d1f; font-size: 15px; }
+box.burbuja-lexa {
+    background-color: rgba(118, 118, 128, 0.10);
+    border-radius: 20px;
+    padding: 12px 14px;
+}
+box.cerrar-hit {
+    min-width: 34px; min-height: 34px;
+    border-radius: 17px;
+    background-color: rgba(118, 118, 128, 0.12);
+}
+label.consulta { color: #1d1d1f; font-size: 18px; }
+label.chip { color: #1d1d1f; font-size: 14px; }
+label.cerrar-x { color: #2c2c2e; font-size: 19px; font-weight: 600; }
+box.barra-consulta {
+    background-color: rgba(118, 118, 128, 0.10);
+    border-radius: 22px;
+    padding: 0 14px;
+    min-height: 58px;
+}
+box.chip {
+    background-color: rgba(118, 118, 128, 0.12);
+    border-radius: 17px;
+    padding: 0 12px 0 7px;
+    min-height: 34px;
+}
+box.chip-punto {
+    background-color: #FFFFFF;
+    border-radius: 10px;
+    min-width: 19px;
+    min-height: 19px;
+    box-shadow: 0 0 0 1px rgba(16, 18, 27, 0.12);
+}
+box.sep { background-color: rgba(16, 18, 27, 0.10); min-height: 1px; }
+button.boton-vidrio, button.boton-vidrio:hover, button.boton-vidrio:active,
+button.boton-vidrio:focus, button.boton-vidrio:checked {
+    background: rgba(118, 118, 128, 0.12);
+    background-image: none;
+    color: #1d1d1f;
+    border: none;
+    border-radius: 999px;
+    min-height: 38px;
+    padding: 0 17px;
+    box-shadow: none;
+    outline: none;
+    font-weight: 500;
+    font-size: 16px;
+}
+button.boton-vidrio:hover, button.boton-vidrio:focus {
+    background: rgba(118, 118, 128, 0.20);
+}
+button.boton-alto { min-height: 43px; border-radius: 22px; }
+button.boton-confirmar { min-height: 53px; border-radius: 26px; font-weight: 600; font-size: 17px; }
+button.cerrar {
+    min-width: 34px; min-height: 34px;
+    padding: 0; border-radius: 17px;
+}
+button.boton-principal, button.boton-principal:hover, button.boton-principal:active,
+button.boton-principal:focus {
+    background: #1d1d1f;
+    background-image: none;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 999px;
+    min-height: 43px;
+    padding: 0 22px;
+    box-shadow: none;
+    outline: none;
+    font-weight: 600;
+    font-size: 16px;
+}
+button.boton-principal.boton-confirmar { min-height: 53px; border-radius: 26px; font-size: 17px; }
+/* mirar: vidrio oscuro con lavanda #CDBEFA (tema claro: tinta #2A2145) */
+box.tarjeta.mirar { border-radius: 26px; padding: 16px 18px 14px; }
+box.tarjeta.mirar-oscuro {
+    background-color: rgba(21, 20, 27, 0.86);
+    background-image: linear-gradient(180deg, rgba(205, 190, 250, 0.10) 0%, rgba(205, 190, 250, 0.02) 55%,
+                                      rgba(0, 0, 0, 0) 100%);
+    border: 1px solid rgba(205, 190, 250, 0.20);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 6px rgba(0, 0, 0, 0.25),
+                0 18px 40px rgba(0, 0, 0, 0.45);
+}
+box.tarjeta.mirar-claro {
+    background-color: rgba(244, 242, 250, 0.88);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.70) 0%, rgba(255, 255, 255, 0.10) 100%);
+    border: 1px solid rgba(42, 33, 69, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(42, 33, 69, 0.08),
+                0 18px 40px rgba(42, 33, 69, 0.22);
+}
+.mirar-oscuro label.m-titulo, .mirar-oscuro label.m-reco, .mirar-oscuro label.m-precio { color: #CDBEFA; }
+.mirar-claro label.m-titulo, .mirar-claro label.m-reco, .mirar-claro label.m-precio { color: #2A2145; }
+label.m-titulo { font-weight: 650; font-size: 16px; }
+.mirar-oscuro label.m-pregunta { color: #F2EFFA; }
+.mirar-claro label.m-pregunta { color: #2A2145; }
+label.m-pregunta { font-weight: 600; font-size: 16px; }
+.mirar-oscuro label.m-cuerpo, .mirar-oscuro label.m-nombre { color: #E6E3F0; }
+.mirar-claro label.m-cuerpo, .mirar-claro label.m-nombre { color: #2A2145; }
+label.m-cuerpo { font-size: 16px; }
+label.m-nombre { font-size: 15px; font-weight: 650; }
+.mirar-oscuro label.m-meta, .mirar-oscuro label.m-motivo, .mirar-oscuro label.m-estado { color: #9E9AAE; }
+.mirar-claro label.m-meta, .mirar-claro label.m-motivo, .mirar-claro label.m-estado { color: #6B6485; }
+label.m-meta, label.m-estado { font-size: 13px; }
+label.m-motivo { font-size: 13.5px; }
+label.m-precio, label.m-reco {
+    font-size: 12px; font-weight: 650; border-radius: 9px; padding: 1px 8px;
+    background-color: rgba(205, 190, 250, 0.14);
+}
+.mirar-claro label.m-precio, .mirar-claro label.m-reco { background-color: rgba(42, 33, 69, 0.10); }
+box.m-mini { border-radius: 14px; background-color: rgba(205, 190, 250, 0.08); }
+box.m-opcion { border-radius: 16px; padding: 10px 10px 10px 12px; }
+.mirar-oscuro box.m-opcion { background-color: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.06); }
+.mirar-claro box.m-opcion { background-color: rgba(42, 33, 69, 0.05); border: 1px solid rgba(42, 33, 69, 0.07); }
+.mirar-oscuro box.m-opcion.m-recomendada {
+    background-color: rgba(205, 190, 250, 0.13); border: 1px solid rgba(205, 190, 250, 0.55);
+}
+.mirar-claro box.m-opcion.m-recomendada {
+    background-color: rgba(42, 33, 69, 0.09); border: 1px solid rgba(42, 33, 69, 0.55);
+}
+.mirar-oscuro button.boton-vidrio, .mirar-oscuro button.boton-vidrio:hover, .mirar-oscuro button.boton-vidrio:focus {
+    background: rgba(205, 190, 250, 0.12); color: #E6E3F0;
+}
+.mirar-oscuro button.boton-vidrio:hover { background: rgba(205, 190, 250, 0.22); }
+.mirar-claro button.boton-vidrio, .mirar-claro button.boton-vidrio:hover, .mirar-claro button.boton-vidrio:focus {
+    background: rgba(42, 33, 69, 0.08); color: #2A2145;
+}
+.mirar-claro button.boton-vidrio:hover { background: rgba(42, 33, 69, 0.16); }
+.mirar-oscuro button.m-destacado, .mirar-oscuro button.m-destacado:hover, .mirar-oscuro button.m-destacado:focus {
+    background: #CDBEFA; color: #1A1626; font-weight: 650;
+}
+.mirar-claro button.m-destacado, .mirar-claro button.m-destacado:hover, .mirar-claro button.m-destacado:focus {
+    background: #2A2145; color: #F4F2FA; font-weight: 650;
+}
+button.m-buscar { min-height: 32px; padding: 0 14px; font-size: 14px; }
+.mirar-oscuro label.cerrar-x { color: #E6E3F0; }
+.mirar-claro label.cerrar-x { color: #2A2145; }
+progressbar.cuenta trough {
+    min-height: 3px; background-color: rgba(118, 118, 128, 0.18);
+    border: none; border-radius: 2px; padding: 0;
+}
+progressbar.cuenta progress {
+    min-height: 3px; background-color: #1d1d1f; border-radius: 2px; border: none;
+}
+"""
+
+
+
+DRAG_UMBRAL = 4
+
+
+def _run_base():
+    """$XDG_RUNTIME_DIR; sin él, ~/.cache/voz/run (0700, nuestro y no symlink). Nunca /tmp suelto."""
+    d = os.environ.get("XDG_RUNTIME_DIR")
+    if d:
+        return d
+    d = os.path.join(os.path.expanduser("~"), ".cache", "voz", "run")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+            if st.st_mode & 0o077:
+                os.chmod(d, 0o700)
+            return d
+    except OSError:
+        pass
+    return d  # mismo camino que los demás scripts (si no se pudo crear, fallará al escribir, no en otro dir)
+
+
+def es_arrastre(dx, dy, umbral=DRAG_UMBRAL):
+    try:
+        dx, dy, umbral = float(dx), float(dy), float(umbral)
+    except (TypeError, ValueError):
+        return False
+    return math.hypot(dx, dy) >= umbral
+
+
+def parsear_posicion(xs, ys):
+    try:
+        if xs is None or ys is None or str(xs).strip() == "" or str(ys).strip() == "":
+            return None
+        return int(xs), int(ys)
+    except (TypeError, ValueError):
+        return None
+
+
+def parsear_posicion_xy(s):
+    s = str(s or "").strip()
+    if "," not in s:
+        return None
+    a, b = s.split(",", 1)
+    return parsear_posicion(a, b)
+
+
+def clamp_posicion(x, y, mon_w, mon_h, pill_w, pill_h):
+    try:
+        x, y = int(round(float(x))), int(round(float(y)))
+        mon_w, mon_h = int(mon_w), int(mon_h)
+        pill_w, pill_h = int(pill_w), int(pill_h)
+    except (TypeError, ValueError):
+        return 0, 0
+    max_x = max(0, mon_w - pill_w)
+    max_y = max(0, mon_h - pill_h)
+    return max(0, min(x, max_x)), max(0, min(y, max_y))
+
+
+def _config_voz_dir():
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "voz")
+
+
+def path_pos_charla():
+    return os.path.join(_config_voz_dir(), "tarjeta-charla.pos")
+
+
+def leer_posicion_charla():
+    path = path_pos_charla()
+    try:
+        with open(path, encoding="utf-8") as f:
+            return parsear_posicion_xy(f.read())
+    except OSError:
+        return None
+
+
+def guardar_posicion_charla(x, y):
+    path = path_pos_charla()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{int(x)},{int(y)}\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return int(x), int(y)
+
+
+def posicion_default_charla(mon_w, mon_h, w, h):
+    """Esquina superior derecha con margen, como la tarjeta fija actual."""
+    try:
+        mon_w, mon_h, w, h = int(mon_w), int(mon_h), int(w), int(h)
+    except (TypeError, ValueError):
+        return MARGEN_ESQUINA, MARGEN_ESQUINA
+    x = max(0, mon_w - w - MARGEN_ESQUINA)
+    y = MARGEN_ESQUINA
+    return x, y
+
+
+def cursor_global():
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        r = subprocess.run(
+            ["hyprctl", "cursorpos"],
+            capture_output=True, text=True, timeout=0.15, check=False,
+        )
+        s = (r.stdout or "").strip().replace(" ", "")
+        if r.returncode == 0 and "," in s:
+            a, b = s.split(",", 1)
+            return float(a), float(b)
+    except Exception:
+        pass
+    return None
+
+
+def monitor_tam_gdk(Gdk, win=None):
+    display = Gdk.Display.get_default()
+    if display is None:
+        return 1920, 1080
+    mon = None
+    try:
+        if win is not None:
+            surf = win.get_surface()
+            if surf is not None:
+                mon = display.get_monitor_at_surface(surf)
+    except Exception:
+        mon = None
+    if mon is None:
+        try:
+            mons = display.get_monitors()
+            if mons.get_n_items() > 0:
+                mon = mons.get_item(0)
+        except Exception:
+            mon = None
+    if mon is None:
+        return 1920, 1080
+    geo = mon.get_geometry()
+    return int(geo.width), int(geo.height)
+
+
+def wid_tam(w):
+    try:
+        ww = int(w.get_width() or 0)
+        hh = int(w.get_height() or 0)
+    except Exception:
+        ww = hh = 0
+    return max(ww, 80), max(hh, 40)
+
+
+def aplicar_posicion_libre(Gtk4LayerShell, Edge, win, x, y):
+    Gtk4LayerShell.set_anchor(win, Edge.TOP, True)
+    Gtk4LayerShell.set_anchor(win, Edge.LEFT, True)
+    Gtk4LayerShell.set_anchor(win, Edge.BOTTOM, False)
+    Gtk4LayerShell.set_anchor(win, Edge.RIGHT, False)
+    Gtk4LayerShell.set_margin(win, Edge.TOP, max(0, int(y)))
+    Gtk4LayerShell.set_margin(win, Edge.LEFT, max(0, int(x)))
+    Gtk4LayerShell.set_margin(win, Edge.BOTTOM, 0)
+    Gtk4LayerShell.set_margin(win, Edge.RIGHT, 0)
+
+
+def es_boton_o_cerrar(widget):
+    w = widget
+    while w is not None:
+        try:
+            name = type(w).__name__
+        except Exception:
+            name = ""
+        if name in ("Button", "MenuButton"):
+            return True
+        try:
+            cls = list(w.get_css_classes() or [])
+        except Exception:
+            cls = []
+        if "cerrar-hit" in cls or "cerrar" in cls:
+            return True
+        try:
+            w = w.get_parent()
+        except Exception:
+            break
+    return False
+
+
+def set_cursor(widget, nombre):
+    try:
+        widget.set_cursor_from_name(nombre)
+    except Exception:
+        pass
+
+
+class Estado:
+    codigo = 0
+    app = None
+    silencio = False  # charla: cierre por FIFO/pid, no SIGTERM al modo charla
+
+
+def uso():
+    print(USO, file=sys.stderr)
+    return 2
+
+
+def decodificar(s):
+    """Texto plano o 'b64:' + base64 url-safe (con o sin padding)."""
+    if not s or not str(s).startswith("b64:"):
+        return s or ""
+    bruto = str(s)[4:]
+    pad = "=" * ((4 - len(bruto) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(bruto + pad).decode("utf-8")
+    except Exception:
+        return s
+
+
+def numero(s):
+    try:
+        n = float(s)
+    except (TypeError, ValueError):
+        raise ValueError("numero")
+    if not math.isfinite(n) or n < 0:
+        raise ValueError("numero")
+    return n
+
+
+def parse_cerca(s):
+    if s is None or not str(s).strip():
+        raise ValueError("cerca")
+    partes = [p.strip() for p in str(s).split(",")]
+    if len(partes) != 2 or not partes[0] or not partes[1]:
+        raise ValueError("cerca")
+    try:
+        x, y = float(partes[0]), float(partes[1])
+    except ValueError:
+        raise ValueError("cerca")
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise ValueError("cerca")
+    return (entero_si_cabe(x), entero_si_cabe(y))
+
+
+def entero_si_cabe(n):
+    n = float(n)
+    return int(n) if n.is_integer() else n
+
+
+_ID_OK = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validar_id(nombre):
+    """Nombre de tarjeta: letras, números, punto, _ y -. Sin barras (el pid va a un archivo)."""
+    nombre = str(nombre)
+    if not nombre or nombre in (".", "..") or not _ID_OK.fullmatch(nombre):
+        raise ValueError("uso")
+    return nombre
+
+
+def pid_path(nombre):
+    run = _run_base()
+    return os.path.join(run, "voz", f"tarjeta-{nombre}.pid")
+
+
+def leer_pid(path):
+    try:
+        t = open(path, encoding="utf-8").read().strip()
+        pid = int(t)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def es_voz_tarjeta(pid):
+    """True si /proc/PID/cmdline es voz-tarjeta (evita matar un pid reciclado)."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            raw = f.read()
+        if not raw:
+            return False
+        cmd = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+        return "voz-tarjeta" in cmd
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _vivo(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _unlink(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def cerrar_por_id(nombre):
+    """Mata la tarjeta anterior con ese id si el pid sigue siendo voz-tarjeta."""
+    try:
+        nombre = validar_id(nombre)
+    except ValueError:
+        return
+    path = pid_path(nombre)
+    pid = leer_pid(path)
+    if pid is None:
+        _unlink(path)
+        return
+    if pid == os.getpid():
+        return  # reentrada por LD_PRELOAD: no suicidarse ni borrar el pid
+    if es_voz_tarjeta(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(8):
+            if not _vivo(pid):
+                break
+            time.sleep(0.05)
+    _unlink(path)
+
+
+def guardar_pid(nombre):
+    path = pid_path(nombre)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.chmod(os.path.dirname(path), 0o700)
+    except OSError:
+        pass
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()) + "\n")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def borrar_pid_si_mio(nombre):
+    path = pid_path(nombre)
+    if leer_pid(path) == os.getpid():
+        _unlink(path)
+
+
+def fifo_charla_path():
+    run = _run_base()
+    return os.path.join(run, "voz", "charla.fifo")
+
+
+def pid_modo_charla_path():
+    run = _run_base()
+    return os.path.join(run, "voz", "modo-charla.pid")
+
+
+def asegurar_fifo(path=None):
+    """Crea $XDG_RUNTIME_DIR/voz/charla.fifo si falta. Si hay un archivo común, lo reemplaza."""
+    path = path or fifo_charla_path()
+    d = os.path.dirname(path)
+    try:
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    try:
+        st = os.lstat(path)
+        if stat.S_ISFIFO(st.st_mode):
+            return path
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return path
+    try:
+        os.mkfifo(path, 0o600)
+    except FileExistsError:
+        pass
+    except OSError:
+        pass
+    return path
+
+
+def enviar_fifo(linea, path=None):
+    """Escribe una línea al FIFO sin bloquear. True si escribió. Sin lector o sin FIFO: False."""
+    path = path or fifo_charla_path()
+    data = (str(linea).rstrip("\r\n") + "\n").encode("utf-8")
+    if not data.strip(b"\n"):
+        return False
+    fd = None
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        off = 0
+        while off < len(data):
+            n = os.write(fd, data[off:])
+            if n <= 0:
+                break
+            off += n
+        return off == len(data)
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def aplicar_mensaje_charla(st, line):
+    """Aplica una línea JSON al dict de estado. True si hay que cerrar la tarjeta."""
+    line = (line or "").strip()
+    if not line:
+        return False
+    try:
+        m = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(m, dict):
+        return False
+    if m.get("cerrar"):
+        return True
+    if "estado" in m:
+        e = str(m["estado"] or "").strip().lower()
+        if e in ESTADOS_CHARLA:
+            st["estado"] = e
+    if "yo" in m:
+        st["yo"] = "" if m["yo"] is None else str(m["yo"])
+    if "lexa" in m:
+        st["lexa"] = "" if m["lexa"] is None else str(m["lexa"])
+    return False
+
+
+def terminar_modo_charla():
+    """SIGTERM al pid de modo-charla.pid si el proceso sigue vivo (Esc/X)."""
+    pid = leer_pid(pid_modo_charla_path())
+    if pid is None or pid == os.getpid():
+        return
+    if not _vivo(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def parsear(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        raise ValueError("uso")
+    cmd = argv[0]
+    if cmd not in ("aviso", "respuesta", "confirmar", "cerrar", "charla", "charla-enviar", "mirar"):
+        raise ValueError("uso")
+    pos, opts = [], {}
+    i = 1
+    con_valor = {"--segundos", "--titulo", "--consulta", "--fuentes", "--cerca",
+                 "--id", "--si", "--no", "--miniatura"}
+    flags = {"--centro"}
+    while i < len(argv):
+        a = argv[i]
+        if a in flags:
+            opts[a[2:]] = True
+            i += 1
+            continue
+        clave, valor = a, None
+        if a.startswith("--") and "=" in a:
+            clave, valor = a.split("=", 1)
+        if clave in con_valor:
+            if valor is None:
+                i += 1
+                if i >= len(argv):
+                    raise ValueError("uso")
+                valor = argv[i]
+            opts[clave[2:]] = valor
+            i += 1
+            continue
+        if a.startswith("-"):
+            raise ValueError("uso")
+        pos.append(a)
+        i += 1
+
+    if "miniatura" in opts and cmd != "mirar":
+        raise ValueError("uso")
+    d = {"subcomando": cmd}
+    if cmd == "mirar":
+        if len(pos) != 1 or any(k in opts for k in ("titulo", "consulta", "fuentes", "cerca", "si", "no", "centro")):
+            raise ValueError("uso")
+        d["pregunta"] = decodificar(pos[0])
+        d["miniatura"] = opts.get("miniatura") or ""
+        d["segundos"] = entero_si_cabe(numero(opts["segundos"])) if "segundos" in opts else 45
+        d["id"] = validar_id(opts["id"]) if "id" in opts else "ojos"
+        return d
+    if cmd == "cerrar":
+        if len(pos) != 1 or opts:
+            raise ValueError("uso")
+        d["id"] = validar_id(pos[0])
+        return d
+    if cmd == "charla-enviar":
+        if len(pos) != 1 or opts:
+            raise ValueError("uso")
+        if not str(pos[0]).strip():
+            raise ValueError("uso")
+        d["linea"] = pos[0]
+        d["id"] = None
+        return d
+    if cmd == "charla":
+        if pos:
+            raise ValueError("uso")
+        if any(k in opts for k in ("segundos", "titulo", "consulta", "fuentes", "cerca",
+                                   "si", "no", "centro")):
+            raise ValueError("uso")
+        d["id"] = validar_id(opts["id"]) if "id" in opts else "charla"
+        d["fifo"] = fifo_charla_path()
+        d["estado"] = "escuchando"
+        d["yo"] = ""
+        d["lexa"] = ""
+        d["centro"] = True
+        return d
+    if cmd == "aviso":
+        if not pos:
+            raise ValueError("uso")
+        d["titulo"] = decodificar(pos[0])
+        d["subtitulo"] = decodificar(pos[1]) if len(pos) > 1 else ""
+        if len(pos) > 2:
+            raise ValueError("uso")
+        d["segundos"] = numero(opts["segundos"]) if "segundos" in opts else 4.0
+        if (opts.get("centro") or "titulo" in opts or "consulta" in opts or "fuentes" in opts
+                or "cerca" in opts or "si" in opts or "no" in opts):
+            raise ValueError("uso")
+    elif cmd == "respuesta":
+        if not pos:
+            raise ValueError("uso")
+        d["texto"] = decodificar(pos[0])
+        if len(pos) > 1:
+            raise ValueError("uso")
+        d["titulo"] = decodificar(opts["titulo"]) if "titulo" in opts else "Lexa"
+        d["consulta"] = decodificar(opts.get("consulta") or "")
+        fuentes = decodificar(opts.get("fuentes") or "")
+        d["fuentes"] = [x.strip() for x in fuentes.split(",") if x.strip()]
+        d["segundos"] = numero(opts["segundos"]) if "segundos" in opts else 0.0
+        d["centro"] = bool(opts.get("centro"))
+        if "cerca" in opts or "si" in opts or "no" in opts:
+            raise ValueError("uso")
+    else:
+        if not pos:
+            raise ValueError("uso")
+        d["pregunta"] = decodificar(pos[0])
+        d["detalle"] = decodificar(pos[1]) if len(pos) > 1 else ""
+        if len(pos) > 2:
+            raise ValueError("uso")
+        d["segundos"] = numero(opts["segundos"]) if "segundos" in opts else 20.0
+        d["cerca"] = parse_cerca(opts["cerca"]) if "cerca" in opts else None
+        d["si"] = decodificar(opts["si"]) if "si" in opts else "Tocar"
+        d["no"] = decodificar(opts["no"]) if "no" in opts else "No"
+        if opts.get("centro") or "titulo" in opts or "consulta" in opts or "fuentes" in opts:
+            raise ValueError("uso")
+    if "id" in opts:
+        d["id"] = validar_id(opts["id"])
+    elif cmd == "aviso":
+        d["id"] = "aviso"
+    else:
+        d["id"] = None
+    if "segundos" in d:
+        d["segundos"] = entero_si_cabe(d["segundos"])
+    return d
+
+
+def json_prueba(d):
+    out = {"subcomando": d["subcomando"]}
+    for k in ("titulo", "subtitulo", "texto", "consulta", "fuentes", "pregunta", "detalle",
+              "segundos", "centro", "cerca", "id", "si", "no", "fifo", "estado", "yo", "lexa",
+              "linea", "escrito", "miniatura"):
+        if k in d:
+            out[k] = d[k]
+    return json.dumps(out, ensure_ascii=False)
+
+
+def confirmar_si():
+    v = (os.environ.get("VOZ_TARJETA_RESPUESTA") or "no").strip().lower()
+    return v in ("si", "sí", "yes", "tocar", "1")
+
+
+def avisar_stderr(msg):
+    print(msg, file=sys.stderr)
+
+
+def fallback_notify(titulo, cuerpo):
+    avisar_stderr("GTK/layer-shell no disponible; uso notify-send")
+    try:
+        subprocess.run(["notify-send", "-a", "Lexa", titulo or "Lexa", cuerpo or ""],
+                       timeout=3, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    except (OSError, subprocess.SubprocessError):
+        avisar_stderr("tampoco pude avisar con notify-send")
+        return 0
+
+
+def fallback_zenity(pregunta, detalle, segundos, si="Tocar", no="No"):
+    avisar_stderr("GTK/layer-shell no disponible; uso zenity --question")
+    texto = pregunta if not detalle else f"{pregunta}\n{detalle}"
+    cmd = ["zenity", "--question", "--title=Lexa", f"--text={texto}",
+           f"--ok-label={si or 'Tocar'}", f"--cancel-label={no or 'No'}",
+           "--default-cancel", "--width=360"]
+    n = int(segundos) if segundos else 0
+    if n > 0:
+        cmd.append(f"--timeout={n}")
+    try:
+        r = subprocess.run(cmd, check=False)
+        return 0 if r.returncode == 0 else 1
+    except OSError:
+        avisar_stderr("tampoco pude abrir zenity")
+        return 1
+
+
+def copiar_texto(texto):
+    try:
+        subprocess.run(["wl-copy"], input=(texto or "").encode("utf-8"), timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        avisar_stderr("no pude copiar (wl-copy)")
+
+
+def abrir_google(consulta):
+    q = urllib.parse.quote_plus(consulta or "")
+    url = "https://www.google.com/search?q=" + q
+    try:
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        avisar_stderr("no pude abrir el navegador (xdg-open)")
+
+
+def monitores_hypr():
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2)
+        data = json.loads(out.stdout)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def tamano_logico(m):
+    scale = float(m.get("scale") or 1) or 1.0
+    w = float(m.get("width") or 0) / scale
+    h = float(m.get("height") or 0) / scale
+    if int(m.get("transform") or 0) in (1, 3, 5, 7):
+        w, h = h, w
+    return w, h
+
+
+def monitor_de(x, y, mons):
+    """Monitor de Hyprland que contiene el punto global (x, y)."""
+    for m in mons:
+        if not isinstance(m, dict):
+            continue
+        w, h = tamano_logico(m)
+        mx, my = float(m.get("x") or 0), float(m.get("y") or 0)
+        if mx <= x < mx + w and my <= y < my + h:
+            return m, mx, my, w, h
+    for m in mons:
+        if isinstance(m, dict) and m.get("focused"):
+            w, h = tamano_logico(m)
+            return m, float(m.get("x") or 0), float(m.get("y") or 0), w, h
+    if mons and isinstance(mons[0], dict):
+        m = mons[0]
+        w, h = tamano_logico(m)
+        return m, float(m.get("x") or 0), float(m.get("y") or 0), w, h
+    return None, 0.0, 0.0, 1920.0, 1080.0
+
+
+def colocar_al_lado(px, py, cw, ch, mw, mh, gap=12, borde=8):
+    """Márgenes (left, top) para no tapar (px, py) ni salirse del monitor."""
+    candidatos = [
+        (px + gap, py - ch * 0.35),
+        (px - gap - cw, py - ch * 0.35),
+        (px - cw * 0.5, py + gap),
+        (px - cw * 0.5, py - gap - ch),
+    ]
+    for left, top in candidatos:
+        left = max(borde, min(left, mw - cw - borde))
+        top = max(borde, min(top, mh - ch - borde))
+        if not (left <= px <= left + cw and top <= py <= top + ch):
+            return int(round(left)), int(round(top))
+    return int(max(borde, mw - cw - borde)), int(borde)
+
+
+def gdk_monitor_por_nombre(Gdk, nombre):
+    display = Gdk.Display.get_default()
+    if display is None or not nombre:
+        return None
+    lista = display.get_monitors()
+    for i in range(lista.get_n_items()):
+        gm = lista.get_item(i)
+        try:
+            if (gm.get_connector() or "") == nombre:
+                return gm
+        except Exception:
+            continue
+    return None
+
+
+def cargar_gtk():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk, Gdk, GLib, Gio, Gtk4LayerShell
+    if not Gtk4LayerShell.is_supported():
+        raise RuntimeError("layer-shell no soportado")
+    try:
+        import cairo
+    except ImportError:
+        cairo = None
+    return Gtk, Gdk, GLib, Gio, Gtk4LayerShell, cairo
+
+
+def aplicar_css(Gtk, Gdk):
+    display = Gdk.Display.get_default()
+    if display is None:
+        raise RuntimeError("sin display")
+    provider = Gtk.CssProvider()
+    try:
+        provider.load_from_string(CSS)
+    except AttributeError:
+        provider.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+
+def pintar_esfera(cr, cx, cy, r, cairo):
+    """Esfera gris de Lexa (#eceef2 → #a3a9b4)."""
+    if cairo is None:
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgb(0.64, 0.66, 0.70)
+        cr.fill()
+        return
+    cr.arc(cx, cy + 0.8, r, 0, 2 * math.pi)
+    cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, 0.18)
+    cr.fill()
+    pat = cairo.RadialGradient(cx - r * 0.32, cy - r * 0.44, r * 0.08, cx, cy, r)
+    pat.add_color_stop_rgb(0.0, 1.0, 1.0, 1.0)
+    pat.add_color_stop_rgb(0.34, 236 / 255, 238 / 255, 242 / 255)
+    pat.add_color_stop_rgb(1.0, 163 / 255, 169 / 255, 180 / 255)
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.set_source(pat)
+    cr.fill()
+    cr.arc(cx, cy, r - 0.4, math.pi * 0.15, math.pi * 0.95)
+    cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, 0.14)
+    cr.set_line_width(1.0)
+    cr.stroke()
+
+
+def esfera(Gtk, cairo, tam, anillo=False):
+    lado = tam + (10 if anillo else 0)
+    da = Gtk.DrawingArea()
+    da.set_content_width(lado)
+    da.set_content_height(lado)
+    da.set_size_request(lado, lado)
+    da.set_hexpand(False)
+    da.set_vexpand(False)
+
+    def dibujar(_area, cr, w, h):
+        cx, cy = w / 2.0, h / 2.0
+        r = tam / 2.0
+        if anillo:
+            cr.set_line_width(1.5)
+            cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, 0.14)
+            cr.arc(cx, cy, min(w, h) / 2.0 - 0.8, 0, 2 * math.pi)
+            cr.stroke()
+        pintar_esfera(cr, cx, cy, r, cairo)
+
+    da.set_draw_func(dibujar)
+    da.set_valign(Gtk.Align.CENTER)
+    return da
+
+
+def esfera_charla(Gtk, cairo, GLib, st):
+    """Esfera 60 px con pulso (escuchando), aro que gira (pensando) u ondas (hablando)."""
+    tam, lado = 38, 70
+    da = Gtk.DrawingArea()
+    da.set_content_width(lado)
+    da.set_content_height(lado)
+    da.set_size_request(lado, lado)
+    da.set_hexpand(False)
+    da.set_vexpand(False)
+    t0 = time.monotonic()
+
+    def dibujar(_area, cr, w, h):
+        t = time.monotonic() - t0
+        cx, cy = w / 2.0, h / 2.0
+        r = tam / 2.0
+        modo = st.get("estado") or "escuchando"
+        if modo == "escuchando":
+            pulse = 0.5 + 0.5 * math.sin(t * 2.0)
+            r_draw = r * (0.96 + 0.04 * pulse)
+            for i in range(2):
+                ph = (math.sin(t * 2.0 + i * math.pi) + 1) / 2
+                rr = r + 10 + i * 14 + ph * 5
+                cr.set_line_width(1.1)
+                cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, 0.05 + 0.10 * ph)
+                cr.arc(cx, cy, rr, 0, 2 * math.pi)
+                cr.stroke()
+            pintar_esfera(cr, cx, cy, r_draw, cairo)
+        elif modo == "pensando":
+            cr.set_line_width(1.2)
+            cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, 0.10)
+            cr.arc(cx, cy, r + 16, 0, 2 * math.pi)
+            cr.stroke()
+            cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, 0.14)
+            cr.arc(cx, cy, r + 26, 0, 2 * math.pi)
+            cr.stroke()
+            pintar_esfera(cr, cx, cy, r, cairo)
+            ang = t * 3.2
+            cr.set_line_width(2.4)
+            cr.set_source_rgba(29 / 255, 29 / 255, 31 / 255, 0.55)
+            cr.arc(cx, cy, r + 16, ang, ang + 1.15)
+            cr.stroke()
+            cr.set_line_width(1.8)
+            cr.set_source_rgba(29 / 255, 29 / 255, 31 / 255, 0.32)
+            cr.arc(cx, cy, r + 26, -ang * 0.7, -ang * 0.7 + 0.9)
+            cr.stroke()
+        else:
+            for k in range(3):
+                ph = (t * 0.85 + k / 3.0) % 1.0
+                rr = r + 8 + ph * 30
+                cr.set_line_width(1.7 * (1.0 - ph * 0.45))
+                cr.set_source_rgba(16 / 255, 18 / 255, 27 / 255, (1.0 - ph) * 0.28)
+                cr.arc(cx, cy, rr, 0, 2 * math.pi)
+                cr.stroke()
+            pintar_esfera(cr, cx, cy, r, cairo)
+
+    da.set_draw_func(dibujar)
+    da.set_halign(Gtk.Align.CENTER)
+    da.set_valign(Gtk.Align.CENTER)
+
+    def tick():
+        da.queue_draw()
+        return True
+
+    GLib.timeout_add(33, tick)
+    return da
+
+
+def etiqueta(Gtk, texto, clase, wrap=True, chars=40):
+    try:
+        import voz_formato
+        texto = voz_formato.texto_visible(texto)   # tabla como texto alineado, sin | ni ---; párrafos intactos
+    except ImportError:
+        pass
+    lab = Gtk.Label(label=texto or "")
+    lab.add_css_class(clase)
+    lab.set_xalign(0)
+    lab.set_wrap(wrap)
+    lab.set_wrap_mode(2)  # Pango.WrapMode.WORD_CHAR
+    if wrap:
+        lab.set_max_width_chars(chars)
+        lab.set_hexpand(True)
+    return lab
+
+
+def boton(Gtk, texto, clases, al_clic):
+    b = Gtk.Button(label=texto)
+    for c in clases.split():
+        b.add_css_class(c)
+    b.connect("clicked", lambda *_: al_clic())
+    return b
+
+
+def icono_lupa(Gtk, cairo):
+    da = Gtk.DrawingArea()
+    da.set_content_width(16)
+    da.set_content_height(16)
+    da.set_size_request(19, 19)
+
+    def dibujar(_a, cr, w, h):
+        cr.set_source_rgb(0.43, 0.43, 0.45)
+        cr.set_line_width(1.6)
+        cr.arc(w * 0.42, h * 0.42, 4.6, 0, 2 * math.pi)
+        cr.stroke()
+        cr.move_to(w * 0.62, h * 0.62)
+        cr.line_to(w * 0.86, h * 0.86)
+        cr.stroke()
+
+    da.set_draw_func(dibujar)
+    da.set_valign(Gtk.Align.CENTER)
+    return da
+
+
+def cerrar(codigo):
+    Estado.codigo = codigo
+    if Estado.app is not None:
+        Estado.app.quit()
+
+
+def armar_aviso(Gtk, cairo, d):
+    # Mismo tamaño de letra que la respuesta: el aviso chico no se leía (pedido del usuario).
+    card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    card.add_css_class("tarjeta")
+    card.add_css_class("aviso")
+    card.append(esfera(Gtk, cairo, 40, anillo=True))
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    col.set_hexpand(True)
+    col.set_valign(Gtk.Align.CENTER)
+    col.append(etiqueta(Gtk, d["titulo"], "titulo", chars=30))
+    if d.get("subtitulo"):
+        col.append(etiqueta(Gtk, d["subtitulo"], "cuerpo-aviso", chars=34))
+    card.append(col)
+    return card, ANCHO_DERECHA
+
+
+HOY_SECCIONES = ("Agenda", "Tareas", "Inbox")
+RE_HOY_EVENTO = re.compile(r"^(\d{1,2}:\d{2}|Todo el día)\s{2}(.*?)(?:\s{2}\((.+)\))?$")
+
+
+def parsear_hoy(texto):
+    """Texto plano de flow-lexa hoy → dict. ValueError si no tiene esa forma."""
+    lineas = [l.rstrip() for l in (texto or "").strip().split("\n")]
+    if not lineas or " · " not in lineas[0]:
+        raise ValueError("sin encabezado")
+    saludo, fecha = lineas[0].split(" · ", 1)
+    bloques, actual = [], []
+    for l in lineas[1:]:
+        if l.strip():
+            actual.append(l.strip())
+        elif actual:
+            bloques.append(actual)
+            actual = []
+    if actual:
+        bloques.append(actual)
+    secciones, pie = [], []
+    for b in bloques:
+        if b[0] in HOY_SECCIONES:
+            secciones.append((b[0], [x[2:] if x.startswith("- ") else x for x in b[1:]]))
+        else:
+            pie.extend(b)
+    if not secciones:
+        raise ValueError("sin secciones")
+    return {"saludo": saludo, "fecha": fecha, "secciones": secciones, "pie": pie}
+
+
+def _hoy_vacio(items):
+    return len(items) == 1 and items[0].startswith(("No hay", "Nada "))
+
+
+def armar_hoy(Gtk, cairo, d):
+    h = parsear_hoy(d.get("subtitulo"))
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    card.add_css_class("tarjeta")
+    card.add_css_class("hoy")
+    cab = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    cab.append(esfera(Gtk, cairo, 36, anillo=True))
+    tit = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+    tit.set_valign(Gtk.Align.CENTER)
+    tit.append(etiqueta(Gtk, h["saludo"], "hoy-saludo", wrap=False))
+    tit.append(etiqueta(Gtk, h["fecha"], "hoy-fecha", wrap=False))
+    cab.append(tit)
+    card.append(cab)
+    for nombre, items in h["secciones"]:
+        sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sec.append(etiqueta(Gtk, nombre.upper(), "hoy-seccion", wrap=False))
+        if not items or _hoy_vacio(items):
+            sec.append(etiqueta(Gtk, items[0] if items else "", "hoy-vacio", chars=8))
+            card.append(sec)
+            continue
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        for fila, it in enumerate(items):
+            m = RE_HOY_EVENTO.match(it) if nombre == "Agenda" else None
+            if m:
+                izq = etiqueta(Gtk, m.group(1), "hoy-hora", wrap=False)
+                titulo, _, lugar = m.group(2).partition(" · ")
+                cuando = (m.group(3) or "").removeprefix("en ")
+            else:
+                izq = etiqueta(Gtk, "•", "hoy-punto", wrap=False)
+                titulo, _, cuando = it.partition(" · ")
+                lugar = ""
+            izq.set_valign(Gtk.Align.START)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.set_hexpand(True)
+            # Ancho fijo y max_width_chars chico: si el natural de los labels con wrap
+            # supera la tarjeta, GTK calcula el alto a otro ancho y recorta el final.
+            col.set_size_request(215, -1)
+            col.append(etiqueta(Gtk, titulo, "hoy-item", chars=8))
+            if lugar:
+                col.append(etiqueta(Gtk, lugar, "hoy-lugar", chars=8))
+            grid.attach(izq, 0, fila, 1, 1)
+            grid.attach(col, 1, fila, 1, 1)
+            if cuando:
+                p = etiqueta(Gtk, cuando, "hoy-pastilla", wrap=False)
+                p.set_valign(Gtk.Align.START)
+                p.set_halign(Gtk.Align.END)
+                grid.attach(p, 2, fila, 1, 1)
+        sec.append(grid)
+        card.append(sec)
+    if h["pie"]:
+        linea = Gtk.Box()
+        linea.add_css_class("hoy-linea")
+        card.append(linea)
+        card.append(etiqueta(Gtk, " · ".join(h["pie"]), "hoy-pie", chars=8))
+    return card, ANCHO_DERECHA
+
+
+def armar_respuesta(Gtk, cairo, d):
+    if d.get("centro"):
+        return armar_centro(Gtk, cairo, d)
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    card.add_css_class("tarjeta")
+    card.add_css_class("respuesta")
+    cabeza = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    cabeza.append(esfera(Gtk, cairo, 26))
+    cabeza.append(etiqueta(Gtk, d.get("titulo") or "Lexa", "titulo", wrap=False))
+    ahora = Gtk.Label(label="ahora")
+    ahora.add_css_class("meta")
+    cabeza.append(ahora)
+    hueco = Gtk.Box()
+    hueco.set_hexpand(True)
+    cabeza.append(hueco)
+    x = boton(Gtk, "×", "boton-vidrio cerrar", lambda: cerrar(0))
+    x.set_tooltip_text("Cerrar")
+    for child in (x.get_child(),):
+        if child is not None:
+            child.add_css_class("cerrar-x")
+    cabeza.append(x)
+    card.append(cabeza)
+    card.append(etiqueta(Gtk, d["texto"], "cuerpo", chars=38))
+    fila = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    fila.append(boton(Gtk, "Copiar", "boton-vidrio", lambda: copiar_texto(d["texto"])))
+    card.append(fila)
+    return card, ANCHO_DERECHA
+
+
+def tema_claro():
+    """Tema de la tarjeta mirar: oscuro salvo VOZ_TARJETA_TEMA=claro."""
+    return (os.environ.get("VOZ_TARJETA_TEMA") or "").strip().lower() == "claro"
+
+
+def miniatura_segura(ruta):
+    """La ruta de la miniatura solo vale si es un ojos-mini-* dentro de $XDG_RUNTIME_DIR/voz (no se borra otra cosa)."""
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not ruta or not base:
+        return False
+    try:
+        real = os.path.realpath(ruta)
+        carpeta = os.path.realpath(os.path.join(base, "voz"))
+    except OSError:
+        return False
+    return os.path.dirname(real) == carpeta and os.path.basename(real).startswith("ojos-mini-")
+
+
+def borrar_miniatura(ruta):
+    if miniatura_segura(ruta):
+        try:
+            os.remove(os.path.realpath(ruta))
+        except OSError:
+            pass
+
+
+def leer_eventos_stdin(al_evento, al_eof, GLib):
+    """Hilo: una línea JSON por evento de stdin; al_evento/al_eof corren en el hilo de GTK."""
+    def hilo():
+        try:
+            for linea in sys.stdin.buffer:
+                try:
+                    ev = json.loads(linea)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    GLib.idle_add(lambda e=ev: (al_evento(e), False)[1])
+        except (OSError, ValueError):
+            pass
+        GLib.idle_add(lambda: (al_eof(), False)[1])
+
+    threading.Thread(target=hilo, daemon=True).start()
+
+
+def armar_mirar(Gtk, Gdk, GLib, cairo, d):
+    claro = tema_claro()
+    lav = (0.165, 0.129, 0.271) if claro else (0.804, 0.745, 0.980)
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    for c in ("tarjeta", "mirar", "mirar-claro" if claro else "mirar-oscuro"):
+        card.add_css_class(c)
+    ui = {"fin": False, "pensando": True, "texto": "", "card": card}
+
+    cabeza = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    cabeza.append(esfera(Gtk, cairo, 22))
+    cabeza.append(etiqueta(Gtk, "Lexa", "m-titulo", wrap=False))
+    ui["estado"] = etiqueta(Gtk, "mirando tu pantalla", "m-meta", wrap=False)
+    cabeza.append(ui["estado"])
+    hueco = Gtk.Box()
+    hueco.set_hexpand(True)
+    cabeza.append(hueco)
+    x = boton(Gtk, "×", "boton-vidrio cerrar", lambda: cerrar(0))
+    x.set_tooltip_text("Cerrar")
+    if x.get_child() is not None:
+        x.get_child().add_css_class("cerrar-x")
+    cabeza.append(x)
+    card.append(cabeza)
+
+    preg = etiqueta(Gtk, d.get("pregunta") or "", "m-pregunta", chars=38)
+    preg.set_lines(3)
+    preg.set_ellipsize(3)  # Pango.EllipsizeMode.END
+    card.append(preg)
+
+    mini = d.get("miniatura") or ""
+    if miniatura_segura(mini):
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(mini, 800, -1, True)  # chica en memoria aunque la captura sea 4K
+            pic = Gtk.Picture.new_for_paintable(Gdk.Texture.new_for_pixbuf(pb))
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            marco = Gtk.Box()
+            marco.add_css_class("m-mini")
+            marco.set_overflow(Gtk.Overflow.HIDDEN)  # esquinas redondeadas
+            marco.set_size_request(-1, 120)
+            pic.set_hexpand(True)
+            marco.append(pic)
+            card.append(marco)
+        except Exception as e:
+            avisar_stderr(f"miniatura: {e}")
+
+    # "Pensando": tres puntos que laten despacio (~11 cuadros por segundo, solo mientras no llega texto).
+    pens = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    pt = Gtk.DrawingArea()
+    pt.set_content_width(34)
+    pt.set_content_height(12)
+    pt.set_valign(Gtk.Align.CENTER)
+    fase = {"t": 0.0}
+
+    def puntos(_a, cr, w, h):
+        for i in range(3):
+            a = 0.30 + 0.60 * (0.5 + 0.5 * math.sin(fase["t"] - i * 0.9))
+            cr.set_source_rgba(lav[0], lav[1], lav[2], a)
+            cr.arc(6 + i * 11, h / 2, 3.2, 0, 2 * math.pi)
+            cr.fill()
+
+    pt.set_draw_func(puntos)
+    pens.append(pt)
+    pens.append(etiqueta(Gtk, "Pensando", "m-estado", wrap=False))
+    card.append(pens)
+
+    def latido():
+        if not ui["pensando"]:
+            return False
+        fase["t"] += 0.55
+        pt.queue_draw()
+        return True
+
+    GLib.timeout_add(90, latido)
+
+    cuerpo = etiqueta(Gtk, "", "m-cuerpo", chars=38)
+    cuerpo.set_visible(False)
+    card.append(cuerpo)
+    filas = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    filas.set_visible(False)
+    card.append(filas)
+    pie = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    pie.append(boton(Gtk, "Copiar", "boton-vidrio", lambda: copiar_texto(ui["texto"])))
+    pie.set_visible(False)
+    card.append(pie)
+
+    def ver_texto(t):
+        ui["texto"] = t
+        if not t:
+            return
+        if ui["pensando"]:
+            ui["pensando"] = False
+            pens.set_visible(False)
+            ui["estado"].set_text("respondiendo")
+        try:
+            import voz_formato
+            t = voz_formato.texto_visible(t)
+        except ImportError:
+            pass
+        cuerpo.set_label(t)
+        cuerpo.set_visible(True)
+
+    def poner_opciones(opciones):
+        for o in (opciones or [])[:3]:
+            if not isinstance(o, dict) or not str(o.get("nombre") or "").strip():
+                continue
+            nombre = str(o["nombre"]).strip()
+            reco = o.get("recomendada") is True
+            fila = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            fila.add_css_class("m-opcion")
+            if reco:
+                fila.add_css_class("m-recomendada")
+            izq = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            izq.set_hexpand(True)
+            arriba = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            arriba.append(etiqueta(Gtk, nombre, "m-nombre", wrap=True, chars=22))
+            if str(o.get("precio") or "").strip():
+                arriba.append(etiqueta(Gtk, str(o["precio"]).strip(), "m-precio", wrap=False))
+            izq.append(arriba)
+            if reco:
+                izq.append(etiqueta(Gtk, "Recomendada", "m-reco", wrap=False))
+            if str(o.get("motivo") or "").strip():
+                izq.append(etiqueta(Gtk, str(o["motivo"]).strip(), "m-motivo", chars=30))
+            fila.append(izq)
+            b = boton(Gtk, "Buscar", "boton-vidrio m-buscar" + (" m-destacado" if reco else ""),
+                      lambda n=nombre: abrir_google(n))  # solo búsqueda por nombre: jamás una URL del modelo
+            b.set_valign(Gtk.Align.CENTER)
+            b.set_tooltip_text("Buscar en Google")
+            fila.append(b)
+            filas.append(fila)
+            filas.set_visible(True)
+
+    def terminar(texto=None, opciones=None, error=None):
+        if ui["fin"]:
+            return
+        ui["fin"] = True
+        ui["pensando"] = False
+        pens.set_visible(False)
+        if error:
+            ui["texto"] = error
+            cuerpo.set_label(error)
+            cuerpo.set_visible(True)
+            ui["estado"].set_text("no pude")
+        else:
+            if texto is not None:
+                ver_texto(texto)
+            ui["estado"].set_text("listo")
+            poner_opciones(opciones)
+            pie.set_visible(bool(ui["texto"]))
+        segs = float(d.get("segundos") or 0)
+        if segs > 0:
+            GLib.timeout_add(int(segs * 1000), lambda: (cerrar(0), False)[1])
+
+    def al_evento(ev):
+        if ui["fin"]:
+            return
+        if ev.get("error"):
+            terminar(error=str(ev["error"])[:300])
+        elif ev.get("fin"):
+            terminar(texto=str(ev.get("texto") or ui["texto"]), opciones=ev.get("opciones"))
+        elif "texto" in ev:
+            ver_texto(str(ev.get("texto") or ""))
+
+    ui["evento"] = al_evento
+    ui["eof"] = lambda: terminar()
+    return card, ANCHO_DERECHA, ui
+
+
+def armar_centro(Gtk, cairo, d):
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    card.add_css_class("tarjeta")
+    card.add_css_class("centro")
+    barra = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    barra.add_css_class("barra-consulta")
+    barra.append(icono_lupa(Gtk, cairo))
+    q = etiqueta(Gtk, d.get("consulta") or "", "consulta", chars=48)
+    q.set_valign(Gtk.Align.CENTER)
+    barra.append(q)
+    card.append(barra)
+    cuerpo = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+    cuerpo.set_margin_top(18)
+    cuerpo.set_margin_start(16)
+    cuerpo.set_margin_end(16)
+    cuerpo.set_margin_bottom(6)
+    cabeza = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    cabeza.append(esfera(Gtk, cairo, 24))
+    lab = Gtk.Label(label="RESPUESTA")
+    lab.add_css_class("etiqueta")
+    lab.set_xalign(0)
+    cabeza.append(lab)
+    cuerpo.append(cabeza)
+    cuerpo.append(etiqueta(Gtk, d["texto"], "cuerpo-grande", chars=42))
+    if d.get("fuentes"):
+        chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        chips.set_homogeneous(False)
+        for src in d["fuentes"]:
+            chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            chip.add_css_class("chip")
+            chip.set_valign(Gtk.Align.CENTER)
+            punto = Gtk.Box()
+            punto.add_css_class("chip-punto")
+            punto.set_size_request(19, 19)
+            punto.set_valign(Gtk.Align.CENTER)
+            chip.append(punto)
+            chip.append(etiqueta(Gtk, src, "chip", wrap=False))
+            chips.append(chip)
+        cuerpo.append(chips)
+    card.append(cuerpo)
+    sep = Gtk.Box()
+    sep.add_css_class("sep")
+    sep.set_margin_top(14)
+    card.append(sep)
+    pie = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    pie.set_margin_top(10)
+    pie.set_margin_start(8)
+    pie.set_margin_end(8)
+    pie.set_margin_bottom(4)
+    pie.append(boton(Gtk, "Copiar", "boton-vidrio boton-alto", lambda: copiar_texto(d["texto"])))
+    qtxt = d.get("consulta") or d["texto"]
+    pie.append(boton(Gtk, "Abrir en Google", "boton-vidrio boton-alto", lambda: abrir_google(qtxt)))
+    hueco = Gtk.Box()
+    hueco.set_hexpand(True)
+    pie.append(hueco)
+    pie.append(boton(Gtk, "Listo", "boton-principal boton-alto", lambda: cerrar(0)))
+    card.append(pie)
+    return card, ANCHO_CENTRO
+
+
+def armar_confirmar(Gtk, cairo, d):
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+    card.add_css_class("tarjeta")
+    card.add_css_class("confirmar")
+    fila = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    fila.append(esfera(Gtk, cairo, 38))
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    col.set_hexpand(True)
+    col.append(etiqueta(Gtk, d["pregunta"], "titulo-confirmar", chars=28))
+    if d.get("detalle"):
+        col.append(etiqueta(Gtk, d["detalle"], "subtitulo", chars=32))
+    fila.append(col)
+    card.append(fila)
+    botones = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    botones.set_homogeneous(True)
+    btn_no = boton(Gtk, d.get("no") or "No", "boton-vidrio boton-confirmar", lambda: cerrar(1))
+    btn_si = boton(Gtk, d.get("si") or "Tocar", "boton-principal boton-confirmar", lambda: cerrar(0))
+    botones.append(btn_no)
+    botones.append(btn_si)
+    card.append(botones)
+    cuenta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    barra = Gtk.ProgressBar()
+    barra.add_css_class("cuenta")
+    barra.set_hexpand(True)
+    barra.set_fraction(1.0)
+    barra.set_valign(Gtk.Align.CENTER)
+    segs = Gtk.Label(label="")
+    segs.add_css_class("segundos")
+    cuenta.append(barra)
+    cuenta.append(segs)
+    card.append(cuenta)
+    return card, ANCHO_CONFIRMAR, btn_no, barra, segs
+
+
+def actualizar_ui_charla(ui):
+    st = ui["st"]
+    ui["estado"].set_text(TEXTOS_ESTADO.get(st.get("estado") or "escuchando", "Te escucho"))
+    yo = (st.get("yo") or "").strip()
+    ui["yo"].set_text(st.get("yo") or "")
+    ui["yo"].set_visible(bool(yo))
+    lexa = (st.get("lexa") or "").strip()
+    ui["lexa"].set_text(st.get("lexa") or "")
+    ui["burbuja"].set_visible(bool(lexa))
+    win = ui.get("win")
+    if win is not None:
+        try:
+            win.queue_resize()
+        except Exception:
+            pass
+
+
+def armar_charla(Gtk, cairo, GLib, st):
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    card.add_css_class("tarjeta")
+    card.add_css_class("charla")
+
+    cabeza = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    hueco = Gtk.Box()
+    hueco.set_hexpand(True)
+    cabeza.append(hueco)
+
+    def al_x():
+        Estado.silencio = False
+        terminar_modo_charla()
+        cerrar(0)
+
+    x = Gtk.Label(label="×")
+    x.add_css_class("cerrar-x")
+    x.set_halign(Gtk.Align.CENTER)
+    x.set_valign(Gtk.Align.CENTER)
+    xbox = Gtk.Box()
+    xbox.add_css_class("cerrar-hit")
+    xbox.set_size_request(24, 24)
+    xbox.set_halign(Gtk.Align.CENTER)
+    xbox.set_valign(Gtk.Align.CENTER)
+    xbox.set_tooltip_text("Cerrar")
+    try:
+        xbox.set_focusable(False)
+        x.set_focusable(False)
+    except Exception:
+        pass
+    xbox.append(x)
+    cabeza.append(xbox)
+    card.append(cabeza)
+
+    orb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    orb_box.set_halign(Gtk.Align.CENTER)
+    orb_box.append(esfera_charla(Gtk, cairo, GLib, st))
+    card.append(orb_box)
+
+    lab_est = etiqueta(Gtk, TEXTOS_ESTADO.get(st.get("estado") or "escuchando", "Te escucho"),
+                       "estado-charla", wrap=False)
+    lab_est.set_xalign(0.5)
+    lab_est.set_halign(Gtk.Align.CENTER)
+    card.append(lab_est)
+
+    lab_yo = etiqueta(Gtk, "", "yo-charla", chars=36)
+    lab_yo.set_xalign(0.5)
+    lab_yo.set_justify(Gtk.Justification.CENTER)
+    lab_yo.set_visible(False)
+    card.append(lab_yo)
+
+    burbuja = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    burbuja.add_css_class("burbuja-lexa")
+    burbuja.append(esfera(Gtk, cairo, 20))
+    lab_lexa = etiqueta(Gtk, "", "lexa-charla", chars=32)
+    lab_lexa.set_valign(Gtk.Align.START)
+    burbuja.append(lab_lexa)
+    burbuja.set_visible(False)
+    card.append(burbuja)
+
+    pie = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    hint = etiqueta(Gtk, "Esc o clic en × para cerrar", "meta", wrap=False)
+    hint.set_valign(Gtk.Align.CENTER)
+    pie.append(hint)
+    # (sin pie: la burbuja es chica; Esc o × cierran)
+
+    def al_click_real(gesture, n_press, _x, _y):
+        if n_press != 1:
+            return
+        try:
+            ev = gesture.get_current_event()
+        except Exception:
+            ev = None
+        if ev is None:
+            return
+        al_x()
+
+    click = Gtk.GestureClick()
+    click.set_button(1)
+    click.connect("pressed", al_click_real)
+    xbox.add_controller(click)
+
+    ui = {"estado": lab_est, "yo": lab_yo, "lexa": lab_lexa, "burbuja": burbuja, "st": st}
+    return card, ANCHO_CHARLA, ui
+
+
+def despertar_fifo(path):
+    """Abre el extremo de escritura un instante para destrabar a un lector bloqueado."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def iniciar_fifo_charla(GLib, path, ui):
+    """Hilo que lee líneas JSON del FIFO y actualiza la UI en el hilo de GTK."""
+    stop = {"on": False}
+
+    def procesar(line):
+        if stop["on"]:
+            return False
+        if aplicar_mensaje_charla(ui["st"], line):
+            Estado.silencio = True
+            cerrar(0)
+            return False
+        actualizar_ui_charla(ui)
+        return False
+
+    def hilo():
+        while not stop["on"]:
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                if stop["on"]:
+                    break
+                time.sleep(0.15)
+                continue
+            try:
+                buf = b""
+                while not stop["on"]:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        GLib.idle_add(procesar, line.decode("utf-8", "replace"))
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=hilo, daemon=True, name="charla-fifo")
+    t.start()
+    return stop
+
+
+def iniciar_vigilante_pid(GLib):
+    """Cierra la tarjeta si el proceso de modo-charla.pid muere."""
+    visto = {"pid": None}
+
+    def tick():
+        pid = leer_pid(pid_modo_charla_path())
+        if pid is None:
+            if visto["pid"] is not None:
+                Estado.silencio = True
+                cerrar(0)
+                return False
+            return True
+        if not _vivo(pid):
+            Estado.silencio = True
+            cerrar(0)
+            return False
+        visto["pid"] = pid
+        return True
+
+    GLib.timeout_add(350, tick)
+
+
+def posicionar_layer(Gtk4LayerShell, Gdk, win, d, ancho_card):
+    Edge = Gtk4LayerShell.Edge
+    Gtk4LayerShell.set_exclusive_zone(win, -1)
+    cerca = d.get("cerca")
+    centro = bool(d.get("centro"))
+    if cerca:
+        mons = monitores_hypr()
+        m, mx, my, mw, mh = monitor_de(float(cerca[0]), float(cerca[1]), mons)
+        if m is not None:
+            gm = gdk_monitor_por_nombre(Gdk, m.get("name") or "")
+            if gm is not None:
+                Gtk4LayerShell.set_monitor(win, gm)
+        cw = ancho_card + MARGEN_SOMBRA * 2
+        ch = max(win.get_height() or 0, 180)
+        px = float(cerca[0]) - mx
+        py = float(cerca[1]) - my
+        left, top = colocar_al_lado(px, py, cw, ch, mw, mh)
+        for e, on in ((Edge.TOP, True), (Edge.LEFT, True), (Edge.RIGHT, False), (Edge.BOTTOM, False)):
+            Gtk4LayerShell.set_anchor(win, e, on)
+        Gtk4LayerShell.set_margin(win, Edge.LEFT, left)
+        Gtk4LayerShell.set_margin(win, Edge.TOP, top)
+        return
+    if centro:
+        for e in (Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT):
+            Gtk4LayerShell.set_anchor(win, e, False)
+        return
+    Gtk4LayerShell.set_anchor(win, Edge.TOP, True)
+    Gtk4LayerShell.set_anchor(win, Edge.RIGHT, True)
+    Gtk4LayerShell.set_anchor(win, Edge.LEFT, False)
+    Gtk4LayerShell.set_anchor(win, Edge.BOTTOM, False)
+    Gtk4LayerShell.set_margin(win, Edge.TOP, MARGEN_ESQUINA)
+    Gtk4LayerShell.set_margin(win, Edge.RIGHT, MARGEN_ESQUINA)
+
+
+def mostrar(d):
+    Gtk, Gdk, GLib, Gio, Gtk4LayerShell, cairo = cargar_gtk()
+    aplicar_css(Gtk, Gdk)
+    cmd = d["subcomando"]
+    Estado.codigo = 1 if cmd == "confirmar" else 0
+    Estado.silencio = False
+    extra = None
+    ui_charla = None
+    ui_mirar = None
+    ctl = {"stop": None}
+    if cmd == "aviso" and d.get("id") == "hoy-resumen":
+        try:
+            card, ancho = armar_hoy(Gtk, cairo, d)
+        except ValueError:
+            card, ancho = armar_aviso(Gtk, cairo, d)
+    elif cmd == "aviso":
+        card, ancho = armar_aviso(Gtk, cairo, d)
+    elif cmd == "respuesta":
+        card, ancho = armar_respuesta(Gtk, cairo, d)
+    elif cmd == "mirar":
+        card, ancho, ui_mirar = armar_mirar(Gtk, Gdk, GLib, cairo, d)
+    elif cmd == "charla":
+        st = {"estado": d.get("estado") or "escuchando",
+              "yo": d.get("yo") or "", "lexa": d.get("lexa") or ""}
+        card, ancho, ui_charla = armar_charla(Gtk, cairo, GLib, st)
+    else:
+        card, ancho, btn_no, barra, segs = armar_confirmar(Gtk, cairo, d)
+        extra = (btn_no, barra, segs)
+
+    app = Gtk.Application(application_id="ar.lexa.tarjeta",
+                          flags=Gio.ApplicationFlags.NON_UNIQUE)
+    Estado.app = app
+
+    def activate(_app):
+        win = Gtk.Window()
+        win.set_application(app)
+        win.set_decorated(False)
+        win.set_resizable(cmd == "charla")
+        win.set_title("Lexa")
+        win.remove_css_class("background")
+        win.add_css_class("lexa-tarjeta")
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, NS)
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        if cmd == "confirmar":
+            Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+        elif cmd in ("respuesta", "charla", "mirar"):
+            Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+        else:
+            Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.set_margin_start(MARGEN_SOMBRA)
+        outer.set_margin_end(MARGEN_SOMBRA)
+        outer.set_margin_top(8)
+        outer.set_margin_bottom(MARGEN_SOMBRA)
+        card.set_size_request(ancho, -1)
+        outer.append(card)
+        win.set_child(outer)
+        win.set_default_size(ancho + MARGEN_SOMBRA * 2, -1)
+        try:
+            win.set_default_widget(None)
+        except Exception:
+            pass
+
+        pos = {"x": 0, "y": 0, "sx": 0, "sy": 0, "c0": None, "arrastre": False}
+        Edge = Gtk4LayerShell.Edge
+
+        def med():
+            mw, mh = monitor_tam_gdk(Gdk, win)
+            ww, hh = wid_tam(outer)
+            return mw, mh, ww, hh
+
+        def aplicar_xy(nx, ny, guardar=False):
+            mw, mh, ww, hh = med()
+            nx, ny = clamp_posicion(nx, ny, mw, mh, ww, hh)
+            pos["x"], pos["y"] = nx, ny
+            aplicar_posicion_libre(Gtk4LayerShell, Edge, win, nx, ny)
+            if guardar and cmd == "charla":
+                try:
+                    guardar_posicion_charla(nx, ny)
+                except Exception:
+                    pass
+            return nx, ny
+
+        if cmd == "charla":
+            mw0, mh0 = monitor_tam_gdk(Gdk, None)
+            ww0 = ancho + MARGEN_SOMBRA * 2
+            hh0 = 280
+            saved = leer_posicion_charla()
+            if saved is None:
+                x0, y0 = posicion_default_charla(mw0, mh0, ww0, hh0)
+            else:
+                x0, y0 = clamp_posicion(saved[0], saved[1], mw0, mh0, ww0, hh0)
+            pos["x"], pos["y"] = x0, y0
+            aplicar_posicion_libre(Gtk4LayerShell, Edge, win, x0, y0)
+            set_cursor(outer, "grab")
+
+            def al_drag_begin(g, x, y):
+                destino = outer.pick(x, y, Gtk.PickFlags.DEFAULT)
+                if destino is None or es_boton_o_cerrar(destino):
+                    g.set_state(Gtk.EventSequenceState.DENIED)
+                    return
+                pos["sx"], pos["sy"] = pos["x"], pos["y"]
+                pos["c0"] = cursor_global()
+                pos["arrastre"] = False
+                set_cursor(outer, "grabbing")
+
+            def al_drag_update(_g, dx, dy):
+                if not es_arrastre(dx, dy) and not pos["arrastre"]:
+                    return
+                pos["arrastre"] = True
+                cur = cursor_global()
+                if cur is not None and pos.get("c0") is not None:
+                    nx = pos["sx"] + (cur[0] - pos["c0"][0])
+                    ny = pos["sy"] + (cur[1] - pos["c0"][1])
+                else:
+                    nx = pos["sx"] + dx
+                    ny = pos["sy"] + dy
+                aplicar_xy(nx, ny)
+
+            def al_drag_end(_g, _dx, _dy):
+                set_cursor(outer, "grab")
+                if pos["arrastre"]:
+                    aplicar_xy(pos["x"], pos["y"], guardar=True)
+
+            drag = Gtk.GestureDrag()
+            drag.set_button(1)
+            drag.connect("drag-begin", al_drag_begin)
+            drag.connect("drag-update", al_drag_update)
+            drag.connect("drag-end", al_drag_end)
+            outer.add_controller(drag)
+
+            def al_map_charla(_w):
+                aplicar_xy(pos["x"], pos["y"])
+                return
+
+            win.connect("map", al_map_charla)
+            outer.connect("notify::width", lambda *_: aplicar_xy(pos["x"], pos["y"]))
+            outer.connect("notify::height", lambda *_: aplicar_xy(pos["x"], pos["y"]))
+        else:
+            posicionar_layer(Gtk4LayerShell, Gdk, win, d, ancho)
+
+            def al_map(_w):
+                if d.get("cerca"):
+                    posicionar_layer(Gtk4LayerShell, Gdk, win, d, ancho)
+
+            win.connect("map", al_map)
+
+        def al_cerrar(*_a):
+            if cmd == "charla":
+                if ctl["stop"] is not None:
+                    ctl["stop"]["on"] = True
+                    despertar_fifo(d.get("fifo") or fifo_charla_path())
+                if not Estado.silencio:
+                    terminar_modo_charla()
+                Estado.codigo = 0
+            elif cmd == "confirmar" and Estado.codigo == 0:
+                pass
+            elif cmd == "confirmar":
+                Estado.codigo = 1
+            else:
+                Estado.codigo = 0
+            return False
+
+        win.connect("close-request", al_cerrar)
+
+        teclas = Gtk.EventControllerKey()
+
+        t0_esc = time.monotonic()
+
+        def al_tecla(_c, keyval, _code, _state):
+            if keyval != Gdk.KEY_Escape:
+                return False
+            if cmd == "charla" and time.monotonic() - t0_esc < 0.5:
+                return True
+            if cmd == "charla":
+                Estado.silencio = False
+                terminar_modo_charla()
+            cerrar(1 if cmd == "confirmar" else 0)
+            return True
+
+        teclas.connect("key-pressed", al_tecla)
+        win.add_controller(teclas)
+
+        segs_n = float(d.get("segundos") or 0)
+        if cmd == "confirmar" and extra is not None:
+            btn_no, barra, lab_s = extra
+            inicio = time.monotonic()
+            total = segs_n if segs_n > 0 else 0.0
+
+            def tick():
+                if total <= 0:
+                    lab_s.set_text("")
+                    return False
+                queda = total - (time.monotonic() - inicio)
+                if queda <= 0:
+                    barra.set_fraction(0)
+                    lab_s.set_text("0 s")
+                    cerrar(1)
+                    return False
+                barra.set_fraction(max(0.0, queda / total))
+                lab_s.set_text(f"{int(math.ceil(queda))} s")
+                return True
+
+            tick()
+            GLib.timeout_add(100, tick)
+
+            def foco():
+                btn_no.grab_focus()
+                return False
+
+            GLib.idle_add(foco)
+        elif segs_n > 0 and cmd != "mirar":  # mirar cuenta los segundos desde que termina la respuesta
+            GLib.timeout_add(int(segs_n * 1000), lambda: (cerrar(0), False)[1])
+
+        if cmd == "mirar" and ui_mirar is not None:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM,
+                                 lambda: (borrar_miniatura(d.get("miniatura")), cerrar(0), False)[2])
+            if sys.stdin is not None and not sys.stdin.isatty():
+                leer_eventos_stdin(ui_mirar["evento"], ui_mirar["eof"], GLib)
+            else:
+                ui_mirar["eof"]()
+
+        if cmd == "charla" and ui_charla is not None:
+            ui_charla["win"] = win
+            ctl["stop"] = iniciar_fifo_charla(GLib, d.get("fifo") or fifo_charla_path(), ui_charla)
+            iniciar_vigilante_pid(GLib)
+
+        win.present()
+
+    app.connect("activate", activate)
+    app.run(None)
+    Estado.app = None
+    return Estado.codigo
+
+
+def precargar_layer_shell():
+    """gtk4-layer-shell tiene que cargarse antes que libwayland: si no está en LD_PRELOAD, se vuelve a
+    ejecutar este mismo script con la librería precargada (igual que hace hyprwhspr con la píldora)."""
+    if "libgtk4-layer-shell" in os.environ.get("LD_PRELOAD", "") or os.environ.get("VOZ_TARJETA_PRECARGA") == "1":
+        return
+    lib = next((os.path.realpath(p) for p in (  # Arch / Fedora y openSUSE / Debian y Ubuntu
+        "/usr/lib/libgtk4-layer-shell.so.0", "/usr/lib64/libgtk4-layer-shell.so.0",
+        f"/usr/lib/{os.uname().machine}-linux-gnu/libgtk4-layer-shell.so.0") if os.path.isfile(p)), "")
+    if not os.path.isfile(lib):
+        return
+    env = dict(os.environ, VOZ_TARJETA_PRECARGA="1",
+               LD_PRELOAD=" ".join(x for x in (lib, os.environ.get("LD_PRELOAD", "")) if x))
+    try:
+        os.execve(sys.executable, [sys.executable, os.path.realpath(__file__), *sys.argv[1:]], env)
+    except OSError:
+        pass
+
+
+# Todos los avisos los da la isla. Burbuja prendida: se expande. Apagada: voz-isla --aviso (voz-esfera --aviso) aparece y se va, sin micrófono.
+# La tarjeta blanca no se usa más (decisión del autor): si la isla no arranca, aviso del sistema o "no" a la pregunta.
+
+
+def _ruta_voz(nombre):
+    return os.path.join(_run_base(), "voz", nombre)
+
+
+def esfera_prendida():
+    try:
+        with open(_ruta_voz("esfera.pid"), encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        return b"voz-esfera" in raw or b"voz-isla" in raw
+    except (OSError, ValueError):
+        return False
+
+
+def isla_suelta_viva():
+    try:
+        with open(_ruta_voz("esfera-aviso.pid"), encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        return b"voz-esfera" in raw or b"voz-isla" in raw
+    except (OSError, ValueError):
+        return False
+
+
+def abrir_isla():
+    """Hay alguien que muestre el aviso, o se lo abre. False si no se pudo."""
+    if esfera_prendida() or isla_suelta_viva():
+        return True
+    aqui = os.path.dirname(os.path.realpath(__file__))
+    ruta = os.path.join(aqui, "voz-isla")   # voz-esfera puede ser el shim (sh): se prefiere la burbuja nueva si está
+    if not os.path.exists(ruta):
+        ruta = os.path.join(aqui, "voz-esfera")
+    try:
+        subprocess.Popen([sys.executable or "/usr/bin/python3", ruta, "--aviso"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def barra_viva():
+    """True si la barra de Lexa contesta en su socket: ella ya muestra los avisos."""
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.6)
+        s.connect(_ruta_voz("barra.sock"))
+        s.sendall(b"ojos ping\n")
+        return s.recv(16).startswith(b"ok")
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def a_la_isla_abierta(datos):
+    # Primero el archivo: la isla que recién arranca lo lee al abrir.
+    return a_la_isla(datos) and (barra_viva() or abrir_isla())
+
+
+def texto_isla(d):
+    """(título, texto, segundos) de un aviso o una respuesta. Las respuestas largas quedan el tiempo de leerlas."""
+    if d["subcomando"] == "respuesta":
+        texto = d.get("texto") or ""
+        return d.get("titulo") or "", texto, max(float(d.get("segundos") or 0), min(90.0, 6 + len(texto) / 15))
+    return d.get("titulo") or "", d.get("subtitulo") or "", d.get("segundos") or 4.0
+
+
+def preguntar_en_isla(d, ident):
+    """Pregunta con botones. Devuelve 0 (sí), 1 (no) o None si la isla no puede: ahí sale la tarjeta de repuesto."""
+    resp = _ruta_voz(f"esfera.resp.{os.getpid()}")
+    visto = resp + ".visto"
+    datos = {"titulo": d.get("pregunta") or "", "texto": d.get("detalle") or "", "id": ident or "confirmar",
+             "segundos": d.get("segundos") or 0, "botones": [d.get("no") or "No", d.get("si") or "Tocar"], "resp": resp}
+    if not a_la_isla_abierta(datos):
+        return None
+    t_ini = ult = time.monotonic()
+    caidas = 0
+    try:
+        while True:
+            time.sleep(0.1)
+            try:
+                with open(resp, encoding="utf-8") as f:
+                    return 0 if f.read().strip() == "si" else 1
+            except OSError:
+                pass
+            ahora = time.monotonic()
+            if ahora - t_ini < 2 or ahora - ult < 1:  # lo que tarda en abrir
+                continue
+            ult = ahora
+            viva = esfera_prendida() or isla_suelta_viva()
+            if not viva:
+                caidas += 1
+                if caidas > 2:
+                    return None
+            if not viva or not os.path.exists(visto):
+                try:
+                    os.unlink(visto)
+                except OSError:
+                    pass
+                if not a_la_isla_abierta(datos):
+                    return None
+                t_ini = ahora
+    finally:
+        for r in (resp, visto):
+            try:
+                os.unlink(r)
+            except OSError:
+                pass
+
+
+def a_la_isla(datos):
+    ruta = _ruta_voz("esfera.aviso")
+    try:
+        with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False)
+        os.replace(ruta + ".tmp", ruta)
+        return True
+    except OSError:
+        return False
+
+
+def main(argv=None):
+    dri = os.listdir("/dev/dri") if os.path.isdir("/dev/dri") else []
+    if not any(n.startswith("renderD") for n in dri):
+        os.environ.setdefault("GSK_RENDERER", "cairo")   # sin GPU, Vulkan por software se cae (ver app/bin/flow-lexa)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        d = parsear(argv)
+    except ValueError:
+        return uso()
+    ident = d.get("id")
+    if d.get("subcomando") == "aviso" and (ident == "lexa" or str(d.get("titulo") or "").strip() == "Lexa"):
+        return 0   # sin tarjeta de "Lexa": sus respuestas van en el panel Charla
+    if d["subcomando"] == "aviso" and d.get("subtitulo"):  # un error de programa no llega a la isla ni a la tarjeta
+        try:
+            import voz_aviso
+            d["subtitulo"] = voz_aviso.sin_tecnico(d["subtitulo"])
+        except ImportError:
+            pass
+    if os.environ.get("VOZ_TARJETA_PRUEBA") != "1":
+        if d["subcomando"] in ("aviso", "respuesta"):
+            titulo, texto, segundos = texto_isla(d)
+            if a_la_isla_abierta({"titulo": titulo, "texto": texto, "segundos": segundos, "id": ident or "aviso"}):
+                return 0
+            return fallback_notify(titulo, texto)
+        elif d["subcomando"] == "confirmar":
+            codigo = preguntar_en_isla(d, ident)
+            return 1 if codigo is None else codigo
+        elif d["subcomando"] == "cerrar" and (esfera_prendida() or isla_suelta_viva()):
+            a_la_isla({"cerrar": ident})
+    if d["subcomando"] == "cerrar":
+        cerrar_por_id(ident)
+        if os.environ.get("VOZ_TARJETA_PRUEBA") == "1":
+            print(json_prueba(d))
+        return 0
+    if d["subcomando"] == "charla-enviar":
+        escrito = enviar_fifo(d.get("linea") or "")
+        if os.environ.get("VOZ_TARJETA_PRUEBA") == "1":
+            d["escrito"] = escrito
+            print(json_prueba(d))
+        return 0
+    if ident:
+        cerrar_por_id(ident)
+        guardar_pid(ident)
+    if d["subcomando"] == "respuesta" and not d.get("centro") and ident != "aviso":
+        cerrar_por_id("aviso")  # la respuesta ocupa la misma esquina que el aviso "Mirando…"
+    try:
+        if os.environ.get("VOZ_TARJETA_PRUEBA") == "1":
+            if d["subcomando"] == "charla":
+                asegurar_fifo(d.get("fifo"))
+            print(json_prueba(d))
+            if d["subcomando"] == "mirar" and sys.stdin is not None and not sys.stdin.isatty():
+                try:
+                    sys.stdin.buffer.read()  # vaciar los eventos: quien escribe no se encuentra con una tubería rota
+                except OSError:
+                    pass
+            if d["subcomando"] == "confirmar":
+                return 0 if confirmar_si() else 1
+            return 0
+        precargar_layer_shell()
+        try:
+            if d["subcomando"] == "charla":
+                asegurar_fifo(d.get("fifo"))
+            return mostrar(d)
+        except Exception as e:
+            avisar_stderr(f"GTK/layer-shell falló: {e}")
+            if d["subcomando"] == "charla":
+                return 0
+            if d["subcomando"] == "mirar":
+                return 3  # voz-ojos muestra la respuesta de otra forma
+            if d["subcomando"] == "confirmar":
+                return fallback_zenity(d["pregunta"], d.get("detalle") or "", d.get("segundos") or 0,
+                                       d.get("si") or "Tocar", d.get("no") or "No")
+            if d["subcomando"] == "aviso":
+                return fallback_notify(d["titulo"], d.get("subtitulo") or "")
+            return fallback_notify(d.get("titulo") or "Lexa", d.get("texto") or "")
+    finally:
+        if d["subcomando"] == "mirar":
+            borrar_miniatura(d.get("miniatura"))
+        if ident:
+            borrar_pid_si_mio(ident)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(1)

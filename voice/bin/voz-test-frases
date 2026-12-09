@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# Pruebas de las frases que enseña el usuario ("cuando digo café, abrí Spotify"): archivo temporal, sin audio, sin IA.
+# VOZ_BIN permite probar copias.
+import os
+import sys
+import tempfile
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+import voz_clave as v
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado: {esperado!r}\n     obtenido: {obtenido!r}")
+
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+CFG = os.path.join(AQUI, "..", "config")
+COMANDOS = os.path.join(CFG, "comandos.txt.ejemplo")
+CORR = os.path.join(AQUI, "..", "..", "dictation", "config", "correcciones.txt.ejemplo")
+
+
+def decir(frase):
+    """(status, comandos unidos, texto hablado o '')."""
+    _, _, status, res, _ = v.procesar(frase, COMANDOS, CORR, usar_ia=False)
+    cmds = " ;; ".join(c for _, c in res)
+    if status == "MATCH" and cmds.startswith("voz-hablar "):
+        import shlex
+        return status, cmds, shlex.split(cmds)[1]
+    return status, cmds, ""
+
+
+def leer(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    ruta = os.environ["VOZ_FRASES"] = os.path.join(tmp, "voz", "frases.txt")
+    _, spotify, _ = decir("abrí spotify")
+    prueba("base: 'abrí spotify' resuelve a un comando local", True, spotify.startswith(("setsid", "spotify")) or bool(spotify))
+    prueba("antes de enseñar, 'café' no hace nada", "NOMATCH", decir("café")[0])
+
+    # --- guardar ---
+    st, cmd, habla = decir("Cuando digo café, abrí Spotify")
+    prueba("guardar: contesta", "Listo, cuando digas «café» abro Spotify.", habla)
+    prueba("guardar: queda x=y legible en el archivo", "cafe=abri spotify", [l for l in leer(ruta).splitlines() if not l.startswith("#")][0])
+    prueba("guardar: el archivo no es legible por otros", "600", oct(os.stat(ruta).st_mode & 0o777)[2:])
+    prueba("guardar: sin lock colgado ni tmp sueltos", ["frases.txt", "frases.txt.lock"], sorted(os.listdir(os.path.dirname(ruta))))
+
+    # --- usar ---
+    st, cmd, _ = decir("café")
+    prueba("usar: 'café' ejecuta lo mismo que 'abrí spotify'", (True, spotify), (st == "MATCH", cmd))
+    prueba("usar: con 'lexa' al final y tildes", spotify, decir("Café, Lexa.")[1])
+    prueba("usar: dictado con lexa al principio", spotify, decir("lexa café")[1])
+    prueba("usar: otra palabra distinta no dispara", "NOMATCH", decir("cafetera")[0])
+
+    # --- sin coma, otras variantes ---
+    prueba("variante 'si digo X, Y'", "Listo, cuando digas «mate» abro spotify.", decir("si digo mate, abrí spotify")[2])
+    prueba("variante sin coma 'cuando digo X hacé abrir Y'", "Listo, cuando digas «tele» abro spotify.", decir("cuando digo tele hacé abrir spotify")[2])
+    prueba("variante 'cuando diga X, Y'", spotify, (decir("cuando diga música, abrí spotify")[1], decir("música")[1])[1])
+    prueba("frase de varias palabras", spotify, (decir("cuando digo arranquemos el día, abrí spotify")[0], decir("arranquemos el día")[1])[1])
+
+    # --- Y inválido: no guarda ---
+    antes = leer(ruta)
+    st, cmd, habla = decir("cuando digo chau, bailá la macarena")
+    prueba("Y inválido: avisa claro", "No sé hacer «bailá la macarena» todavía, así que no la guardé.", habla)
+    prueba("Y inválido: no toca el archivo", antes, leer(ruta))
+    prueba("Y inválido: 'chau' sigue sin ser regla", False, "chau=" in leer(ruta))
+    prueba("Y peligroso no se guarda", antes, (decir("cuando digo limpiar, rm -rf barra")[0], leer(ruta))[1])
+
+    # --- olvidar ---
+    st, cmd, habla = decir("olvidá café")
+    prueba("olvidar: contesta", "Listo, me olvidé de «café».", habla)
+    prueba("olvidar: ya no está", "NOMATCH", decir("café")[0])
+    prueba("olvidar: lo otro sigue", spotify, decir("mate")[1])
+    prueba("olvidar algo que no existe: no hace nada raro", "No tengo guardada «jirafa».", decir("olvidá la frase jirafa")[2])
+
+    # --- inglés ---
+    st, cmd, habla = decir("when I say coffee, open Spotify")
+    prueba("inglés: guardar", "Done, when you say «coffee» I'll do «open Spotify».", habla)
+    prueba("inglés: usar", spotify, decir("coffee")[1])
+    prueba("inglés: Y inválido", "I don't know how to do «dance the macarena» yet, so I didn't save it.",
+           decir("when I say bye, dance the macarena")[2])
+    prueba("inglés: forget", "Done, I forgot «coffee».", decir("forget coffee")[2])
+    prueba("inglés: ya no se usa", "NOMATCH", decir("coffee")[0])
+
+    # --- archivo editable a mano y comentarios ---
+    with open(ruta, "a", encoding="utf-8") as f:
+        f.write("# comentario\nsiesta=abrir spotify\n")
+    prueba("editado a mano: se usa", spotify, decir("siesta")[1])
+    prueba("reemplazar: misma X, otra Y, una sola línea", 1, (decir("cuando digo siesta, abrí spotify")[0], leer(ruta).count("siesta="))[1])
+    prueba("mantiene el comentario", True, "# comentario" in leer(ruta))
+
+print(f"\n{ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

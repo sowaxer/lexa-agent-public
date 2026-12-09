@@ -1,0 +1,22 @@
+{
+ "brillo": 60,
+ "bt": true,
+ "clase": false,
+ "luz": false,
+ "wifi": true,
+ "dnd": false,
+ "vol": {
+  "pct": 70,
+  "mute": false
+ },
+ "red": "Casa-5G",
+ "bt_disp": "WH-1000XM4",
+ "salida": "Parlantes internos",
+ "sistema": {
+  "ram_usada": 7.4,
+  "ram_total": 16.0,
+  "cpu": 12,
+  "temp": 48,
+  "nombre": "Arch · Hyprland"
+ }
+}

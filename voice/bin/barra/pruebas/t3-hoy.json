@@ -1,0 +1,44 @@
+{
+ "reglas": [
+  {
+   "nombre": "hoy: bajo el panel (500,864) no es vidrio",
+   "xy": [
+    500,
+    864
+   ],
+   "no_rgb": [8, 8, 10],
+   "tol": 8
+  },
+  {
+   "nombre": "hoy: título del menú",
+   "caja": [
+    99,
+    99,
+    319,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "hoy: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    46,
+    468
+   ],
+   "no_rgb": [8, 8, 10],
+   "tol": 8
+  },
+  {
+   "nombre": "hoy: fila 1 con texto",
+   "caja": [
+    159,
+    420,
+    429,
+    476
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  }
+ ]
+}

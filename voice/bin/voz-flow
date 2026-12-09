@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+# App Flow Lexa por voz (J10 + J12): panel, grabación, tareas y listas.
+# Solo gasta IA para arreglar palabras mal oídas al anotar (voz_entender). El match local de voz_clave arma:
+#   voz-flow abrir|grabacion|detener|tareas [hoy|proximas]
+#   voz-flow tarea|recordar|hecha|borrar|posponer Q
+#   voz-flow lista Q | agregar-lista ITEM LISTA | leer-lista NOMBRE
+# Tareas/listas: CLI de flow-lexa J11 (tarea "texto", --hecha/--borrar/--posponer,
+# tareas --hablar, lista "compras: …", lista --agregar, lista NOMBRE --hablar).
+# Si el motor dice varias coincidencias: las nombra y pide más preciso; no borra ni marca a ciegas.
+# Confirmación breve por tarjeta. Si no está flow-lexa: "No encuentro flow-lexa. Instalá la app."
+# VOZ_FLOW_PRUEBA=1 no habla ni espera: anota en VOZ_FLOW_LOG.
+# J15: confirmaciones rotativas; si a una tarea le falta día/hora, pregunta (máx. 2) y anota
+# recién con la respuesta. Pendiente en tarea-pendiente.json (2 min). 0 IA.
+# J16: después de preguntar día/hora, voz-reescuchar abre la escucha sola (como F12).
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from urllib.parse import unquote_plus
+from importlib.machinery import SourceFileLoader
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import voz_path  # noqa: F401,E402  (suma ~/.local/bin después de este bin/)
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+_vr = _cargar_fuente(
+    "voz_reescuchar",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "voz-reescuchar"),
+)
+
+from voz_entender import corregir_tarea
+
+AVISO_GRABANDO = "Grabando. Avisá a la otra persona."
+MSG_SIN_FLOW = "No encuentro flow-lexa. Instalá la app."
+DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+
+
+def prueba():
+    return os.environ.get("VOZ_FLOW_PRUEBA") == "1"
+
+
+def anotar(msg):
+    dest = os.environ.get("VOZ_FLOW_LOG")
+    if dest:
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        with open(dest, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    else:
+        print(msg)
+
+
+def hablar(msg):
+    msg = (msg or "").strip()
+    if not msg:
+        return
+    print(msg)
+    if prueba():
+        anotar(f"voz-hablar {msg}")
+        return
+    try:
+        subprocess.run(["voz-hablar", msg], timeout=30, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def avisar(msg, segs=8):
+    msg = (msg or "").strip()
+    if not msg:
+        return
+    if prueba():
+        anotar(f"voz-tarjeta aviso Lexa {msg}")
+        return
+    try:
+        import voz_aviso
+        voz_aviso.aviso("Lexa", msg, segundos=segs, id="lexa")
+    except Exception:
+        pass
+
+
+def decir(msg, segs=8):
+    avisar(msg, segs=segs)
+    hablar(msg)
+
+
+def _cadena_n():
+    try:
+        return int(os.environ.get("VOZ_FLOW_CADENA") or 0)
+    except ValueError:
+        return 0
+
+
+def _cadena_path():
+    env = os.environ.get("VOZ_FLOW_CADENA_LOG")
+    if env:
+        return env
+    run = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run")
+    return os.path.join(run, "voz", "flow-cadena.txt")
+
+
+def _frag_cuando(texto, data=None):
+    """' para el jueves a las 10' desde el JSON o desde lo dictado."""
+    if isinstance(data, dict):
+        c = _cuando_habla(data.get("cuando") or "")
+        if c:
+            if c.startswith("hoy ") or c.startswith("mañana "):
+                return " para " + c
+            return " para " + c
+    t = (texto or "").lower()
+    m = re.search(
+        r"\b(?:el\s+)?(?P<dia>lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|hoy|ma[nñ]ana)"
+        r"(?:\s+a\s+las?\s+(?P<hora>\d{1,2}(?::\d{2})?))?", t)
+    if not m:
+        return ""
+    dia = m.group("dia")
+    hora = m.group("hora")
+    if dia in ("manana", "mañana"):
+        d = "mañana"
+    elif dia == "hoy":
+        d = "hoy"
+    else:
+        d = "el " + dia.replace("miercoles", "miércoles").replace("sabado", "sábado")
+    if hora:
+        return f" para {d} a las {hora}"
+    return f" para {d}"
+
+
+def confirmar(msg, frag=None, segs=8):
+    """Una sola frase hablada si hay 2+ acciones encadenadas (VOZ_FLOW_CADENA)."""
+    n = _cadena_n()
+    if n >= 2 and frag:
+        path = _cadena_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(frag.strip() + "\n")
+        with open(path, encoding="utf-8") as f:
+            bits = [ln.strip() for ln in f if ln.strip()]
+        if len(bits) >= n:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            decir("Listo: " + _enumerar(bits), segs=segs)
+        return
+    decir(msg, segs=segs)
+
+
+PENDIENTE_S = 120
+PREGUNTA_DIA = "¿Para qué día?"
+PREGUNTA_HORA = "¿A qué hora?"
+PREGUNTAR_CUANDO = os.environ.get("VOZ_FLOW_PREGUNTAR") == "1"  # apagado: la tarea se anota tal cual
+_DIAS_HABLA = {
+    "hoy": "hoy", "manana": "mañana", "mañana": "mañana",
+    "pasado": "pasado mañana", "pasado manana": "pasado mañana",
+    "lunes": "el lunes", "martes": "el martes", "miercoles": "el miércoles",
+    "miércoles": "el miércoles", "jueves": "el jueves", "viernes": "el viernes",
+    "sabado": "el sábado", "sábado": "el sábado", "domingo": "el domingo",
+}
+_RE_SALTEAR_CUANDO = re.compile(
+    r"\b(?:sin\s+fecha|sin\s+hora|cuando\s+pueda|algun\s+dia|"
+    r"cualquier\s+dia|da\s+igual|no\s+hace\s+falta)\b")
+_RE_CANCEL_CUANDO = re.compile(
+    r"^(?:deja(?:lo|me|melo)?|cancel[ae]\w*|olvidalo|olvidate|olvidalo|"
+    r"olvid[ae]|basta|dejalo)$")
+_RE_SKIP_CUANDO = re.compile(
+    r"^(?:sin\s+fecha|sin\s+hora|no\s+hace\s+falta|cualquier\s+d[ií]a|"
+    r"da\s+igual|cuando\s+pueda|algun\s+d[ií]a)$")
+_RE_LOTE_TAREAS = re.compile(
+    r"(?:\d+|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+tareas\s*:")
+_RE_DIA_TXT = re.compile(
+    r"\b(?:pasado\s+manana|(?:el\s+)?(?:lunes|martes|miercoles|jueves|"
+    r"viernes|sabado|domingo)|hoy|manana)\b")
+_RE_HORA_TXT = re.compile(
+    r"\b(?:a\s+las?\s+(?:\d{1,2}(?::\d{2})?|una|dos|tres|cuatro|cinco|seis|"
+    r"siete|ocho|nueve|diez|once|doce)(?:\s+de\s+la\s+(?:manana|tarde|noche))?|"
+    r"a\s+la\s+(?:manana|tarde|noche)|"
+    r"\d{1,2}(?::\d{2})?\s*(?:hs|horas?|am|pm)\b|"
+    r"al\s+mediodia|mediodia|"
+    r"esta\s+(?:manana|tarde|noche)|"
+    r"en\s+\d+\s+(?:minutos?|mins?|horas?))\b")
+# Solo afirma: cortas, sin repetir texto, fecha ni detalles (tarjeta = voz).
+FRASES = {
+    "tarea": [
+        "Dale, anotado.",
+        "Listo.",
+        "Hecho.",
+        "Anotado, ya está.",
+        "Listo, ahí lo tenés.",
+    ],
+    "tareas": [
+        "Dale, anotado.",
+        "Listo.",
+        "Hecho.",
+        "Anotado, ya está.",
+    ],
+    "lista": [
+        "Listo.",
+        "Dale, anotado.",
+        "Hecho.",
+        "Listo, ahí tenés.",
+    ],
+    "item": [
+        "Listo.",
+        "Dale, anotado.",
+        "Hecho.",
+        "Anotado.",
+    ],
+    "hecha": [
+        "Listo.",
+        "Hecho.",
+        "Dale.",
+        "Listo, ya está.",
+    ],
+    "borrar": [
+        "Listo.",
+        "Hecho.",
+        "Dale, listo.",
+        "Anotado.",
+    ],
+    "posponer": [
+        "Listo.",
+        "Hecho.",
+        "Dale, anotado.",
+        "Listo, ya está.",
+    ],
+    "recordar": [
+        "Listo.",
+        "Hecho.",
+        "Dale, anotado.",
+        "Anotado.",
+    ],
+}
+
+
+def _fold(s):
+    s = unicodedata.normalize("NFKD", (s or "").lower())
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def _pendiente_tarea_path():
+    env = os.environ.get("VOZ_TAREA_PENDIENTE")
+    if env:
+        return env
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    d = os.path.join(run, "voz")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "tarea-pendiente.json")
+
+
+def leer_pendiente_tarea():
+    path = _pendiente_tarea_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not d.get("tipo"):
+        return None
+    try:
+        t = float(d.get("t") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - t > PENDIENTE_S:
+        borrar_pendiente_tarea()
+        return None
+    return d
+
+
+def _abrir_privado(path):
+    """Archivo de texto 0600 (aunque ya existiera más abierto)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def _dir_privado(d):
+    """Crea d (0700); si es ~/.cache/voz, también corrige el modo si ya existía."""
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        if os.path.abspath(d) == os.path.expanduser("~/.cache/voz"):
+            os.chmod(d, 0o700)
+
+
+def guardar_pendiente_tarea(d):
+    d = dict(d)
+    d["t"] = time.time()
+    path = _pendiente_tarea_path()
+    parent = os.path.dirname(path)
+    if parent:
+        _dir_privado(parent)
+    tmp = path + ".tmp"
+    with _abrir_privado(tmp) as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def borrar_pendiente_tarea():
+    try:
+        os.remove(_pendiente_tarea_path())
+    except OSError:
+        pass
+
+
+def _confirma_path():
+    env = os.environ.get("VOZ_FLOW_CONFIRMA")
+    if env:
+        return env
+    d = os.path.expanduser("~/.cache/voz")
+    _dir_privado(d)
+    return os.path.join(d, "flow-confirmaciones.json")
+
+
+def _leer_ultimas():
+    try:
+        with open(_confirma_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _guardar_ultima(accion, plantilla):
+    d = _leer_ultimas()
+    d[accion] = plantilla
+    path = _confirma_path()
+    parent = os.path.dirname(path)
+    if parent:
+        _dir_privado(parent)
+    tmp = path + ".tmp"
+    with _abrir_privado(tmp) as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def frase_confirma(accion, **kw):
+    """Siguiente frase del banco; no repite la última de esa acción."""
+    plantillas = FRASES.get(accion) or ["Listo.{cal}"]
+    ultima = _leer_ultimas().get(accion)
+    i = 0
+    if ultima in plantillas:
+        i = (plantillas.index(ultima) + 1) % len(plantillas)
+    plantilla = plantillas[i]
+    _guardar_ultima(accion, plantilla)
+    al_cal = kw.pop("al_cal", False)
+    kw.setdefault("cal", " y te lo puse en el calendario" if al_cal else "")
+    kw.setdefault("extra", "")
+    kw.setdefault("que", kw.get("tit") or "")
+    kw.setdefault("tit", kw.get("que") or "")
+    kw.setdefault("n", "")
+    kw.setdefault("nombre", "")
+    kw.setdefault("item", "")
+    kw.setdefault("nom", "")
+    msg = plantilla.format(**kw)
+    msg = re.sub(r" +", " ", msg).replace(" .", ".").replace("..", ".")
+    return msg.strip()
+
+
+def _fue_a_calendario(data):
+    if not isinstance(data, dict):
+        return False
+    cal = data.get("calendario")
+    if isinstance(cal, list) and any(isinstance(x, dict) and x.get("ok") for x in cal):
+        return True
+    if data.get("calendar_event_id") or data.get("cal_id"):
+        return True
+    return False
+
+
+def _pregunta_y_escucha(base):
+    """Pregunta día/hora y, si corresponde, lanza voz-reescuchar (stubbable en PATH)."""
+    return _vr.preguntar(base, decir, leer_pendiente_tarea, guardar_pendiente_tarea)
+
+
+def _tiene_fecha(texto):
+    return bool(_RE_DIA_TXT.search(_fold(texto)))
+
+
+def _tiene_hora(texto):
+    return bool(_RE_HORA_TXT.search(_fold(texto)))
+
+
+def _saltea_cuando(texto):
+    return bool(_RE_SALTEAR_CUANDO.search(_fold(texto)))
+
+
+def _es_lote_tareas(texto):
+    return bool(_RE_LOTE_TAREAS.search(_fold(texto)))
+
+
+def debe_preguntar_cuando(texto):
+    """Ya no se pregunta día/hora: la tarea se anota tal cual (2026-10-26)."""
+    if not PREGUNTAR_CUANDO:
+        return False
+    t = (texto or "").strip()
+    if not t or _saltea_cuando(t) or _es_lote_tareas(t):
+        return False
+    if _cadena_n() >= 2:
+        return False
+    if _tiene_fecha(t) or _tiene_hora(t):
+        return False
+    return True
+
+
+def parse_respuesta_cuando(texto):
+    """dia/hora/skip/cancel de una respuesta corta a ¿qué día?/¿a qué hora?."""
+    t = _fold(texto).strip()
+    t = re.sub(r"^(?:lexa|por favor|che|bueno|este|eh)\s+", "", t).strip()
+    out = {"dia": "", "hora": "", "skip": False, "cancel": False}
+    if not t:
+        return out
+    if _RE_CANCEL_CUANDO.match(t):
+        out["cancel"] = True
+        return out
+    if _RE_SKIP_CUANDO.match(t):
+        out["skip"] = True
+        return out
+    m_dia = _RE_DIA_TXT.search(t)
+    if m_dia:
+        raw = re.sub(r"^el\s+", "", m_dia.group(0).strip())
+        if raw.startswith("pasado"):
+            out["dia"] = "pasado mañana"
+        else:
+            out["dia"] = _DIAS_HABLA.get(raw, raw)
+    m_hora = _RE_HORA_TXT.search(t)
+    if m_hora:
+        h = m_hora.group(0).strip()
+        h = h.replace("manana", "mañana").replace("mediodia", "mediodía")
+        if h.startswith("esta "):
+            if not out["dia"]:
+                out["dia"] = "hoy"
+            h = "a la " + h.split(" ", 1)[1]
+        out["hora"] = h
+    return out
+
+
+def _armar_texto_tarea(base, dia, hora):
+    t = (base or "").strip()
+    extra = []
+    fold_t = _fold(t)
+    if dia and _fold(dia) not in fold_t:
+        extra.append(dia)
+    if hora and _fold(hora) not in fold_t:
+        extra.append(hora)
+    return (t + " " + " ".join(extra)).strip()
+
+
+def _que_confirma(tit, texto, data):
+    tit = (tit or texto or "").strip()
+    c = ""
+    if isinstance(data, dict):
+        c = _cuando_habla(data.get("cuando") or "")
+    if not c:
+        c = _frag_cuando(texto, data).replace(" para ", " ").strip()
+    if c and _fold(c) not in _fold(tit):
+        return f"{tit} {c}".strip()
+    return tit
+
+
+def hay_flow():
+    return shutil.which("flow-lexa") is not None
+
+
+def _flow(args, timeout=20):
+    """Corre flow-lexa. Devuelve (codigo, stdout, stderr). En pruebas el stub está primero en PATH."""
+    cmd = ["flow-lexa", *[str(a) for a in args]]
+    if prueba():
+        anotar("flow-lexa " + " ".join(str(a) for a in args))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except FileNotFoundError:
+        return 127, "", MSG_SIN_FLOW
+    except subprocess.TimeoutExpired:
+        return 124, "", "flow-lexa tardó demasiado."
+
+
+def _flow_json(args):
+    args = list(args)
+    if "--json" not in args:
+        args.append("--json")
+    rc, out, err = _flow(args)
+    data = None
+    texto = (out or "").strip()
+    if texto:
+        try:
+            data = json.loads(texto.splitlines()[-1])
+        except ValueError:
+            data = None
+    return rc, data, (err or out or "").strip()
+
+
+def _sin_app():
+    decir(MSG_SIN_FLOW)
+    return 1
+
+
+def _titulo(item):
+    if isinstance(item, str):
+        return item.strip() or "tarea"
+    if not isinstance(item, dict):
+        return "tarea"
+    return (item.get("texto") or item.get("titulo") or item.get("title")
+            or item.get("task") or "tarea").strip() or "tarea"
+
+
+def _cuando_habla(iso, ahora=None):
+    if not iso:
+        return ""
+    try:
+        d = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo)
+    hoy = (ahora or datetime.datetime.now(d.tzinfo)).date()
+    delta = (d.date() - hoy).days
+    dia = "hoy" if delta == 0 else "mañana" if delta == 1 else (
+        f"el {DIAS[d.weekday()]}" if 0 < delta < 7 else f"el {d.day}/{d.month}")
+    if d.hour == 0 and d.minute == 0:
+        return dia
+    hora = f"{d.hour}" if d.minute == 0 else f"{d.hour}:{d.minute:02d}"
+    return f"{dia} a las {hora}"
+
+
+def frase_tareas(tareas, etiqueta="Hoy"):
+    items = []
+    for t in tareas or []:
+        if isinstance(t, dict):
+            items.append(t)
+        elif isinstance(t, str) and t.strip():
+            items.append({"texto": t.strip()})
+    if not items:
+        return f"{etiqueta} no tenés tareas"
+    n = len(items)
+    cosa = "tarea" if n == 1 else "tareas"
+    bits = []
+    for t in items:
+        tit = _titulo(t)
+        cuando = _cuando_habla(t.get("cuando") or t.get("due") or t.get("inicio") or "")
+        bits.append(f"{tit} {cuando}".strip() if cuando else tit)
+    if len(bits) == 1:
+        cuerpo = bits[0]
+    else:
+        cuerpo = ", ".join(bits[:-1]) + " y " + bits[-1]
+    return f"{etiqueta} tenés {n} {cosa}: {cuerpo}"
+
+
+def _lista_tareas(data):
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return data.get("tareas") or data.get("tasks") or data.get("items") or []
+    return []
+
+
+def _enumerar(textos):
+    bits = [str(t).strip() for t in (textos or []) if str(t).strip()]
+    if not bits:
+        return ""
+    if len(bits) == 1:
+        return bits[0]
+    return ", ".join(bits[:-1]) + " y " + bits[-1]
+
+
+def _es_ambiguo(data):
+    if not isinstance(data, dict):
+        return False
+    if data.get("ambiguo"):
+        return True
+    return data.get("ok") is False and bool(data.get("candidatas"))
+
+
+def _decir_ambiguo(data):
+    cands = (data or {}).get("candidatas") or []
+    nombres = []
+    for c in cands:
+        if isinstance(c, dict):
+            tit = (c.get("texto") or c.get("uid") or "").strip()
+        else:
+            tit = str(c).strip()
+        if tit:
+            nombres.append(tit)
+    aviso = ((data or {}).get("aviso") or "").strip()
+    if nombres:
+        decir(f"Hay varias: {_enumerar(nombres)}. Decime más preciso cuál.")
+    else:
+        decir(aviso or "Hay varias coincidencias. Decime más preciso cuál.")
+
+
+def _aviso_error(data, err, fallback):
+    if isinstance(data, dict) and (data.get("aviso") or "").strip():
+        return data["aviso"].strip()
+    err = (err or "").strip()
+    try:
+        import voz_aviso
+        return voz_aviso.sin_tecnico(err, fallback) or fallback
+    except ImportError:
+        return fallback
+
+
+def cmd_abrir():
+    if not hay_flow():
+        return _sin_app()
+    if prueba():
+        rc, _, err = _flow([])
+        if rc == 127:
+            return _sin_app()
+        if rc != 0:
+            decir(err or "No pude abrir Lexa.")
+            return 1
+        return 0
+    try:
+        subprocess.Popen(
+            ["flow-lexa"], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return _sin_app()
+    except OSError as e:
+        decir(str(e) or "No pude abrir Lexa.")
+        return 1
+    return 0
+
+
+def cmd_grabacion():
+    if not hay_flow():
+        return _sin_app()
+    decir(AVISO_GRABANDO)
+    rc, _, err = _flow(["grabacion"])
+    if rc == 127:
+        return _sin_app()
+    if rc != 0:
+        decir(err or "No pude empezar a grabar.")
+        return 1
+    return 0
+
+
+def cmd_detener():
+    if not hay_flow():
+        return _sin_app()
+    rc, _, err = _flow(["detener"])
+    if rc == 127:
+        return _sin_app()
+    if rc != 0:
+        decir(err or "No pude parar la grabación.")
+        return 1
+    decir("Listo, paré la grabación.")
+    return 0
+
+
+def cmd_tareas(filtro=""):
+    if not hay_flow():
+        return _sin_app()
+    f = (filtro or "").strip().lower()
+    if f in ("manana", "mañana", "proximas", "próximas", "prox"):
+        flag = "--proximas"
+        etiqueta = "Próximas"
+    else:
+        flag = "--hoy"
+        etiqueta = "Hoy"
+    rc, data, err = _flow_json(["tareas", "--hablar", flag])
+    if rc == 127:
+        return _sin_app()
+    if isinstance(data, dict) and (data.get("frase") or "").strip():
+        decir(data["frase"].strip())
+        return 0
+    # J10: motores viejos sin --hablar.
+    tareas = _lista_tareas(data)
+    if not tareas and rc != 0:
+        rc2, data2, err2 = _flow_json(["t"])
+        if rc2 == 0:
+            tareas = _lista_tareas(data2)
+            rc, err = rc2, err2
+        else:
+            decir(err or err2 or "No pude leer las tareas.")
+            return 1
+    decir(frase_tareas(tareas, etiqueta=etiqueta))
+    return 0
+
+
+def _anotar_tarea(texto):
+    """Llama flow-lexa tarea una sola vez y confirma con el banco rotativo."""
+    if not hay_flow():
+        return _sin_app()
+    texto = corregir_tarea(texto)
+    rc, data, err = _flow_json(["tarea", texto])
+    if rc == 127:
+        return _sin_app()
+    if rc != 0:
+        decir(err or "No pude anotar la tarea.")
+        return 1
+    al_cal = _fue_a_calendario(data)
+    n = 0
+    if isinstance(data, dict):
+        try:
+            n = int(data.get("n") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 1:
+            textos = []
+            for t in data.get("tareas") or []:
+                tit = _titulo(t)
+                if tit and tit != "tarea":
+                    textos.append(tit)
+            cuerpo = _enumerar(textos)
+            extra = f": {cuerpo}" if cuerpo else ""
+            msg = frase_confirma("tareas", n=n, extra=extra, al_cal=al_cal)
+            confirmar(msg, frag=f"{n} tareas anotadas")
+            return 0
+        tit = _titulo(data)
+        if tit == "tarea":
+            tit = texto
+        if n == 1 and data.get("tareas"):
+            tit = _titulo(data["tareas"][0]) or tit
+    else:
+        tit = texto
+    que = _que_confirma(tit, texto, data if isinstance(data, dict) else None)
+    msg = frase_confirma("tarea", que=que, tit=tit, al_cal=al_cal)
+    cuando = _frag_cuando(texto, data if isinstance(data, dict) else None)
+    confirmar(msg, frag=f"tarea anotada{cuando}")
+    return 0
+
+
+def cmd_tarea(texto):
+    texto = (texto or "").strip()
+    if not texto:
+        decir("¿Qué tarea anoto?")
+        return 1
+    if not hay_flow():
+        return _sin_app()
+    if debe_preguntar_cuando(texto):
+        guardar_pendiente_tarea({
+            "tipo": "dia", "texto": texto, "dia": "", "hora": "", "preguntas": 1,
+        })
+        _pregunta_y_escucha(PREGUNTA_DIA)
+        return 0
+    return _anotar_tarea(texto)
+
+
+def cmd_responder(texto):
+    """Respuesta a ¿para qué día? / ¿a qué hora? (local, 0 IA)."""
+    p = leer_pendiente_tarea()
+    if not p:
+        decir("No hay ninguna tarea a medias.")
+        return 1
+    parsed = parse_respuesta_cuando(texto)
+    if parsed["cancel"]:
+        borrar_pendiente_tarea()
+        decir("Bueno, no anoto nada.")
+        return 0
+    dia = p.get("dia") or ""
+    hora = p.get("hora") or ""
+    if parsed["skip"]:
+        borrar_pendiente_tarea()
+        return _anotar_tarea(_armar_texto_tarea(p.get("texto") or "", dia, hora))
+    if parsed["dia"]:
+        dia = parsed["dia"]
+    if parsed["hora"]:
+        hora = parsed["hora"]
+    # 'a las 4' cuando se preguntó el día: se asume hoy.
+    if p.get("tipo") == "dia" and parsed["hora"] and not parsed["dia"] and not dia:
+        dia = "hoy"
+    preguntas = int(p.get("preguntas") or 0)
+    falta_dia = not dia
+    falta_hora = not hora
+    if falta_dia and preguntas < 2:
+        guardar_pendiente_tarea({
+            **p, "tipo": "dia", "dia": dia, "hora": hora, "preguntas": preguntas + 1,
+        })
+        _pregunta_y_escucha(PREGUNTA_DIA)
+        return 0
+    if falta_hora and preguntas < 2:
+        guardar_pendiente_tarea({
+            **p, "tipo": "hora", "dia": dia, "hora": hora, "preguntas": preguntas + 1,
+        })
+        _pregunta_y_escucha(PREGUNTA_HORA)
+        return 0
+    borrar_pendiente_tarea()
+    return _anotar_tarea(_armar_texto_tarea(p.get("texto") or "", dia, hora))
+
+
+_RE_RECORDAR_EN = re.compile(
+    r"\b(?:en|dentro de)\s+(\d+|un|una|media|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|quince|veinte|treinta|cuarenta)"
+    r"\s+(minutos?|min|horas?|hora)\b(?:\s+(?:de|para|que(?:\s+tengo\s+que)?)\b)?", re.I)
+_RE_RECORDAR_A = re.compile(r"\ba\s+las?\s+(\d{1,2})(?:[:.](\d{2}))?\b(?:\s+(?:de|para|que(?:\s+tengo\s+que)?)\b)?", re.I)
+
+
+_NUM_RECORDAR = {"un": 1, "una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8,
+                 "nueve": 9, "diez": 10, "quince": 15, "veinte": 20, "treinta": 30, "cuarenta": 40}
+
+
+def _cuando_recordar(texto):
+    """(texto sin la hora, flags de flow-lexa recordar). Sin hora para hoy, flags vacío; "mañana" lo resuelve la tarea."""
+    if re.search(r"\b(?:manana|mañana|pasado|lunes|martes|miercoles|miércoles|jueves|viernes|sabado|sábado|domingo)\b",
+                 texto, re.I):
+        return texto, []
+    m = _RE_RECORDAR_EN.search(texto)
+    if m:
+        n, unidad = m.group(1).lower(), m.group(2).lower()
+        cant = _NUM_RECORDAR.get(n, n)
+        if n == "media":
+            valor = "30m"
+        else:
+            valor = f"{cant}{'h' if unidad.startswith('h') else 'm'}"
+        resto = " ".join((texto[:m.start()] + " " + texto[m.end():]).split())
+        return resto or texto, ["--en", valor]
+    m = _RE_RECORDAR_A.search(texto)
+    if m and int(m.group(1)) < 24:
+        resto = " ".join((texto[:m.start()] + " " + texto[m.end():]).split())
+        return resto or texto, ["--a", f"{int(m.group(1)):02d}:{m.group(2) or '00'}"]
+    return texto, []
+
+
+def cmd_recordar(texto):
+    texto = (texto or "").strip()
+    if not texto:
+        decir("¿Qué te recuerdo?")
+        return 1
+    if not hay_flow():
+        return _sin_app()
+    texto, flags = _cuando_recordar(corregir_tarea(texto))
+    if not flags:  # sin hora concreta es una tarea: "mañana" y la pregunta de cuándo los resuelve cmd_tarea
+        return cmd_tarea(texto)
+    # `flow-lexa recordar` no acepta --json y exige --en/--a: se llama directo y la confirmación sale del texto.
+    rc, _out, err = _flow(["recordar", texto, *flags])
+    data = None
+    if rc == 127:
+        return _sin_app()
+    if rc != 0:
+        decir("No pude anotar el recordatorio.")
+        return 1
+    tit = texto
+    v = flags[1]
+    cuando = f"a las {v}" if flags[0] == "--a" else f"en {v[:-1]} {'hora' if v[-1] == 'h' else 'minuto'}{'' if v[:-1] == '1' else 's'}"
+    extra = f" {cuando}"
+    que = f"{tit}{extra}".strip()
+    confirmar(f"Te aviso {cuando}: {tit}.", frag=f"recordatorio {tit}{extra}".strip())
+    return 0
+
+
+def _actuar(flag, texto, ok_msg, fallback_err):
+    texto = (texto or "").strip()
+    if not texto:
+        decir("¿Cuál tarea?")
+        return 1
+    if not hay_flow():
+        return _sin_app()
+    rc, data, err = _flow_json(["tarea", flag, texto])
+    if rc == 127:
+        return _sin_app()
+    if _es_ambiguo(data):
+        _decir_ambiguo(data)
+        return 1
+    if rc != 0 or (isinstance(data, dict) and data.get("ok") is False):
+        decir(_aviso_error(data, err, fallback_err))
+        return 1
+    tit = _titulo(data) if isinstance(data, dict) else texto
+    if tit == "tarea":
+        tit = texto
+    msg = frase_confirma(ok_msg, tit=tit, que=tit)
+    confirmar(msg, frag=msg.rstrip("."))
+    return 0
+
+
+def cmd_hecha(texto):
+    return _actuar("--hecha", texto, "hecha", "No encontré esa tarea.")
+
+
+def cmd_borrar(texto):
+    return _actuar("--borrar", texto, "borrar", "No encontré esa tarea.")
+
+
+def cmd_posponer(texto, hasta=""):
+    texto = (texto or "").strip()
+    hasta = (hasta or "").strip()
+    if not texto:
+        decir("¿Cuál tarea paso?")
+        return 1
+    if not hay_flow():
+        return _sin_app()
+    args = ["tarea", "--posponer", texto]
+    if hasta:
+        args += ["--hasta", hasta]
+    rc, data, err = _flow_json(args)
+    if rc == 127:
+        return _sin_app()
+    if _es_ambiguo(data):
+        _decir_ambiguo(data)
+        return 1
+    if rc != 0 or (isinstance(data, dict) and data.get("ok") is False):
+        decir(_aviso_error(data, err, "No pude posponer esa tarea."))
+        return 1
+    tit = _titulo(data) if isinstance(data, dict) else texto
+    if tit == "tarea":
+        tit = texto
+    cuando = ""
+    if isinstance(data, dict):
+        cuando = _cuando_habla(data.get("vencimiento") or "")
+    extra = f" {cuando}" if cuando else (f" para {hasta}" if hasta else "")
+    msg = frase_confirma("posponer", tit=tit, extra=extra, que=tit)
+    confirmar(msg.replace("  ", " "), frag=f"pasé {tit}{extra}".strip())
+    return 0
+
+
+def cmd_lista_crear(texto):
+    texto = (texto or "").strip()
+    if not texto:
+        decir("¿Qué lista armo?")
+        return 1
+    if not hay_flow():
+        return _sin_app()
+    rc, data, err = _flow_json(["lista", "--crear", texto])  # dicho en voz no hay «dos puntos»
+    if rc == 127:
+        return _sin_app()
+    if rc != 0 or (isinstance(data, dict) and data.get("ok") is False):
+        decir(_aviso_error(data, err, "No pude armar la lista."))
+        return 1
+    nombre = "lista"
+    items = []
+    if isinstance(data, dict):
+        nombre = (data.get("nombre") or nombre).strip() or nombre
+        for it in data.get("items") or []:
+            tit = _titulo(it) if isinstance(it, dict) else str(it)
+            if tit and tit != "tarea":
+                items.append(tit)
+    cuerpo = _enumerar(items)
+    extra = f" con {cuerpo}" if cuerpo else ""
+    n_it = len(items) if items else (int(data.get("n") or 0) if isinstance(data, dict) else 0)
+    if n_it:
+        cosa = "cosa" if n_it == 1 else "cosas"
+        frag = f"lista {nombre} con {n_it} {cosa}"
+    else:
+        frag = f"lista {nombre}"
+    msg = frase_confirma("lista", nombre=nombre, extra=extra)
+    confirmar(msg, frag=frag)
+    return 0
+
+
+def cmd_lista_agregar(item, nombre):
+    item = (item or "").strip()
+    nombre = (nombre or "").strip()
+    if not item:
+        decir("¿Qué agrego?")
+        return 1
+    if not nombre:
+        decir("¿A qué lista?")
+        return 1
+    if not hay_flow():
+        return _sin_app()
+    rc, data, err = _flow_json(["lista", "--agregar", item, "--lista", nombre])
+    if rc == 127:
+        return _sin_app()
+    if rc != 0 or (isinstance(data, dict) and data.get("ok") is False):
+        decir(_aviso_error(data, err, "No pude agregar a la lista."))
+        return 1
+    nom = nombre
+    if isinstance(data, dict) and (data.get("nombre") or "").strip():
+        nom = data["nombre"].strip()
+    msg = frase_confirma("item", item=item, nom=nom)
+    confirmar(msg, frag=f"agregué {item} a {nom}")
+    return 0
+
+
+def cmd_lista_leer(nombre):
+    nombre = (nombre or "").strip()
+    if not hay_flow():
+        return _sin_app()
+    args = ["lista"]
+    if nombre:
+        args.append(nombre)
+    args.append("--hablar")
+    rc, data, err = _flow_json(args)
+    if rc == 127:
+        return _sin_app()
+    if isinstance(data, dict) and (data.get("frase") or "").strip():
+        decir(data["frase"].strip())
+        return 0
+    if rc != 0 or (isinstance(data, dict) and data.get("ok") is False):
+        decir(_aviso_error(data, err, "No encontré esa lista."))
+        return 1
+    decir(err or "No encontré esa lista.")
+    return 1
+
+
+def _unq(s):
+    return unquote_plus((s or "").strip().strip('"'))
+
+
+def _arg(argv):
+    return unquote_plus(" ".join(argv).strip().strip('"'))
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print("uso: voz-flow abrir|grabacion|detener|tareas|tarea|recordar|"
+              "hecha|borrar|posponer|lista|agregar-lista|leer-lista|responder ...",
+              file=sys.stderr)
+        return 2
+    acc = argv[0]
+    rest = [_unq(a) for a in argv[1:]]
+    q = " ".join(rest).strip()
+    if acc == "abrir":
+        return cmd_abrir()
+    if acc in ("grabacion", "grabación"):
+        return cmd_grabacion()
+    if acc == "detener":
+        return cmd_detener()
+    if acc in ("tareas", "t", "listar"):
+        return cmd_tareas(rest[0] if rest else "")
+    if acc in ("tarea", "agregar"):
+        return cmd_tarea(q)
+    if acc == "responder":
+        return cmd_responder(q)
+    if acc == "recordar":
+        return cmd_recordar(q)
+    if acc == "hecha":
+        return cmd_hecha(q)
+    if acc == "borrar":
+        return cmd_borrar(q)
+    if acc == "posponer":
+        return cmd_posponer(rest[0] if rest else "", rest[1] if len(rest) > 1 else "")
+    if acc == "lista":
+        return cmd_lista_crear(q)
+    if acc in ("agregar-lista", "lista-agregar"):
+        return cmd_lista_agregar(rest[0] if rest else "", rest[1] if len(rest) > 1 else "")
+    if acc in ("leer-lista", "lista-leer"):
+        return cmd_lista_leer(q)
+    print(f"subcomando desconocido: {acc}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

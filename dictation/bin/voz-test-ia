@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+# Pruebas de voz-ia: sin Anthropic de verdad (cero red), sin audio, sin tocar config ni key reales.
+# Por defecto usa los scripts de esta carpeta (el repo), no los instalados.
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+AGENT_ROOT = os.environ.get("LEXA_AGENT_ROOT") or str(Path(__file__).resolve().parents[2])
+
+ok = total = 0
+TMP = tempfile.mkdtemp(prefix="voz-test-ia.")
+CASA = os.path.join(TMP, "home")
+CFG = os.path.join(TMP, "config.txt")
+BOT_DATA = os.path.join(TMP, "lexa-bot")
+USO = os.path.join(BOT_DATA, "uso.jsonl")
+PROMPT = os.path.join(TMP, "prompt.txt")
+LLAMADAS = os.path.join(TMP, "llamadas")
+API = os.path.join(TMP, "api.log")
+NET = os.path.join(TMP, "red.log")
+VENTANA = os.path.join(TMP, "ventana.json")
+STUB = os.path.join(TMP, "stub")
+RUN = os.path.join(TMP, "run")
+EXPORT = os.path.join(TMP, "export")
+CORREDOR = os.path.join(TMP, "corredor.py")
+ENVF = os.path.join(CASA, ".config", "voz", ".env")
+EDICION = os.path.join(TMP, "edicion.txt")
+HOY = "2026-01-01"
+LOCAL_BIN = os.path.expanduser("~/.local/bin")
+CASA_REAL = os.path.expanduser("~")
+
+os.makedirs(BOT_DATA, exist_ok=True)
+os.makedirs(os.path.join(CASA, ".config", "voz"))
+os.makedirs(os.path.join(CASA, ".config", "hyprwhspr"))
+os.makedirs(os.path.join(RUN, "voz"))
+os.makedirs(EXPORT)
+os.makedirs(STUB)
+
+
+def _buscar(*partes):
+    aqui = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    bases = [aqui]
+    if AGENT_ROOT:
+        bases.append(os.path.join(AGENT_ROOT, "dictation"))
+    if os.environ.get("VOZ_REPO"):
+        bases.append(os.environ["VOZ_REPO"])
+    visto = set()
+    for b in bases:
+        if not b or b in visto:
+            continue
+        visto.add(b)
+        p = os.path.join(b, *partes)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+_edicion_ej = _buscar("config", "edicion.txt.ejemplo")
+open(EDICION, "w", encoding="utf-8").write(
+    open(_edicion_ej, encoding="utf-8").read() if _edicion_ej else "")
+with open(VENTANA, "w", encoding="utf-8") as f:
+    json.dump({"class": "firefox", "title": "prueba"}, f)
+
+for p in ("notify-send", "hyprctl", "wtype", "voz-hablar", "gdbus", "curl", "wget", "voz-tarjeta"):
+    path = os.path.join(STUB, p)
+    if p == "hyprctl":
+        cuerpo = f'''#!/bin/sh
+echo "hyprctl $*" >> "{LLAMADAS}"
+cat "{VENTANA}"
+'''
+    elif p == "notify-send":
+        cuerpo = f'''#!/bin/sh
+echo "notify-send $*" >> "{LLAMADAS}"
+for a in "$@"; do [ "$a" = "-p" ] && echo 42 && break; done
+exit 0
+'''
+    elif p in ("curl", "wget"):
+        cuerpo = f'''#!/bin/sh
+echo "RED $0 $*" >> "{NET}"
+echo "{p} $*" >> "{LLAMADAS}"
+exit 1
+'''
+    elif p == "wtype":
+        cuerpo = f'''#!/bin/sh
+echo "wtype $*" >> "{LLAMADAS}"
+exit 0
+'''
+    else:
+        cuerpo = f'''#!/bin/sh
+echo "{p} $*" >> "{LLAMADAS}"
+exit 0
+'''
+    with open(path, "w") as f:
+        f.write(cuerpo)
+    os.chmod(path, 0o755)
+
+with open(CORREDOR, "w", encoding="utf-8") as f:
+    f.write(f'''import os, runpy, sys
+# VOZ_BIN primero (después de LOCAL_BIN) para no pisar con ~/.local/bin viejo.
+sys.path.insert(0, {LOCAL_BIN!r})
+sys.path.insert(0, os.environ["VOZ_BIN"])
+import voz_key
+
+def _log(msg):
+    dest = os.environ.get("API_LOG")
+    if dest:
+        with open(dest, "a", encoding="utf-8") as f:
+            f.write(msg + "\\n")
+
+def falsa(reglas, frase, key, timeout=4.3, **kw):
+    _log("llamar_llm timeout=%s key=%s" % (timeout, "si" if key else "no"))
+    modo = os.environ.get("API_MODO", "block")
+    if modo == "timeout":
+        raise TimeoutError("sin red (prueba)")
+    if modo == "error":
+        raise RuntimeError("ia de mentira fallo")
+    if modo == "ok":
+        texto = os.environ.get("API_TEXTO") or frase
+        r = {{"usage": {{"input_tokens": 10, "output_tokens": 5}}}}
+        return texto, r
+    raise TimeoutError("red bloqueada en prueba")
+
+voz_key.llamar_llm = falsa
+script = os.path.join(os.environ["VOZ_BIN"], "voz-ia")
+sys.argv = [script] + sys.argv[1:]
+runpy.run_path(script, run_name="__main__")
+''')
+
+ENV = {
+    **os.environ,
+    "HOME": CASA,
+    "PATH": STUB + ":" + BIN + ":" + LOCAL_BIN + ":" + os.environ.get("PATH", ""),
+    "VOZ_BIN": BIN,
+    "LEXA_AGENT_ROOT": AGENT_ROOT,
+    "LEXA_BOT_DATA": BOT_DATA,
+    "LEXA_BOT_BUDGET_USD": "60",
+    "LEXA_BOT_HOY": HOY,
+    "LEXA_ENV": ENVF,
+    "VOZ_ENV": ENVF,
+    "VOZ_CONFIG": CFG,
+    "VOZ_GASTO_HOY": HOY,
+    "VOZ_GASTO": os.path.join(TMP, "sin-legacy-gasto"),
+    "VOZ_IA_PROMPT": PROMPT,
+    "VOZ_EDICION": EDICION,
+    "VOZ_SNIPPETS": os.path.join(TMP, "snippets.txt"),
+    "VOZ_EXPORT_DIR": EXPORT,
+    "VOZ_HISTORIAL": os.path.join(TMP, "historial.jsonl"),
+    "VOZ_DICCIONARIO": os.path.join(TMP, "diccionario.txt"),
+    "VOZ_CORRECCIONES": os.path.join(TMP, "correcciones.txt"),
+    "VOZ_ESTILOS": os.path.join(TMP, "estilos.txt"),
+    "XDG_RUNTIME_DIR": RUN,
+    "XDG_STATE_HOME": os.path.join(TMP, "state"),
+    "VOZ_INDICADOR_DIR": os.path.join(TMP, "indicador"),
+    "VOZ_INDICADOR_PRUEBA": "1",
+    "VOZ_AVISO_LOG": LLAMADAS,
+    "VOZ_TARJETA_PRUEBA": "1",
+    "API_LOG": API,
+    "API_MODO": "block",
+}
+for k in ("VOZ_IA", "VOZ_IA_FAKE", "VOZ_IA_FAKE_TEXTO", "VOZ_HYPR_WINDOW", "VOZ_HABLA_PRUEBA", "ANTHROPIC_API_KEY"):
+    ENV.pop(k, None)
+open(ENV["VOZ_SNIPPETS"], "w").close()
+open(ENV["VOZ_DICCIONARIO"], "w").close()
+open(ENV["VOZ_CORRECCIONES"], "w").close()
+os.environ.update({
+    "HOME": CASA,
+    "LEXA_AGENT_ROOT": AGENT_ROOT,
+    "LEXA_BOT_DATA": BOT_DATA,
+    "LEXA_ENV": ENVF,
+    "VOZ_ENV": ENVF,
+    "VOZ_CONFIG": CFG,
+    "VOZ_GASTO_HOY": HOY,
+    "VOZ_EDICION": EDICION,
+    "VOZ_SNIPPETS": ENV["VOZ_SNIPPETS"],
+    "VOZ_EXPORT_DIR": EXPORT,
+    "VOZ_HISTORIAL": ENV["VOZ_HISTORIAL"],
+    "VOZ_DICCIONARIO": ENV["VOZ_DICCIONARIO"],
+    "VOZ_CORRECCIONES": ENV["VOZ_CORRECCIONES"],
+    "VOZ_ESTILOS": ENV["VOZ_ESTILOS"],
+    "XDG_RUNTIME_DIR": RUN,
+    "XDG_STATE_HOME": ENV["XDG_STATE_HOME"],
+})
+os.environ.pop("VOZ_HYPR_WINDOW", None)
+os.environ.pop("VOZ_IA", None)
+os.environ.pop("VOZ_IA_FAKE", None)
+os.environ["VOZ_AVISO_LOG"] = LLAMADAS
+os.environ["VOZ_TARJETA_PRUEBA"] = "1"
+os.environ["PATH"] = STUB + ":" + BIN + ":" + LOCAL_BIN + ":" + os.environ.get("PATH", "")
+
+sys.path.insert(0, LOCAL_BIN)
+sys.path.insert(0, BIN)  # BIN delante de ~/.local/bin
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+voz_ia = _cargar_fuente("voz_ia_prueba", os.path.join(BIN, "voz-ia"))
+import voz_dictado as d
+import voz_key
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def llamadas():
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    try:
+        os.remove(LLAMADAS)
+    except OSError:
+        pass
+    return lineas
+
+
+def config(texto="DICTADO_INDICADOR=0\nDICTADO_EDICION=off\n"):
+    with open(CFG, "w", encoding="utf-8") as f:
+        f.write(texto + "\nDICTADO_IA_DESDE=0\n")
+
+
+def poner_key(si=True):
+    os.makedirs(os.path.dirname(ENVF), exist_ok=True)
+    if si:
+        with open(ENVF, "w") as f:
+            f.write("LEXA_ANTHROPIC_KEY=clave-de-mentira\n")
+        os.chmod(ENVF, 0o600)
+    elif os.path.exists(ENVF):
+        os.remove(ENVF)
+
+
+def agotar_presupuesto():
+    sys.path.insert(0, str(Path(AGENT_ROOT) / "service"))
+    from lexa_bot import gasto as bg
+    bg.registrar(
+        "claude-haiku-5-5",
+        input_tokens=10_000_000,
+        output_tokens=10_000_000,
+        uso_path=Path(USO),
+        ahora=datetime.fromisoformat(HOY + "T12:00:00"),
+    )
+    os.environ["LEXA_BOT_BUDGET_USD"] = "0.0000001"
+    ENV["LEXA_BOT_BUDGET_USD"] = "0.0000001"
+
+
+def restaurar_presupuesto():
+    os.environ["LEXA_BOT_BUDGET_USD"] = "60"
+    ENV["LEXA_BOT_BUDGET_USD"] = "60"
+    try:
+        os.remove(USO)
+    except OSError:
+        pass
+
+
+def ventana(clase, titulo="prueba"):
+    with open(VENTANA, "w", encoding="utf-8") as f:
+        json.dump({"class": clase, "title": titulo}, f)
+
+
+def api_n():
+    try:
+        return len(open(API, encoding="utf-8").read().splitlines())
+    except FileNotFoundError:
+        return 0
+
+
+def voz_ia_run(*args, fake=None, extra=None, api_modo="block", api_texto="", stdin=None):
+    env = dict(ENV)
+    if extra:
+        env.update(extra)
+    if fake is not None:
+        env["VOZ_IA_FAKE"] = "1"
+        env["VOZ_IA_FAKE_TEXTO"] = fake
+    env["API_MODO"] = api_modo
+    env["API_TEXTO"] = api_texto
+    if os.path.exists(API):
+        os.remove(API)
+    r = subprocess.run([sys.executable, CORREDOR, *args], env=env, input=stdin,
+                       capture_output=True, text=True, timeout=15)
+    return r.stdout.rstrip("\n"), r.returncode, r.stderr, api_n()
+
+
+config()
+poner_key(True)
+restaurar_presupuesto()
+prueba("HOME de prueba ≠ casa real", True, os.path.realpath(CASA) != os.path.realpath(CASA_REAL))
+prueba("el .env de mentira no es un path real", True, CASA_REAL not in ENVF)
+
+print("--- parrafos ---")
+corto = "Hola. ¿Cómo estás? Todo bien. Nos vemos."
+prueba("corto (4 oraciones, <60 palabras): una línea", corto, voz_ia.parrafos(corto))
+corto2 = "Hola mundo."
+prueba("corto de una oración: igual", corto2, voz_ia.parrafos(corto2))
+ocho = " ".join(f"Oración número {i}." for i in range(1, 9))
+largo = voz_ia.parrafos(ocho)
+paras = largo.split("\n\n")
+prueba("largo (8 oraciones): 2 párrafos separados por línea en blanco", 2, len(paras))
+prueba("largo: cada párrafo tiene 3 o 4 oraciones", True,
+       all(3 <= len(re.split(r"(?<=[.!?])\s+", p)) <= 4 for p in paras))
+prueba("largo: no queda en una sola línea", True, "\n\n" in largo)
+cinco = " ".join(f"Frase {i}." for i in range(1, 6))
+p5 = voz_ia.parrafos(cinco)
+prueba("5 oraciones: parte en párrafos", True, "\n\n" in p5)
+lista = "Comprar:\n- leche\n- pan\n- huevos"
+prueba("enumeración con guiones: intacta", lista, voz_ia.parrafos(lista))
+ya_cortado = "Uno. Dos. Tres.\n\nCuatro. Cinco. Seis."
+prueba("si ya trae saltos, no lo toca", ya_cortado, voz_ia.parrafos(ya_cortado))
+
+print("--- terminal / hyprctl ---")
+ventana("kitty", "fish")
+llamadas()
+out, cod, _, n = voz_ia_run("ls menos ele a", fake="ls\n-la\n\nfoo")
+l = llamadas()
+prueba("terminal: todo en una línea", "ls -la foo", out)
+prueba("terminal: exit 0", 0, cod)
+prueba("terminal: no llamó a la IA (fake)", 0, n)
+prueba("terminal: hyprctl activewindow", True, any("hyprctl" in x and "activewindow" in x for x in l))
+ventana("firefox", "prueba")
+out, _, _, _ = voz_ia_run("texto", fake=lista)
+prueba("firefox: la enumeración con guiones se pega intacta", lista, out)
+out, _, _, _ = voz_ia_run("largo", fake=ocho)
+prueba("firefox: el largo se parte en párrafos", True, "\n\n" in out)
+
+print("--- sin key ---")
+poner_key(False)
+llamadas()
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, err, n = voz_ia_run("eh hola este mundo")
+l = llamadas()
+prueba("sin key: pega la limpieza local", "Hola este mundo.", out)
+prueba("sin key: exit 0 (no crashea)", 0, cod)
+prueba("sin key: no llamó a la IA", 0, n)
+prueba("sin key: avisa (notify-send)", True, any("notify-send" in x or x.startswith("aviso ")
+                                                   or "voz-tarjeta" in x or "Falta" in x for x in l))
+poner_key(True)
+
+print("--- fallback IA ---")
+orig_llamar = voz_key.llamar_llm
+
+
+def _timeout(*a, **k):
+    raise TimeoutError("sin red (prueba)")
+
+
+def _error(*a, **k):
+    raise RuntimeError("ia de mentira fallo")
+
+
+voz_key.llamar_llm = _timeout
+got = voz_ia.consultar_ia("frase original", "reglas", "clave-falsa")
+prueba("consultar_ia timeout: None (main pega la limpieza local)", None, got)
+voz_key.llamar_llm = _error
+got = voz_ia.consultar_ia("otra frase", "reglas", "clave-falsa")
+prueba("consultar_ia excepción: None (main pega la limpieza local)", None, got)
+voz_key.llamar_llm = orig_llamar
+
+restaurar_presupuesto()
+out, cod, err, n = voz_ia_run("texto dictado crudo", api_modo="timeout")
+prueba("main timeout: pega la limpieza local", "Texto dictado crudo.", out)
+prueba("main timeout: exit 0", 0, cod)
+prueba("main timeout: intentó llamar (parche, no red)", True, n >= 1)
+out, cod, _, n = voz_ia_run("texto dictado crudo", api_modo="error")
+prueba("main excepción: pega la limpieza local", "Texto dictado crudo.", out)
+prueba("main excepción: exit 0", 0, cod)
+
+print("--- tope ---")
+agotar_presupuesto()
+if os.path.exists(API):
+    os.remove(API)
+out, cod, _, n = voz_ia_run("eh hola este mundo", api_modo="ok", api_texto="NO DEBERIA APARECER")
+prueba("tope: pega la limpieza local (no el texto de la IA)", "Hola este mundo.", out)
+prueba("tope: exit 0", 0, cod)
+prueba("tope: no llamó a la IA", 0, n)
+restaurar_presupuesto()
+
+print("--- vacía / 77 ---")
+out, cod, _, n = voz_ia_run(stdin="")
+prueba("frase vacía: stdout vacío", "", out)
+prueba("frase vacía: exit 0", 0, cod)
+prueba("frase vacía: no llamó a la IA", 0, n)
+out, cod, _, _ = voz_ia_run(stdin="   \n")
+prueba("solo espacios: exit 0 sin salida", ("", 0), (out, cod))
+
+config("DICTADO_INDICADOR=0\nDICTADO_EDICION=on\n")
+ventana("firefox", "prueba")
+d.guardar_ultimo_pegado("Hola café.", clase="firefox")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _, n = voz_ia_run("borrá eso")
+prueba("borrá eso: exit 77 (no pegar)", 77, cod)
+prueba("borrá eso: stdout vacío", "", out)
+prueba("borrá eso: sin IA", 0, n)
+prueba("borrá eso: no escribió prompt", False, os.path.exists(PROMPT))
+config()
+
+print("--- export flow-lexa ---")
+import time as _time
+
+
+def _export_json(nombre, data):
+    ruta = os.path.join(EXPORT, nombre)
+    if data is None:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+        return
+    with open(ruta, "w", encoding="utf-8") as f:
+        if isinstance(data, str):
+            f.write(data)
+        else:
+            json.dump(data, f, ensure_ascii=False)
+            f.write("\n")
+
+
+firma = "Saludos,\nNombre"
+_export_json("snippets.json", [
+    {"disparador": "mi firma", "texto": firma, "activo": True},
+    {"disparador": "mi link de agenda", "texto": "https://cal.com/x", "activo": True},
+])
+config()
+poner_key(True)
+restaurar_presupuesto()
+out, cod, _, n = voz_ia_run("pegá mi firma")
+prueba("json pegá mi firma: pega el snippet", firma, out)
+prueba("json pegá mi firma: exit 0", 0, cod)
+prueba("json pegá mi firma: 0 llamadas a la IA", 0, n)
+
+out, cod, _, n = voz_ia_run("decile chau y pegá mi firma", api_modo="timeout")
+prueba("json IA timeout: igual reemplaza el snippet", True, "Saludos," in out and "Nombre" in out)
+prueba("json IA timeout: exit 0 (pega, no 77)", 0, cod)
+prueba("json IA timeout: intentó IA (no extra)", True, n >= 1)
+
+out, _, _, n = voz_ia_run("mandá mi firma y insertá mi link de agenda", api_modo="timeout")
+prueba("json varios + timeout: firma y agenda", True,
+       "Saludos," in out and "https://cal.com/x" in out)
+prueba("json varios + timeout: una sola ida a la IA", True, n <= 1)
+
+_export_json("snippets.json", "{roto")
+out, cod, _, _ = voz_ia_run("pegá mi firma", api_modo="timeout")
+prueba("json roto: voz-ia no crashea", 0, cod)
+_export_json("snippets.json", None)
+out, _, _, _ = voz_ia_run("pegá mi firma", fake="Pegá mi firma.")
+prueba("json inexistente: no expande", True, "Nombre" not in out)
+
+_export_json("estilos.json", [{"patron": "class:discord|telegram", "estilo": "chat"}])
+ventana("discord", "general")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+voz_ia_run("texto de prueba para el estilo", fake="texto de prueba para el estilo")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("estilo json discord: línea CHAT en el prompt", True, "Estilo CHAT" in prompt)
+prueba("estilo json chat: casual / sin mayúscula / sin punto", True,
+       "casual" in prompt.lower() and "mayúscula" in prompt.lower())
+ventana("kitty", "nvim foo.py")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+voz_ia_run("texto de prueba para el estilo", fake="texto de prueba para el estilo")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("estilo nvim en kitty: CODIGO (default, no extra IA)", True, "Estilo CODIGO" in prompt)
+ventana("thunderbird", "x")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+voz_ia_run("texto de prueba para el estilo", fake="Hola.")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("estilo mail: tono claro y cortés", True, "Estilo MAIL" in prompt and "cortés" in prompt)
+ventana("kitty", "fish")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+voz_ia_run("ls menos ele", fake="ls\n-la")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("estilo terminal: se conserva la línea de una sola línea", True, "Estilo TERMINAL" in prompt)
+ventana("firefox", "prueba")
+
+_export_json("snippets.json", [{"disparador": "mi firma", "texto": firma, "activo": True}])
+_export_json("estilos.json", None)
+t0 = _time.perf_counter()
+for _ in range(6):
+    voz_ia_run("texto corto de prueba", fake="Texto corto de prueba.")
+sin_snip = _time.perf_counter() - t0
+t0 = _time.perf_counter()
+for _ in range(6):
+    voz_ia_run("pegá mi firma")
+con_snip = _time.perf_counter() - t0
+prueba("tiempo voz-ia con snippets no sube notablemente", True,
+       con_snip < sin_snip + 0.8)
+prueba("tiempo voz-ia con snippet exacto < 0,5 s c/u", True, con_snip / 6 < 0.5)
+
+_export_json("snippets.json", None)
+_export_json("estilos.json", None)
+ventana("firefox", "prueba")
+
+prueba(".env de mentira intacto", "LEXA_ANTHROPIC_KEY=clave-de-mentira\n", open(ENVF).read())
+prueba("no se tocó la casa real", True, not ENVF.startswith(CASA_REAL + os.sep))
+red = open(NET, encoding="utf-8").read() if os.path.exists(NET) else ""
+prueba("curl/wget no se usaron", "", red)
+
+print("--- convivencia modo_audio (ia) ---")
+_app = os.path.join(AGENT_ROOT, "app")
+if os.path.isdir(os.path.join(_app, "flow_lexa")):
+    sys.path.insert(0, _app)
+    os.environ["FLOW_LEXA_TEST"] = "1"
+    os.environ["FLOW_LEXA_IDIOMA"] = "es"  # los avisos se comparan en español
+    os.environ["FLOW_LEXA_MODO_AUDIO"] = os.path.join(TMP, "lexa-modo-audio.json")
+    from flow_lexa import modo_audio as ma
+    ma.tomar(ma.MODO_DICTADO, pid=os.getpid())
+    ok_f12, av = ma.puede_tomar(ma.MODO_LEXA, pid=os.getpid())
+    prueba("ia: F12 no arranca si dictás", False, ok_f12)
+    prueba("ia: aviso de dictado", True, "dictando" in (av or "").lower())
+    prueba("ia: política esperar", "esperar", ma.POLITICA_F12_CON_DICTADO)
+else:
+    prueba("ia: modo_audio en monorepo", True, False)
+
+print(f"\nia {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

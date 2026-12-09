@@ -1,0 +1,608 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Carpeta de este script: sus módulos (voz_audio.py, voz_clave…) y voz-accion viven al lado.
+# Así también anda corrido desde el repo. El atajo de Hyprland puede no tener ~/.local/bin en el PATH.
+export VOZ_DIR="$(dirname "$(readlink -f "$0")")"
+export PATH="$VOZ_DIR:$HOME/.local/bin:$PATH"
+
+COMANDOS="$HOME/.config/voz/comandos.txt"
+LOG="$HOME/.config/voz/log.txt"
+# log.txt crece sin parar: pasados 5 MB queda uno solo, log.txt.1 (se pisa).
+if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+    mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+fi
+CORRECCIONES="$HOME/.config/voz/correcciones.txt"
+# Dir de ejecución: $XDG_RUNTIME_DIR; sin él, ~/.cache/voz/run (0700, nuestro y no symlink). Nunca /tmp suelto.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    RUN_BASE="$XDG_RUNTIME_DIR"
+else
+    RUN_BASE="$HOME/.cache/voz/run"
+    mkdir -p -m 700 "$RUN_BASE" 2>/dev/null || true
+    chmod 700 "$RUN_BASE" 2>/dev/null || true
+fi
+VOZ_RUN="$RUN_BASE/voz"
+mkdir -p "$VOZ_RUN"
+chmod 700 "$VOZ_RUN" 2>/dev/null || true
+PIDFILE="$VOZ_RUN/voz.pid"
+RAWFILE="$VOZ_RUN/voz.raw"
+CHUNK_BOOST="$VOZ_RUN/voz-chunk-boost.wav"
+FULL_BOOST="$VOZ_RUN/voz-full-boost.wav"
+RECORD_LOG="$VOZ_RUN/voz-record.log"
+# Recorta, normaliza (pico -1 dBFS, +1 s de silencio al principio) y mide silencio, sin ffmpeg.
+AUDIO="$VOZ_DIR/voz_audio.py"
+
+RATE=16000
+BYTES_PER_SAMPLE=2
+BYTES_PER_SEC=$((RATE * BYTES_PER_SAMPLE))
+TAIL_SECONDS=5
+MAX_SECONDS=45
+POLL_SECONDS=0.2
+DEBUG_LOG="$VOZ_RUN/voz-debug.log"
+SILENCE_SECONDS=2.5
+# Calibrado: fondo ~70-90, ruidos sueltos 200-400, voz 1700-3600
+SILENCE_RMS=300
+# La transcripción del pedazo final (buscar "Lexa") solo se hace en las pausas: silencio de PAUSA_SECONDS después de voz.
+PAUSA_SECONDS=0.4
+# Orden corta de medios (hasta 7 palabras que ya son un comando voz-media, audio de hasta CORTO_MAX_AUDIO s): corta
+# con CORTO_SECONDS de silencio en vez de SILENCE_SECONDS y ejecuta directo. Todo lo demás sigue con SILENCE_SECONDS.
+CORTO_SECONDS=1.5
+CORTO_MAX_AUDIO=5
+# Gracia al arrancar: hasta la primera palabra, el silencio corta recién a los GRACIA_SECONDS (no a SILENCE_SECONDS).
+GRACIA_SECONDS=4
+
+CONFIG="${VOZ_CONFIG:-$HOME/.config/voz/config.txt}"
+# Modo clase (bandera, la pone/saca voz-modo-clase): Lexa no habla ni hace beep. Los avisos visuales siguen (tarjeta).
+MODO_CLASE="${VOZ_MODO_CLASE:-$HOME/.cache/voz/modo-clase}"
+
+# Aviso en tarjeta de vidrio; si no hay voz-tarjeta, el notify-send de siempre.
+# VOZ_TARJETA (si está y es ejecutable) gana a PATH: las pruebas clavan el stub aunque este script se ponga al frente.
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+aviso() {
+    local texto="$1" segs="${2:-4}" id="${3:-lexa}" t
+    t=$(_tarjeta)
+    if [ -n "$t" ]; then
+        if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos "$segs" --id "$id" >/dev/null 2>&1 || true
+        else
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos "$segs" --id "$id" >/dev/null 2>&1 &
+        fi
+    else
+        notify-send "Voz" "$texto" 2>/dev/null || true
+    fi
+}
+
+beep() {
+    [ -f "$MODO_CLASE" ] && return 0
+    paplay /usr/share/sounds/freedesktop/stereo/message.oga 2>/dev/null \
+        || canberra-gtk-play -i message 2>/dev/null \
+        || true
+}
+
+HABLAR_PID="$HOME/.cache/voz/hablar.pid"
+# Lexa habla en segundo plano (no demora las apps). VOZ_HABLA=0 en config.txt la apaga; VOZ_HABLA_PRUEBA=1 solo imprime.
+hablar() {
+    [ -n "$1" ] || return 0
+    [ -f "$MODO_CLASE" ] && return 0
+    if [ "${VOZ_HABLA_PRUEBA:-0}" = 1 ]; then
+        echo "[hablaría] $1"
+        return 0
+    fi
+    grep -qE '^[[:space:]]*VOZ_HABLA[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$CONFIG" 2>/dev/null && return 0
+    ( voz-indicador esc-on; voz-hablar "$1"; voz-indicador esc-off ) >/dev/null 2>&1 &
+    disown
+}
+
+# "Listo, abrí X": solo con VOZ_CONFIRMA=1 en config.txt (por defecto 0). Errores y búsquedas hablan igual.
+confirmar() {
+    grep -qE '^[[:space:]]*VOZ_CONFIRMA[[:space:]]*=[[:space:]]*1[[:space:]]*$' "$CONFIG" 2>/dev/null || return 0
+    # Con una lectura andando (voz-leer) no se confirma: la confirmación cortaría la lectura.
+    case "${RESULT:-}" in *$'\tvoz-leer '*) return 0 ;; esac
+    [ -f "$HABLAR_PID" ] && kill -0 "$(cat "$HABLAR_PID" 2>/dev/null)" 2>/dev/null && return 0
+    hablar "$1"
+}
+
+# "No entendí." / "No te escuché.": solo con VOZ_ERRORES=1 en config.txt (por defecto 0: queda solo el cartel).
+decir_error() {
+    grep -qE '^[[:space:]]*VOZ_ERRORES[[:space:]]*=[[:space:]]*1[[:space:]]*$' "$CONFIG" 2>/dev/null || return 0
+    hablar "$1"
+}
+
+# F12 graba con el dictado (hypr-dicta): mismo audio y misma transcripción que Copilot, con la píldora.
+#   voz --f12          atajo F12: cierra el modo charla, o arranca/corta esa grabación ("voz-indicador orden").
+#   voz --texto FRASE  voz-ia manda acá lo dictado con F12: se interpreta y ejecuta sin grabar ni esperar silencio.
+# Sin argumentos, Lexa graba y escucha sola como siempre.
+MODO=""
+case "${1:-}" in
+    --texto) MODO=texto; TEXTO_RAW="${2:-}"; ORIGEN="dictado" ;;
+    --f12) MODO=f12 ;;
+esac
+# Con el modo charla abierto, lo dictado es su próximo turno: se lo deja y no se interpreta como orden suelta.
+CHARLA_TURNO="$VOZ_RUN/charla.turno"
+if [ "$MODO" = texto ]; then
+    _charla=$(cat "${VOZ_CHARLA_LOCK:-$HOME/.cache/voz/modo-charla.lock}" 2>/dev/null || true)
+    if [ -n "$_charla" ] && grep -qa voz-modo-charla "/proc/$_charla/cmdline" 2>/dev/null; then
+        printf '%s\n' "$TEXTO_RAW" > "$CHARLA_TURNO.tmp" && mv "$CHARLA_TURNO.tmp" "$CHARLA_TURNO"
+        exit 0
+    fi
+fi
+# F12 y "Lexa, ...": Lexa contesta solo por escrito. Solo habla en modo charla (voz-hablar lo pasa a texto).
+export VOZ_SIN_VOZ=1
+GRABANDO_DICTADO=$(tr -d '[:space:]' 2>/dev/null < "$HOME/.config/hyprwhspr/recording_status" || true)
+# F12 gana a la reescucha automática (J16): descarta esa grabación y no duplica la escucha.
+REESCUCHANDO="$VOZ_RUN/reescuchando"
+if [ -f "$REESCUCHANDO" ] && [ "$MODO" != texto ]; then
+    _re=$(cat "$REESCUCHANDO" 2>/dev/null || true)
+    [ -n "$_re" ] && [ "$_re" != "$$" ] && kill "$_re" 2>/dev/null || true
+    voz-indicador descartar >/dev/null 2>&1 || true
+    if [ -f "$PIDFILE" ]; then
+        _old=$(cat "$PIDFILE" 2>/dev/null || true)
+        if [ -n "$_old" ] && [ "$_old" != "$$" ] && grep -qa pw-record "/proc/$_old/cmdline" 2>/dev/null; then
+            kill "$_old" 2>/dev/null || true
+        fi
+        rm -f "$PIDFILE"
+    fi
+    rm -f "$REESCUCHANDO" "$VOZ_RUN/dictado.orden"
+    GRABANDO_DICTADO=false
+fi
+if [ "$MODO" = f12 ] && [ -f "$VOZ_RUN/dictado.orden" ] && [ "$GRABANDO_DICTADO" = true ]; then
+    exec voz-indicador orden    # segundo toque de F12: corta y manda la orden
+fi
+if [ "$MODO" != texto ]; then    # hasta "fin de la grabación propia"
+
+# --- 0) F12 corta la voz de Lexa y espera (máx. 1 s) a que se calle: que no se grabe a sí misma ---
+voz-hablar --parar >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f "$HABLAR_PID" ] || break
+    sleep 0.1
+done
+
+# --- 0b) Modo charla abierto (voz-modo-charla): F12 lo cierra y no graba una orden ---
+CHARLA_LOCK="${VOZ_CHARLA_LOCK:-$HOME/.cache/voz/modo-charla.lock}"
+CHARLA_PID=$(cat "$CHARLA_LOCK" 2>/dev/null || true)
+if [ -n "$CHARLA_PID" ] && grep -qa voz-modo-charla "/proc/$CHARLA_PID/cmdline" 2>/dev/null; then
+    kill -TERM "$CHARLA_PID" 2>/dev/null || true
+    exit 0
+fi
+
+# --- 1) ¿Ya hay una grabación en curso? ---
+if [ -f "$PIDFILE" ]; then
+    OLD_PID=$(cat "$PIDFILE" 2>/dev/null || true)
+    if [ -n "$OLD_PID" ] && grep -qa pw-record "/proc/$OLD_PID/cmdline" 2>/dev/null && kill -0 "$OLD_PID" 2>/dev/null; then
+        exit 0
+    fi
+fi
+
+# --- 1b) Audio: micrófono en mute = cartel + voz y no se graba; salida en mute = solo el cartel "Parlante en mute" ---
+voz-chequeo-audio || exit 0
+
+# --- 1c) Si Copilot/hyprwhspr está grabando, esperar (máx. 3 s); si sigue, avisar y no grabar ---
+# Política: F12 no corta el dictado (docs/convivencia.md). Espera y, si sigue, avisa.
+_REC_STATUS="${VOZ_RECORDING_STATUS:-$HOME/.config/hyprwhspr/recording_status}"
+_fin=$((SECONDS + 3))
+while [ "$SECONDS" -lt "$_fin" ]; do
+    [ "$(tr -d '[:space:]' 2>/dev/null < "$_REC_STATUS" || true)" != true ] && break
+    sleep 0.5
+done
+if [ "$(tr -d '[:space:]' 2>/dev/null < "$_REC_STATUS" || true)" = true ]; then
+    aviso "Estoy dictando: esperá a que termine Copilot y después reintentá." 8
+    exit 0
+fi
+# Estado compartido: ¿puede Lexa tomar el mic?
+if [ -x "$VOZ_DIR/voz_modo_audio.py" ]; then
+    _modo_aviso=$(mktemp "$RUN_BASE/lexa-modo-aviso.XXXXXX")
+    if ! "$VOZ_DIR/voz_modo_audio.py" puede lexa >"$_modo_aviso" 2>/dev/null; then
+        _av=$(cat "$_modo_aviso" 2>/dev/null || true)
+        rm -f "$_modo_aviso"
+        [ -n "$_av" ] && aviso "$_av" 8
+        exit 0
+    fi
+    rm -f "$_modo_aviso"
+fi
+if [ "$MODO" = f12 ]; then
+    # F12 graba con hyprwhspr (paquete del AUR, su instalador oficial o su CLI). Sin él, avisar en vez de quedar mudo.
+    if [ -z "${VOZ_HYPRWHSPR_RECORD:-}" ] && [ ! -x /usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh ] \
+       && [ ! -x "${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/launcher" ] && ! command -v hyprwhspr >/dev/null 2>&1; then
+        if command -v pacman >/dev/null 2>&1; then _hw="paru -S hyprwhspr"; else _hw="curl -fsSL https://hyprwhspr.com/install.sh | bash"; fi
+        # notificación del sistema (no la tarjeta: los avisos "Lexa" van al panel Charla) para que se vea en cualquier escritorio
+        notify-send -a Lexa -i flow-lexa "Lexa: falta el dictado" "Para hablarle a Lexa instalá hyprwhspr. En una terminal: $_hw  y después: hyprwhspr setup" 2>/dev/null \
+            || aviso "Para hablarle a Lexa falta el dictado (hyprwhspr). En una terminal: $_hw  y después: hyprwhspr setup" 15
+        exit 0
+    fi
+    aviso "Te escucho… hablá y tocá F12 para terminar." 30
+    exec voz-indicador orden
+fi
+
+# --- 2) Empezar grabación en background (mic por defecto, raw s16le 16kHz mono) ---
+beep
+rm -f "$RAWFILE"
+pw-record --rate "$RATE" --channels 1 --format s16 --raw "$RAWFILE" >"$RECORD_LOG" 2>&1 &
+RECORD_PID=$!
+echo "$RECORD_PID" > "$PIDFILE"
+# Marca Lexa escuchando (y tramo en llamada si hay una)
+_lexa_soltar_modo() {
+    [ -x "$VOZ_DIR/voz_modo_audio.py" ] && "$VOZ_DIR/voz_modo_audio.py" soltar lexa >/dev/null 2>&1 || true
+}
+if [ -x "$VOZ_DIR/voz_modo_audio.py" ]; then
+    "$VOZ_DIR/voz_modo_audio.py" tomar lexa escuchando >/dev/null 2>&1 || true
+    "$VOZ_DIR/voz_modo_audio.py" marcar-lexa >/dev/null 2>&1 || true
+    trap '_lexa_soltar_modo' EXIT
+fi
+
+# --- 3) Monitoreo: cada 0,2 s medir el silencio; en cada pausa, revisar si el audio termina con la palabra clave ---
+START=$SECONDS
+FOUND=0
+# 1 = el último pedazo transcripto era todo el audio (hasta TAIL_SECONDS): no hace falta transcribir de nuevo.
+REUSAR_CHUNK=0
+CHUNK_TEXT=""
+# PAUSA_VISTA=1: la pausa actual ya se transcribió. APTA=1: lo dicho hasta la pausa es una orden corta completa.
+PAUSA_VISTA=0
+APTA=0
+# Corte rápido: frase y comando de medios ya resueltos en el chequeo de la pausa (se ejecutan sin re-interpretar).
+RAPIDO_FRASE=""
+RAPIDO_CMD=""
+RAPIDO=0
+# 1 = volver a medir enseguida, sin esperar POLL_SECONDS (recién se transcribió: ya pasó tiempo de sobra).
+SIN_ESPERA=0
+
+while true; do
+    [ "$SIN_ESPERA" = 1 ] || sleep "$POLL_SECONDS"
+    SIN_ESPERA=0
+
+    if ! kill -0 "$RECORD_PID" 2>/dev/null; then
+        break
+    fi
+
+    if [ $((SECONDS - START)) -ge "$MAX_SECONDS" ]; then
+        break
+    fi
+
+    SIZE=$(stat -c%s "$RAWFILE" 2>/dev/null || echo 0)
+    if [ "$SIZE" -lt "$BYTES_PER_SEC" ]; then
+        continue
+    fi
+
+    POLL=$(python3 "$AUDIO" poll "$RAWFILE" "$SILENCE_SECONDS" "$SILENCE_RMS" "$TAIL_SECONDS" "$CHUNK_BOOST" "$DEBUG_LOG" "$PAUSA_SECONDS" "$CORTO_SECONDS" "$GRACIA_SECONDS") || continue
+    if [ "$POLL" = "SILENCIO" ]; then
+        FOUND=1
+        # La pausa de antes ya se transcribió y era todo el audio: se reusa ese texto. Transcribir de nuevo una frase
+        # corta con 2,5 s de silencio atrás a veces da basura ("Modo charla." → "Молодча.").
+        if [ "$PAUSA_VISTA" = 1 ] && [ "${CHUNK_COMPLETO:-0}" = 1 ]; then
+            case "$CHUNK_TEXT" in ""|[Ee]rror:*) ;; *) REUSAR_CHUNK=1 ;; esac
+        fi
+        break
+    fi
+    read -r _ POLL_COMPLETO POLL_PAUSA POLL_CORTO POLL_DUR <<< "$POLL"
+    if [ "$POLL_PAUSA" != 1 ]; then
+        # Sigue hablando (o todavía no empezó): lo transcripto en la pausa anterior ya no vale.
+        PAUSA_VISTA=0
+        APTA=0
+        continue
+    fi
+    if [ "$PAUSA_VISTA" = 1 ]; then
+        # Misma pausa, ya transcripta: si era una orden corta completa y el silencio llegó a CORTO_SECONDS, cortar.
+        if [ "$APTA" = 1 ] && [ "$POLL_CORTO" = 1 ]; then
+            echo "[corto] corte con ${CORTO_SECONDS}s de silencio, audio=${POLL_DUR}s texto='$CHUNK_TEXT'" >> "$DEBUG_LOG"
+            FOUND=1
+            REUSAR_CHUNK=$CHUNK_COMPLETO
+            RAPIDO=1
+            break
+        fi
+        continue
+    fi
+    PAUSA_VISTA=1
+    CHUNK_COMPLETO=$POLL_COMPLETO
+    CHUNK_TEXT=$(hyprwhspr transcribe "$CHUNK_BOOST" 2>&1 | grep -v "Configuration loaded" || true)
+
+    ENDS=$(python3 - "$CHUNK_TEXT" "$DEBUG_LOG" "$COMANDOS" "$CORRECCIONES" "$POLL_DUR" "$CORTO_MAX_AUDIO" <<'EOF'
+import sys, os, re, unicodedata
+sys.path.insert(0, os.environ["VOZ_DIR"])
+from voz_clave import quitar_palabra_clave, normalizar, orden_corta_comando, es_error_dictado
+
+texto_raw, debug_log, comandos, correcciones = sys.argv[1:5]
+texto = normalizar(texto_raw)
+resto, palabra = quitar_palabra_clave(texto)
+corta = None
+if not palabra and float(sys.argv[5]) <= float(sys.argv[6]) and not es_error_dictado(texto_raw):
+    try:
+        corta = orden_corta_comando(texto_raw, comandos, correcciones)
+    except Exception:
+        corta = None
+
+with open(debug_log, "a") as f:
+    f.write(f"[chunk] texto={texto_raw!r} normalizado={texto!r} palabra={palabra} corta={bool(corta)}\n")
+
+# Con orden corta: CORTA<TAB>frase<TAB>comando (el comando sale de comandos.txt, nunca de lo dictado).
+# "Lexa" sola (sin nada antes) no corta: es el principio de la frase, no el final.
+print("YES" if palabra and resto.strip() else "CORTA\t" + "\t".join(corta) if corta else "NO")
+EOF
+)
+    IFS=$'\t' read -r ENDS RAPIDO_FRASE RAPIDO_CMD <<< "$ENDS"
+
+    if [ "$ENDS" = "YES" ]; then
+        FOUND=1
+        REUSAR_CHUNK=$CHUNK_COMPLETO
+        break
+    fi
+    # El pedazo tiene que ser todo el audio: así la orden corta es la frase entera, no su final.
+    if [ "$ENDS" = "CORTA" ] && [ "$CHUNK_COMPLETO" = 1 ]; then
+        APTA=1
+        SIN_ESPERA=1
+    else
+        APTA=0
+    fi
+done
+
+# --- 4) Detener grabación ---
+kill "$RECORD_PID" 2>/dev/null || true
+wait "$RECORD_PID" 2>/dev/null || true
+rm -f "$PIDFILE"
+
+# --- 4b) Corte rápido: orden corta de medios ya resuelta. Se ejecuta directo, sin transcribir ni interpretar de
+# nuevo; el beep y la copia del audio van en segundo plano para no demorarla. ---
+if [ "$RAPIDO" = 1 ]; then
+    case "$RAPIDO_CMD" in
+        "voz-media "*)
+            beep &
+            mkdir -p -m 700 "$HOME/.cache/voz"; chmod 700 "$HOME/.cache/voz" 2>/dev/null || true
+            (umask 077; python3 "$AUDIO" full "$RAWFILE" "$HOME/.cache/voz/ultimo.wav"; chmod 600 "$HOME/.cache/voz/ultimo.wav" 2>/dev/null) &
+            echo "Transcrito: $CHUNK_TEXT"
+            echo "Ejecutando: $RAPIDO_CMD"
+            eval "$RAPIDO_CMD"
+            echo "[rapido] texto_crudo='$CHUNK_TEXT' frase='$RAPIDO_FRASE' comando='$RAPIDO_CMD'" >> "$DEBUG_LOG"
+            echo "$(date '+%F %T') | $CHUNK_TEXT | OK: $RAPIDO_FRASE" >> "$LOG"
+            aviso "Entendí: $RAPIDO_FRASE"
+            wait
+            exit 0 ;;
+    esac
+fi
+beep
+
+# --- 5) Transcribir TODO el audio, sacar la palabra clave del final, matchear ---
+mkdir -p -m 700 "$HOME/.cache/voz"; chmod 700 "$HOME/.cache/voz" 2>/dev/null || true
+if [ "$REUSAR_CHUNK" = 1 ] && [ -n "$CHUNK_TEXT" ]; then
+    (umask 077; python3 "$AUDIO" full "$RAWFILE" "$HOME/.cache/voz/ultimo.wav")
+    TEXTO_RAW=$CHUNK_TEXT
+    ORIGEN="chunk-reusado"
+else
+    (umask 077; python3 "$AUDIO" full "$RAWFILE" "$HOME/.cache/voz/ultimo.wav" "$FULL_BOOST")
+    TEXTO_RAW=$(hyprwhspr transcribe "$FULL_BOOST" 2>&1 | grep -v "Configuration loaded" || true)
+    ORIGEN="full"
+fi
+chmod 600 "$HOME/.cache/voz/ultimo.wav" 2>/dev/null || true
+
+fi    # fin de la grabación propia (con --texto la frase ya llegó escrita)
+
+# Parakeet elige un idioma por frase y a veces sale en otro alfabeto (ruso, griego...) o inventa palabras con las
+# frases cortas en español ("Is acá"). Segundo intento, UNA sola vez por orden: el mismo audio con Whisper local forzado
+# en español (voz-whisper, ~3 s, sin internet) y de nuevo por el camino normal (correcciones → match local → IA).
+ULTIMO="$HOME/.cache/voz/ultimo.wav"
+WHISPER_USADO=0
+# Con --texto no hay audio propio: ultimo.wav es de otra orden.
+[ "${MODO:-}" = texto ] && WHISPER_USADO=1
+no_latino() {
+    python3 -c 'import sys, unicodedata
+sys.exit(0 if any(c.isalpha() and "LATIN" not in unicodedata.name(c, "") for c in sys.argv[1]) else 1)' "$1"
+}
+# reintentar_whisper MOTIVO: 0 = TEXTO_RAW quedó con lo que entendió Whisper; 1 = ya se usó o no sirvió.
+reintentar_whisper() {
+    [ "$WHISPER_USADO" = 0 ] || return 1
+    WHISPER_USADO=1
+    local nuevo
+    nuevo=$(timeout 30 voz-whisper "$ULTIMO" 2>>"$DEBUG_LOG") || nuevo=""
+    echo "[whisper-es] motivo=$1 antes='$TEXTO_RAW' devolvio='$nuevo'" >> "$DEBUG_LOG"
+    echo "$(date '+%F %T') | $TEXTO_RAW | WHISPER-ES ($1): $nuevo" >> "$LOG"
+    [ -n "$nuevo" ] || return 1
+    no_latino "$nuevo" && return 1
+    TEXTO_RAW=$nuevo
+    ORIGEN="$ORIGEN-whisper"
+    return 0
+}
+# interpretar: TEXTO_RAW → RESULT y STATUS (MATCH, MATCH-IA, MATCH-APR o NOMATCH).
+interpretar() {
+    RESULT=$(python3 - "$COMANDOS" "$TEXTO_RAW" "$CORRECCIONES" "$DEBUG_LOG" <<'EOF'
+import sys, os
+sys.path.insert(0, os.environ["VOZ_DIR"])
+import voz_clave
+
+antes, despues, status, resueltos, texto = voz_clave.procesar(sys.argv[2], sys.argv[1], sys.argv[3], usar_ia=True)
+with open(sys.argv[4], "a") as f:
+    f.write(f"[corr] antes={antes!r} despues={despues!r} fuente={voz_clave.ultima_fuente} ia={voz_clave.ultimo_ia}\n")
+if os.environ.get("VOZ_SOLO_ORDEN") == "1" and status == "MATCH":
+    # Burbuja (voz-escucha), igual que el modo charla: lo peligroso nunca, y un match local flojo no es una orden.
+    if any(voz_clave._RE_PELIGROSO.search(c) for _, c in resueltos):
+        print("BLOQUEADO")
+        sys.exit()
+    if voz_clave.ultima_fuente == "local" and voz_clave.cobertura(texto, resueltos) <= 0.5:
+        status = "NOMATCH"
+if status == "MATCH":
+    if os.environ.get("VOZ_CONTEXTO_GUARDAR", "1") == "1":
+        voz_clave.recordar_orden(texto, resueltos)  # contexto para la próxima orden ("poné otro", "subilo más")
+    if voz_clave.ultima_fuente in ("ia", "aprendida"):
+        # Par frase transcripta → comando para voz-aprender (~/.cache/voz/aprender.log, solo local).
+        voz_clave.registrar_par(texto, resueltos, sys.argv[1])
+    if voz_clave.ultima_fuente == "ia":
+        # Lo que resolvió IA queda en aprendidas.txt (se borra con voz-olvidar); mails y documentos no.
+        voz_clave.aprender(texto, resueltos, sys.argv[1])
+    # Primera línea: estado<TAB>lo que Lexa dice al terminar ("" si solo hay búsquedas: voz-buscar lee el resultado).
+    print({"ia": "MATCH-IA", "aprendida": "MATCH-APR"}.get(voz_clave.ultima_fuente, "MATCH")
+          + "\t" + voz_clave.frase_hablada(resueltos))
+    for frase, comando in resueltos:
+        print(f"{frase}\t{comando}")
+else:
+    print("NOMATCH")
+    print(texto)
+EOF
+)
+    STATUS=$(echo "$RESULT" | sed -n 1p | cut -f1)
+}
+# resolver: deja STATUS (y RESULT si hubo match). NOLATINO y VACIO = no se llegó a interpretar.
+resolver() {
+    if no_latino "$TEXTO_RAW"; then
+        echo "[no-latino] texto_crudo='$TEXTO_RAW' -> whisper" >> "$DEBUG_LOG"
+        if ! reintentar_whisper no-latino; then
+            STATUS=NOLATINO
+            return 0
+        fi
+    fi
+    echo "Transcrito: $TEXTO_RAW"
+    RAW_SIZE=$(stat -c%s "$RAWFILE" 2>/dev/null || echo 0)
+    echo "[$ORIGEN] audio_raw=$(awk "BEGIN{printf \"%.1f\", $RAW_SIZE/$BYTES_PER_SEC}")s texto_crudo='$TEXTO_RAW'" >> "$DEBUG_LOG"
+    if [ -z "$TEXTO_RAW" ] || echo "$TEXTO_RAW" | grep -qi "no text"; then
+        STATUS=VACIO
+        return 0
+    fi
+    # "Gracias", "chau": se contesta sin IA ni segundo intento.
+    CORTESIA=$(python3 "$VOZ_DIR/voz_entender.py" local "$TEXTO_RAW" 2>/dev/null)
+    if [ -n "$CORTESIA" ]; then
+        STATUS=CORTESIA
+        return 0
+    fi
+    interpretar
+    # Un saludo o una charla ("hola, cómo andás") no es una orden mal oída: se clasifica ANTES y no se gasta el segundo
+    # intento con Whisper (~3 s) ni una segunda pasada de IA. Ante la duda la clase es "orden" y todo sigue como siempre.
+    CLASE_PREVIA="" CLASE_TEXTO=""
+    if [ "$STATUS" = "NOMATCH" ] && [ "${VOZ_SOLO_ORDEN:-}" != 1 ]; then
+        CLASE_PREVIA=$(timeout 4 python3 "$VOZ_DIR/voz_entender.py" ia "$TEXTO_RAW" 2>/dev/null)
+        CLASE_TEXTO=$TEXTO_RAW
+        echo "[clase-previa] '$TEXTO_RAW' -> ${CLASE_PREVIA%%$'\t'*}" >> "$DEBUG_LOG"
+    fi
+    case "${CLASE_PREVIA%%$'\t'*}" in
+        cortesia|charla) return 0 ;;
+    esac
+    if [ "$STATUS" = "NOMATCH" ] && reintentar_whisper nomatch; then
+        echo "Transcrito (Whisper): $TEXTO_RAW"
+        interpretar
+    fi
+    return 0
+}
+# --- fin de las funciones del segundo intento (voz-test corta acá) ---
+
+resolver
+
+responder_cortesia() {
+    aviso "$CORTESIA"
+    echo "$(date '+%F %T') | $TEXTO_RAW | CORTESIA" >> "$LOG"
+}
+
+case "$STATUS" in
+    CORTESIA)
+        responder_cortesia
+        exit 0 ;;
+    BLOQUEADO)
+        aviso "Eso no lo hago (comando bloqueado)"
+        echo "$(date '+%F %T') | $TEXTO_RAW | BLOQUEADO-BURBUJA" >> "$LOG"
+        exit 0 ;;
+    NOLATINO)
+        echo "No entendí (otro alfabeto)"
+        aviso "No entendí (salió en otro alfabeto). Repetilo." 8
+        echo "$(date '+%F %T') | $TEXTO_RAW | NOLATINO" >> "$LOG"
+        decir_error "No entendí."
+        exit 0 ;;
+esac
+if [ "$STATUS" = "VACIO" ]; then
+    echo "No escuché nada"
+    aviso "No escuché nada"
+    echo "$(date '+%F %T') | (vacio) | NOESCUCHE" >> "$LOG"
+    decir_error "No te escuché."
+    exit 0
+fi
+
+# La IA mandó a buscar en internet: si lo que se oyó no tiene sentido, se muestra en vez de buscar cualquier cosa.
+if [ "$STATUS" = "MATCH-IA" ] && [ -z "$(echo "$RESULT" | sed -n '2,$p' | cut -f2 | grep -v '^voz-buscar ')" ] \
+    && [ "$(timeout 4 python3 "$VOZ_DIR/voz_entender.py" clara "$TEXTO_RAW" 2>/dev/null)" = no ]; then
+    aviso "Oí: \"$TEXTO_RAW\". ¿Me lo repetís?" 8
+    echo "$(date '+%F %T') | $TEXTO_RAW | NOMATCH" >> "$LOG"
+    exit 0
+fi
+
+if [ "$STATUS" = "MATCH" ] || [ "$STATUS" = "MATCH-IA" ] || [ "$STATUS" = "MATCH-APR" ]; then
+    FRASES=$(echo "$RESULT" | sed -n '2,$p' | cut -f1 | paste -sd '|' | sed 's/|/ · /g')
+    if [ "$STATUS" = "MATCH-IA" ]; then
+        aviso "Entendí (IA): $FRASES"
+        echo "$(date '+%F %T') | $TEXTO_RAW | OK-IA: $FRASES" >> "$LOG"
+    elif [ "$STATUS" = "MATCH-APR" ]; then
+        aviso "Entendí (aprendida): $FRASES"
+        echo "$(date '+%F %T') | $TEXTO_RAW | OK-APR: $FRASES" >> "$LOG"
+    else
+        aviso "Entendí: $FRASES"
+        echo "$(date '+%F %T') | $TEXTO_RAW | OK: $FRASES" >> "$LOG"
+    fi
+    # 2+ ventanas: workspace vacío (6-7) y URLs del mismo navegador/perfil como pestañas de una ventana.
+    PLAN=$(python3 - "$DEBUG_LOG" "$(echo "$RESULT" | sed -n '2,$p' | cut -f2)" <<'EOF'
+import sys, os, json, subprocess
+sys.path.insert(0, os.environ["VOZ_DIR"])
+from voz_clave import planificar
+
+comandos = [l for l in sys.argv[2].splitlines() if l.strip()]
+try:
+    ws_json = json.loads(subprocess.run(["hyprctl", "workspaces", "-j"], capture_output=True, text=True, timeout=2).stdout)
+except Exception:
+    ws_json = []
+abierto = subprocess.run(["pgrep", "-x", "librewolf"], capture_output=True).returncode == 0
+plan, ws, aviso = planificar(comandos, ws_json, abierto)
+with open(sys.argv[1], "a") as f:
+    f.write(f"[plan] ws={ws} aviso={aviso!r} plan={plan!r}\n")
+print(f"{ws or ''}\t{aviso or ''}")
+print("\n".join(plan))
+EOF
+)
+    if [ -z "$(echo "$PLAN" | sed -n '2,$p')" ]; then
+        # Si falló el plan, como antes: cada comando tal cual.
+        PLAN=$(printf '\t\n%s' "$(echo "$RESULT" | sed -n '2,$p' | cut -f2)")
+    fi
+    PLAN_WS=$(echo "$PLAN" | sed -n 1p | cut -f1)
+    PLAN_AVISO=$(echo "$PLAN" | sed -n 1p | cut -f2)
+    [ -n "$PLAN_AVISO" ] && aviso "$PLAN_AVISO" 6
+    [ -n "$PLAN_WS" ] && echo "$(date '+%F %T') | workspace $PLAN_WS" >> "$LOG"
+    # Te lleva a lo que abrió: si le pedís algo a Lexa es porque lo querés ahora.
+    FOTO_VENTANAS="$VOZ_RUN/ventanas.$$"
+    voz-ir-a foto "$FOTO_VENTANAS" 2>/dev/null
+    PRIMERO=1
+    while IFS= read -r COMANDO; do
+        [ -n "$COMANDO" ] || continue
+        [ "$PRIMERO" = 1 ] || sleep 1
+        PRIMERO=0
+        echo "Ejecutando: $COMANDO"
+        # Fuera de Hyprland, hyprctl no existe: se avisa en vez de fallar callado.
+        case "$COMANDO" in hyprctl*|"setsid -f hyprctl"*)
+            if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || ! command -v hyprctl >/dev/null 2>&1; then
+                aviso "Eso (workspaces y ventanas) solo funciona en Hyprland" 5
+                continue
+            fi ;;
+        esac
+        eval "$COMANDO"
+    done < <(echo "$PLAN" | sed -n '2,$p')
+    setsid -f voz-ir-a seguir "$FOTO_VENTANAS" "$(echo "$PLAN" | sed -n '2,$p')" >/dev/null 2>&1
+    confirmar "$(echo "$RESULT" | sed -n 1p | cut -s -f2-)"
+else
+    # La burbuja oye ruido: ahí no se gasta IA en clasificar.
+    CLASE=""
+    if [ "${VOZ_SOLO_ORDEN:-}" != 1 ]; then
+        if [ -n "$CLASE_PREVIA" ] && [ "$CLASE_TEXTO" = "$TEXTO_RAW" ]; then
+            CLASE=$CLASE_PREVIA                 # ya se clasificó este mismo texto: no se vuelve a llamar a la IA
+        else
+            CLASE=$(timeout 4 python3 "$VOZ_DIR/voz_entender.py" ia "$TEXTO_RAW" 2>/dev/null)
+        fi
+    fi
+    case "${CLASE%%$'\t'*}" in
+        cortesia)
+            CORTESIA="${CLASE#*$'\t'}"
+            responder_cortesia ;;
+        charla)
+            aviso "Eso no es una orden. Para charlar, usá el botón Charla de Lexa." 8
+            echo "$(date '+%F %T') | $TEXTO_RAW | SIN-ORDEN" >> "$LOG" ;;
+        *)
+            aviso "No entendí: $TEXTO_RAW" 8
+            echo "No entendí"
+            echo "$(date '+%F %T') | $TEXTO_RAW | NOMATCH" >> "$LOG"
+            decir_error "No entendí." ;;
+    esac
+fi

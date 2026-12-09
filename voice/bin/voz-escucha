@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Oído de la burbuja: mientras voz-esfera o voz-isla está abierta escucha y obedece "Lexa, <orden>". Lo lanza y lo corta la burbuja.
+
+1. Detección de voz por energía: el silencio no gasta nada.
+2. Vosk (local, sin internet) mira cómo arranca cada frase. Lo que no empieza con algo parecido a "Lexa" se tira y
+   nunca sale de la compu.
+3. El audio que pasó va a `hyprwhspr transcribe` (Groq) y Lexa tiene que estar en la primera palabra también ahí.
+4. El resto va a `voz --texto` con VOZ_SOLO_ORDEN=1: no abre charla y lo peligroso se bloquea.
+
+Se pausa y suelta el micrófono mientras graba el dictado o F12, hay modo charla o Lexa habla. Se reanuda solo.
+SIGUSR1 (voz-cancelar-lexa: Esc o Copilot) descarta lo que estaba oyendo o ejecutando y sigue escuchando.
+Pruebas: VOZ_ESCUCHA_MIC, VOZ_ESCUCHA_TRANSCRIBIR y VOZ_ESCUCHA_EJECUTAR reemplazan micrófono, Groq y voz.
+  voz-escucha --filtro TEXTO   imprime la orden que quedaría (nada si no empieza con Lexa)
+"""
+import array
+import fcntl
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+import voz_path  # noqa: F401,E402  (voz_aviso y voz_dictado viven en ~/.local/bin)
+# Abierta con un atajo de Hyprland, ~/.local/bin no está en el PATH y moriría al buscar voz-indicador.
+os.environ["PATH"] = f"{BIN}:{os.path.expanduser('~/.local/bin')}:{os.environ.get('PATH', '')}"
+VENV = os.path.expanduser("~/.local/share/lexa-escucha/venv/bin/python")
+MODELO = os.path.expanduser("~/.local/share/lexa-escucha/modelo")
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "voz")
+PIDFILE = os.path.join(RUN, "escucha.pid")
+ESTADO = os.path.join(RUN, "esfera.estado")
+DEBUG = os.path.join(RUN, "voz-debug.log")
+STATUS = os.environ.get("VOZ_RECORDING_STATUS") or os.path.expanduser("~/.config/hyprwhspr/recording_status")
+NIVEL = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "hyprwhspr", "audio_level")
+CHARLA = os.path.expanduser("~/.cache/voz/modo-charla.lock")
+HABLAR = os.path.expanduser("~/.cache/voz/hablar.pid")
+
+RATE = 16000
+CUADRO = 3200           # 0,1 s (s16 mono)
+PRE_ROLL = 5            # cuadros guardados antes de que arranque la voz
+FIN_FRASE = 7           # 0,7 s de silencio cierra la frase
+MAX_FRASE = 150         # 15 s
+ESPERA_ORDEN = 40       # dijo solo "Lexa": 4 s para que siga
+RMS_MIN = 120.0
+
+# Vosk no tiene "lexa" en su vocabulario y con la gramática de abajo la oye como una de estas. Probado con 18 frases y
+# 22 de control (voz de Piper): pasan 18 y 2 de control ("lesa..."); esas las frena la segunda revisión, en el texto de Groq.
+_VOSK_LEXA = {"alexa", "exacto", "lexus", "laxa", "lesa"}
+# Las palabras comunes compiten con "alexa": sin ellas Vosk fuerza casi cualquier frase a sonar como la palabra.
+GRAMATICA = json.dumps(["alexa", "lexus", "laxa", "[unk]"] + """la le el los las lo de que y en a se no me te mi tu un una
+    con por para es esta este esa ese esas esos hoy ya si muy como cuando donde pero yo vos ella ahora
+    bueno dale che hola sube baja abre cierra pone subir bajar abrir cerrar poner exacto examen explica
+    excelente lejos lentes leche leer lesa letra sexta seis mesa alex casa escuela""".split())
+# Primera palabra aceptada en el texto de Groq. Sin "elsa", "lectura", "lesson" y parecidas, que son palabras reales.
+_GROQ_LEXA = {
+    "lexa", "lecsa", "leksa", "lekza", "lexxa", "lexsa", "lexah", "leixa", "lexha", "lecsha", "lexe", "lexi", "lexie",
+    "alexa", "alecsa", "aleksa", "alexsa", "aleixa", "elexa", "rexa", "exa",
+}
+_TIPO_PAUSA = re.compile(r"^[\W_]+|[\W_]+$")
+
+
+def _plano(palabra):
+    p = unicodedata.normalize("NFD", palabra.lower())
+    return _TIPO_PAUSA.sub("", "".join(c for c in p if unicodedata.category(c) != "Mn"))
+
+
+def vosk_parece_lexa(texto):
+    palabras = texto.lower().split()
+    if palabras[:1] == ["la"]:      # "la exacto"
+        palabras = palabras[1:]
+    # Primera, segunda ("che Lexa", "hola Lexa") o última palabra ("decímelo ahora, Lexa").
+    return bool(palabras) and (palabras[0] in _VOSK_LEXA or palabras[-1] in _VOSK_LEXA
+                               or (len(palabras) > 1 and palabras[1] in _VOSK_LEXA))
+
+
+# Cómo oye Groq "Lexa" de verdad (registro del 31/10): Lixa, Plexa...
+_LEXA_OIDA = set(_GROQ_LEXA) | {"lixa", "plexa", "lexia", "lexi", "lexus"}
+
+
+def orden_local(frase):
+    """¿La frase es una orden que el match local reconoce? Sin IA."""
+    try:
+        import voz_charla_clasificar as clase
+        tipo, datos = clase.clasificar(frase)
+        f = datos if tipo == "ORDEN" else datos[0] if tipo == "MEZCLA" else None
+        return bool(f) and clase.resolver(f, ia=False)[0] == "MATCH"
+    except Exception:
+        return False
+
+
+def filtro_orden(texto):
+    """Lo que hay después de "Lexa" si es la primera palabra; si no, None. "" = dijo solo Lexa."""
+    palabras = texto.split()
+    while palabras and palabras[0].lower().strip(",.¡!¿? ") in ("che", "hola", "ey", "eh", "oye", "oi", "hey", "ok", "okay", "dale"):
+        palabras = palabras[1:]
+    for n in (1, 2):
+        if len(palabras) >= n and "".join(_plano(w) for w in palabras[:n]) in _LEXA_OIDA:
+            return " ".join(palabras[n:]).strip(" ,.;:-")
+    if len(palabras) >= 2 and _plano(palabras[-1]) in _LEXA_OIDA:  # "decímelo ahora, Lexa"
+        return " ".join(palabras[:-1]).strip(" ,.;:-")
+    return None
+
+
+def rms(cuadro):
+    a = array.array("h", cuadro[: len(cuadro) // 2 * 2])
+    return math.sqrt(sum(x * x for x in a) / len(a)) if a else 0.0
+
+
+def log(msg):
+    try:
+        with open(DEBUG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} [escucha] {msg}\n")
+    except OSError:
+        pass
+
+
+def vivo(pid_path):
+    try:
+        with open(pid_path, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def grabando():
+    """Dictado o F12. recording_status puede quedar trabado en true: además pide actividad reciente."""
+    try:
+        with open(STATUS, encoding="utf-8") as f:
+            if f.read().strip() != "true":
+                return False
+        ahora = time.time()
+        if ahora - os.path.getmtime(STATUS) < 5:
+            return True
+        return ahora - os.path.getmtime(NIVEL) < 3
+    except OSError:
+        return False
+
+
+def motivo_pausa():
+    if grabando():
+        return "dictado"
+    pid = vivo(CHARLA)
+    if pid:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"voz-modo-charla" in f.read():
+                    return "charla"
+        except OSError:
+            pass
+    if vivo(HABLAR):
+        return "hablando"
+    if os.path.exists(os.path.join(RUN, "reescuchando")):
+        return "reescucha"
+    return None
+
+
+def poner_estado(estado):
+    try:
+        tmp = ESTADO + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(estado + "\n")
+        os.replace(tmp, ESTADO)
+    except OSError:
+        pass
+
+
+class Oido:
+    def __init__(self, modelo):
+        import vosk
+        self.vosk = vosk
+        self.modelo = modelo
+        self.mic = None
+        self.hijo = None
+        self.cancelado = False
+        self.saliendo = False
+        self.padre = PADRE or os.getppid()
+        self.limpiar()
+
+    def limpiar(self):
+        self.pre = []
+        self.frase = []
+        self.en_voz = False
+        self.quietos = 0
+        self.armado = 0           # cuadros que quedan esperando la orden tras un "Lexa" solo
+        self.acumulado = []
+        self.rec = None
+
+    # --- señales ---
+    def al_cancelar(self, *_):
+        self.cancelado = True
+        self.matar_hijo()
+
+    def al_salir(self, *_):
+        self.saliendo = True
+        self.matar_hijo()
+
+    def matar_hijo(self):
+        if self.hijo and self.hijo.poll() is None:
+            try:
+                os.killpg(self.hijo.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    # --- micrófono ---
+    def abrir_mic(self):
+        cmd = shlex.split(os.environ.get("VOZ_ESCUCHA_MIC") or
+                          f"parec --format=s16le --rate={RATE} --channels=1 --latency-msec=100")
+        self.mic = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def cerrar_mic(self):
+        if self.mic:
+            self.mic.terminate()
+            try:
+                self.mic.wait(1)
+            except subprocess.TimeoutExpired:
+                self.mic.kill()
+            self.mic.stdout.close()
+            self.mic = None
+        self.piso = None
+
+    # --- un paso externo que Esc o Copilot pueden cortar ---
+    def correr(self, cmd, **env):
+        self.hijo = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+                                     env={**os.environ, **env})
+        salida, _ = self.hijo.communicate()
+        self.hijo = None
+        return salida
+
+    def transcribir(self, audio):
+        fijo = os.environ.get("VOZ_ESCUCHA_TRANSCRIBIR")
+        if fijo:
+            return self.correr(shlex.split(fijo))
+        with tempfile.TemporaryDirectory(dir=RUN, prefix="escucha-") as d:
+            raw, wav, boost = (os.path.join(d, n) for n in ("a.raw", "a.wav", "b.wav"))
+            with open(raw, "wb") as f:
+                f.write(audio)
+            self.correr(["/usr/bin/python3", os.path.join(BIN, "voz_audio.py"), "full", raw, wav, boost])
+            if self.cancelado or self.saliendo:
+                return ""
+            otro = {}
+            hilo = threading.Thread(target=self.segunda_lectura, args=(boost, otro), daemon=True)
+            hilo.start()
+            salida = self.correr(["hyprwhspr", "transcribe", boost])
+            hilo.join(0.35)
+            self.alterno = otro.get("t", "")
+        return "\n".join(l for l in salida.splitlines() if "Configuration loaded" not in l).strip()
+
+    @staticmethod
+    def segunda_lectura(wav, otro):
+        """El mismo audio con el otro modelo de Groq: el primero se equivoca bastante con frases cortas."""
+        try:
+            import voz_dictado
+            import voz_oir
+            otro["t"] = voz_dictado.sin_alucinaciones(voz_oir.groq(wav, "whisper-large-v3"))
+        except Exception as e:
+            log(f"segunda lectura falló: {e}")
+
+    def no_entendi(self, texto):
+        """Oyó "Lexa" pero no sacó una orden: lo dice en la isla en vez de callarse. Nunca más de una vez cada 20 s."""
+        if not (texto or "").strip():
+            return          # no se oyó nada (ruido que disparó la escucha): no avisar, el usuario no estaba hablando
+        ahora = time.monotonic()
+        if ahora - getattr(self, "ult_no_entendi", -99.0) < 20:
+            return
+        self.ult_no_entendi = ahora
+        try:
+            import voz_aviso
+            error = texto.lower().startswith(("error", "traceback"))
+            voz_aviso.aviso("Lexa", "No pude conectarme, probá de nuevo" if error else "No te entendí, repetilo", 3, id="no-entendi")
+        except Exception as e:
+            log(f"no pude avisar: {e}")
+
+    def obedecer(self, frases):
+        """El micrófono queda cerrado mientras se transcribe y ejecuta: no se oye a misma."""
+        self.cerrar_mic()
+        poner_estado("pensando")
+        self.alterno = ""
+        texto = self.transcribir(b"".join(frases))
+        orden = filtro_orden(texto) if not self.cancelado else None
+        if self.alterno and not self.cancelado:
+            otra = filtro_orden(self.alterno)
+            log(f"segunda lectura={self.alterno!r} orden={otra!r}")
+            if otra and (not orden or (orden_local(otra) and not orden_local(orden))):
+                orden = otra
+        log(f"groq={'(cancelado)' if self.cancelado else texto!r} orden={orden!r}")
+        if orden is None and not self.cancelado and not self.saliendo:
+            self.no_entendi(texto)
+        if orden and not self.cancelado and not self.saliendo:
+            fijo = os.environ.get("VOZ_ESCUCHA_EJECUTAR")
+            if fijo:
+                salida = self.correr([*shlex.split(fijo), orden], VOZ_SOLO_ORDEN="1")
+                print(salida, end="", flush=True)
+            else:
+                # Burbuja prendida = modo charla: esta frase abre la conversación y sigue sin repetir "Lexa"
+                # hasta unos segundos de silencio. Sin pipes: lo que abra una orden no tiene que frenar esto.
+                self.hijo = subprocess.Popen(["voz-modo-charla-vivo", orden], stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             start_new_session=True)
+                self.hijo.wait()
+                self.hijo = None
+        poner_estado("reposo")
+
+    # --- frases ---
+    def cerrar_frase(self):
+        """Decide con lo que oyó Vosk. Solo acá puede salir audio de la compu."""
+        texto = json.loads(self.rec.FinalResult()).get("text", "") if self.rec else ""
+        frase = self.frase
+        self.rec = None
+        self.frase = []
+        self.en_voz = False
+        self.quietos = 0
+        if self.acumulado:           # segunda parte de "Lexa ... subí el volumen"
+            self.acumulado.append(b"".join(frase))
+            lista, self.acumulado, self.armado = self.acumulado, [], 0
+            self.obedecer(lista)
+            return
+        if not vosk_parece_lexa(texto):
+            log(f"descartada, empieza: {' '.join(texto.split()[:2])!r}")
+            return
+        log(f"vosk={' '.join(texto.split()[:3])!r}")
+        if len(texto.split()) <= 2 and len(frase) < 22:   # solo la palabra: espera la orden
+            self.acumulado = [b"".join(frase)]
+            self.armado = ESPERA_ORDEN
+            poner_estado("escuchando")
+            return
+        self.obedecer([b"".join(frase)])
+
+    def cuadro(self, c):
+        nivel = rms(c)
+        if self.piso is None:
+            self.piso = nivel
+        hay_voz = nivel > max(self.piso * 2.5, RMS_MIN)
+        if not hay_voz and not self.en_voz:
+            self.piso = min(self.piso * 0.98 + nivel * 0.02, 3000.0) if nivel > self.piso else nivel
+        if not self.en_voz:
+            self.pre = (self.pre + [c])[-PRE_ROLL:]
+            if self.armado:
+                self.armado -= 1
+                if not self.armado:
+                    self.limpiar()
+                    poner_estado("reposo")
+                    return
+            if not hay_voz:
+                return
+            self.en_voz = True
+            self.quietos = 0
+            self.rec = self.vosk.KaldiRecognizer(self.modelo, RATE, GRAMATICA)
+            self.frase = list(self.pre)
+            self.rec.AcceptWaveform(b"".join(self.pre))
+            self.pre = []
+            return
+        self.frase.append(c)
+        self.rec.AcceptWaveform(c)
+        self.quietos = 0 if hay_voz else self.quietos + 1
+        if self.quietos >= FIN_FRASE or len(self.frase) >= MAX_FRASE:
+            largo = len(self.frase) >= MAX_FRASE
+            self.cerrar_frase()
+            if largo:
+                self.piso = max(self.piso or 0, RMS_MIN)
+
+    # --- bucle ---
+    def correr_bucle(self):
+        signal.signal(signal.SIGUSR1, self.al_cancelar)
+        signal.signal(signal.SIGTERM, self.al_salir)
+        signal.signal(signal.SIGINT, self.al_salir)
+        una_vez = bool(os.environ.get("VOZ_ESCUCHA_MIC"))
+        self.piso = None
+        pausa = None
+        while not self.saliendo:
+            if os.getppid() != self.padre:
+                log("se cerró la burbuja")
+                break
+            if self.cancelado:
+                self.cancelado = False
+                self.limpiar()
+                poner_estado("reposo")
+            ahora = motivo_pausa()
+            if ahora:
+                if ahora != pausa:
+                    log(f"pausa: {ahora}")
+                    self.cerrar_mic()
+                    self.limpiar()
+                    poner_estado("reposo")
+                pausa = ahora
+                time.sleep(0.1)
+                continue
+            if pausa:
+                log("sigue escuchando")
+                pausa = None
+            if not self.mic:
+                self.abrir_mic()
+            c = self.mic.stdout.read(CUADRO)
+            if not c:
+                if self.saliendo:
+                    break
+                if una_vez:
+                    if self.en_voz:
+                        self.cerrar_frase()
+                    break
+                self.cerrar_mic()     # el micrófono se fue: reintenta sin girar a lo loco
+                time.sleep(1)
+                continue
+            self.cuadro(c)
+        self.cerrar_mic()
+
+
+PADRE = None
+
+
+def atarse_a_la_burbuja():
+    """Sin burbuja no hay micrófono: se muere con ella aunque ella se cuelgue o la maten. False si ya no está."""
+    global PADRE
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG: lo avisa el kernel, sigue valiendo tras execv
+    except (OSError, AttributeError):
+        pass
+    burbuja = os.environ.get("VOZ_ESFERA_PID", "")
+    PADRE = int(burbuja) if burbuja.isdigit() else os.getppid()
+    if os.getppid() != PADRE:
+        log("la burbuja ya se cerró: no arranco")
+        return False
+    return True
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--filtro":
+        orden = filtro_orden(sys.argv[2])
+        print("" if orden is None else orden)
+        return 0
+    if len(sys.argv) >= 3 and sys.argv[1] == "--vosk":
+        print("si" if vosk_parece_lexa(sys.argv[2]) else "no")
+        return 0
+    if not atarse_a_la_burbuja():
+        return 0
+    try:
+        import vosk
+    except ImportError:
+        if os.path.exists(VENV) and os.path.realpath(sys.prefix) != os.path.dirname(os.path.dirname(VENV)):
+            os.execv(VENV, [VENV, os.path.realpath(__file__), *sys.argv[1:]])
+        log("falta vosk: la burbuja no escucha")
+        return 0
+    if not os.path.isdir(MODELO):
+        log("falta el modelo de vosk: la burbuja no escucha")
+        return 0
+    vosk.SetLogLevel(-1)
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    # Uno solo, siempre. El candado lo suelta el sistema aunque el dueño muera de golpe; si reabrís enseguida,
+    # el anterior puede estar terminando: se le da un momento antes de rendirse.
+    candado = open(os.path.join(RUN, "escucha.lock"), "w")
+    for _ in range(30):
+        try:
+            fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        log("ya hay otro escuchando: este no arranca")
+        return 0
+    prueba = bool(os.environ.get("VOZ_ESCUCHA_MIC"))
+    if not prueba:
+        # Esc tiene que andar todo el tiempo que la burbuja escucha: voz-indicador no lo saca mientras exista el pid.
+        subprocess.run(["voz-indicador", "esc-off"], capture_output=True)
+    with open(PIDFILE, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}\n")
+    if not prueba:
+        subprocess.run(["voz-indicador", "esc-on"], capture_output=True)
+    log("escuchando")
+    try:
+        Oido(vosk.Model(MODELO)).correr_bucle()
+    except Exception:
+        import traceback
+        log("error: " + traceback.format_exc().replace("\n", " | "))
+    finally:
+        try:
+            if vivo(PIDFILE) == os.getpid():
+                os.unlink(PIDFILE)
+        except OSError:
+            pass
+        if not prueba:
+            subprocess.run(["voz-indicador", "esc-off"], capture_output=True)
+            poner_estado("reposo")
+        log("dejó de escuchar")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

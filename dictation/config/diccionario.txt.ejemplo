@@ -1,0 +1,10 @@
+# Diccionario personal: mal escuchado=correcto
+# Comentarios con #. Varias formas a la izquierda: mal1|mal2=correcto
+# Lo usan: la limpieza del dictado (voz-ia), las correcciones de Lexa y voz-aprender.
+# Agregá acá términos propios de tu trabajo o proyectos (no subas datos sensibles al repo).
+
+clod|claud|clode|klod=Claude
+hyper whisper=hyprwhspr
+hyperland|hiperland=Hyprland
+shmail|sh mail=gmail
+proto mail|proton meil=proton mail

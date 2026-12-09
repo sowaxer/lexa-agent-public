@@ -1,0 +1,33 @@
+# Precios por proveedor: viven en service/lexa_bot/precios.json (no duplicar acá).
+# Presupuesto mensual: LEXA_BOT_BUDGET_USD en ~/.config/voz/.env (default 60).
+# IA: elegís el proveedor (LEXA_IA_PROVEEDOR + LEXA_IA_KEY en ~/.config/voz/.env).
+# Sugerido: Google Gemini (nivel gratis, https://aistudio.google.com/apikey); también Claude, OpenAI, OpenRouter u Ollama.
+
+# Indicador del dictado (notificación Grabando… / Procesando…): 1 = prendido, 0 = apagado (queda solo la barrita de hyprwhspr)
+DICTADO_INDICADOR=0
+
+# Idioma del dictado (voz-ia, sin llamada extra): auto = el que se habló; es = español; en = inglés
+# Con auto conviene no poner "language" en ~/.config/hyprwhspr/config.json (que Groq detecte solo).
+DICTADO_IDIOMA=auto
+
+# Corregir por voz lo último pegado (misma ventana, menos de 2 min). off = se pega como texto normal.
+# Frases en ~/.config/voz/edicion.txt
+DICTADO_EDICION=on
+
+# Tecla Copilot: si la mantenés apretada al menos estos milisegundos, al soltarla corta y pega. Un toque corto sigue
+# siendo tocar para empezar / tocar para parar. 0 = solo toque.
+DICTADO_MANTENER_MS=600
+# Tope de una grabación (corta sola y pega). Independiente de silence_timeout de hyprwhspr (que va en 0). 0 = sin tope.
+DICTADO_MAX_SEGUNDOS=300
+# Esc cancela (no pega) mientras graba o transcribe. 0 = apagado. El bindn es transitorio: voz-indicador lo pone y lo saca.
+DICTADO_ESC=1
+# Doble toque de Copilot = manos libres (no hay que sostener; otro toque pega). El toque simple no cambia. 0 = apagado.
+DICTADO_MANOS_LIBRES=1
+# Ventana del doble toque, en milisegundos. 0 = apagado (igual que DICTADO_MANOS_LIBRES=0).
+DICTADO_DOBLE_MS=400
+# Dictados de hasta N palabras (sin "perdón", "o sea"…) se limpian en local, sin IA: más rápido. 0 = siempre IA (Haiku).
+DICTADO_IA_DESDE=10
+# F12 (orden para Lexa): corta solo con este silencio después de hablar. 0 = solo tocando / soltando la tecla.
+DICTADO_ORDEN_SILENCIO_MS=1500
+# Copia del audio de cada dictado en RAM (últimas 3, 30 min) para "voz-recuperar". 0 = no guardar.
+DICTADO_RESPALDO=1

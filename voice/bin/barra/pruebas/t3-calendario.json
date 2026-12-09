@@ -1,0 +1,104 @@
+{
+ "reglas": [
+  {
+   "nombre": "calendario: bajo el panel (500,650) no es vidrio",
+   "xy": [
+    500,
+    650
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "calendario: título del menú",
+   "caja": [
+    99,
+    99,
+    319,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "calendario: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    46,
+    361
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "calendario: filete cóncavo, (a-6, 82) vidrio (barra 14 px más baja)",
+   "xy": [
+    70,
+    68
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "calendario: filete cóncavo, (a-6, 100) no vidrio",
+   "xy": [
+    70,
+    100
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "calendario: hoy (5) círculo claro de 45",
+   "caja": [
+    261,
+    238,
+    315,
+    283
+   ],
+   "brillo_min": 40,
+   "cuenta_min": 500
+  },
+  {
+   "nombre": "calendario: borde izq. del círculo de hoy es rojo (estilo Calendario de Apple)",
+   "xy": [
+    270,
+    244
+   ],
+   "rgb": [
+    255,
+    69,
+    58
+   ],
+   "tol": 12
+  },
+  {
+   "nombre": "calendario: los días 3 y 4 NO tienen círculo",
+   "xy": [
+    252,
+    258
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  }
+ ]
+}

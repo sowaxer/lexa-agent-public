@@ -1,0 +1,113 @@
+{
+ "reglas": [
+  {
+   "nombre": "audio: dentro del panel, abajo (1372,524) es vidrio",
+   "xy": [
+    1372,
+    524
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "audio: bajo el panel (1604,649) no es vidrio",
+   "xy": [
+    1604,
+    512
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "audio: título del menú",
+   "caja": [
+    1387,
+    99,
+    1607,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "audio: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    1334,
+    361
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "audio: fila 1 con texto",
+   "caja": [
+    1447,
+    213,
+    1717,
+    269
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "audio: fila 2 con texto",
+   "caja": [
+    1447,
+    272,
+    1717,
+    328
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "audio: fila 3 con texto",
+   "caja": [
+    1447,
+    331,
+    1717,
+    387
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "audio: deslizador de volumen relleno al 30 % (glassy, blanco .38)",
+   "xy": [
+    1494,
+    170
+   ],
+   "rgb": [
+    126,
+    126,
+    127
+   ],
+   "tol": 12
+  },
+  {
+   "nombre": "audio: deslizador de volumen vacío al 90 % (no CLARO)",
+   "xy": [
+    1709,
+    184
+   ],
+   "no_rgb": [
+    79,
+    79,
+    81
+   ],
+   "tol": 20
+  }
+ ]
+}

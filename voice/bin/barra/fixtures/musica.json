@@ -1,0 +1,33 @@
+{
+ "presente": true,
+ "estado": "Playing",
+ "sonando": true,
+ "titulo": "Nuvole bianche",
+ "artista": "Ludovico Einaudi",
+ "art": "",
+ "tapa": "",
+ "dur": 357.0,
+ "pos": 84.0,
+ "t0": null,
+ "vol": 70,
+ "cola": [
+  {
+   "titulo": "Una mattina",
+   "artista": "Ludovico Einaudi",
+   "dur": 195
+  },
+  {
+   "titulo": "Experience",
+   "artista": "Ludovico Einaudi",
+   "dur": 315
+  },
+  {
+   "titulo": "Comptine d'un autre été",
+   "artista": "Yann Tiersen",
+   "dur": 142
+  }
+ ],
+ "_aviso": "",
+ "fuente": "Spotify",
+ "player": "spotify"
+}

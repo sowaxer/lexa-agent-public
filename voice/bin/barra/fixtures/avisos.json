@@ -1,0 +1,20 @@
+{
+  "ahora": 1793876040,
+  "avisos": {
+    "corto": [{"id": 7, "app": "prueba", "icono": "", "titulo": "Listo", "cuerpo": "Agendé la revisión", "acciones": [], "urgencia": 1, "tipo": "corto", "dur": 4.5, "restante": 4.5}],
+    "largo": [{"id": 8, "app": "Lexa", "icono": "", "titulo": "Resumen de la mañana", "cuerpo": "Tenés tres mails que importan, el parcial de Cálculo es el martes 10 y la reunión del grupo de estudio empieza en 36 minutos en la sala 4 del edificio nuevo.", "acciones": [], "urgencia": 1, "tipo": "largo", "dur": 8.0, "restante": 5.2}],
+    "botones": [{"id": 9, "app": "Calendario", "icono": "", "titulo": "Grupo de estudio en 10 minutos", "cuerpo": "Sala 4 · edificio nuevo", "acciones": [["entrar", "Entrar"], ["posponer", "Posponer"], ["default", "Abrir"]], "urgencia": 1, "tipo": "botones", "dur": 8.0, "restante": 8.0}],
+    "pila": [
+      {"id": 12, "app": "Correo", "icono": "", "titulo": "Nuevo mail de Sofía", "cuerpo": "¿Llegás a la reunión de las 11?", "acciones": [], "urgencia": 1, "tipo": "corto", "dur": 4.5, "restante": 3.0},
+      {"id": 11, "app": "Lexa", "icono": "", "titulo": "Batería al 20%", "cuerpo": "", "acciones": [], "urgencia": 1, "tipo": "corto", "dur": 4.5, "restante": 2.0},
+      {"id": 10, "app": "Spotify", "icono": "", "titulo": "Playlist actualizada", "cuerpo": "", "acciones": [], "urgencia": 1, "tipo": "corto", "dur": 4.5, "restante": 1.0}
+    ]
+  },
+  "historial": [
+    {"id": 1, "app": "Correo", "icono": "", "titulo": "Mail de Profe Ana", "cuerpo": "Corrección del parcial 1 disponible", "ts": 1793700000, "leido": true, "acciones": []},
+    {"id": 2, "app": "Calendario", "icono": "", "titulo": "Taller de Cálculo", "cuerpo": "Empieza en 10 minutos", "ts": 1793800000, "leido": true, "acciones": []},
+    {"id": 3, "app": "Lexa", "icono": "", "titulo": "Listo", "cuerpo": "Agendé la revisión", "ts": 1793870000, "leido": false, "acciones": []},
+    {"id": 4, "app": "Sistema", "icono": "", "titulo": "Batería al 20%", "cuerpo": "Conectá el cargador", "ts": 1793873000, "leido": false, "acciones": []},
+    {"id": 5, "app": "Correo", "icono": "", "titulo": "Nuevo mail de Sofía", "cuerpo": "¿Llegás a la reunión de las 11?", "ts": 1793875000, "leido": false, "acciones": []}
+  ]
+}

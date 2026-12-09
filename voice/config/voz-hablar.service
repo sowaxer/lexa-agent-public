@@ -1,0 +1,16 @@
+[Unit]
+Description=Lexa: voces de Piper precargadas (voz-hablar --servidor)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/voz-hablar --servidor
+# Voces fijas en RAM: "es" = solo Daniela (~250 MB); Jenny se carga al usarla (+0,5 s) y se suelta.
+# "es,en" = Daniela + Jenny fijas (~410-430 MB).
+Environment=VOZ_HABLAR_VOCES=es
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

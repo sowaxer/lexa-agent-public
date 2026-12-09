@@ -1,0 +1,43 @@
+{
+ "reglas": [
+  {
+   "nombre": "5.8 s después: (960,110) != vidrio (panel cerrado)",
+   "xy": [
+    960,
+    110
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "(700,110) tampoco",
+   "xy": [
+    700,
+    110
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "la barra sigue: (30,56) vidrio (barra 14 px más baja)",
+   "xy": [
+    30,
+    56
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  }
+ ]
+}

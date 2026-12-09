@@ -1,0 +1,133 @@
+name: Publish packages
+
+# Builds lexa.deb / lexa.rpm and the pacman package, builds the signed apt, rpm and pacman repositories and
+# publishes them on the gh-pages branch. Runs only in the public repo (sowaxer/lexa-agent-public). Needs the
+# LEXA_GPG_PRIVADA secret (ASCII-armored private key without passphrase, matching packaging/lexa-firma.asc).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    if: github.repository == 'sowaxer/lexa-agent-public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      HUELLA: 62B776C648B78D4FD892C2A25B6505C18F40D566
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev rpm createrepo-c gnupg apt-utils
+
+      - name: Import the signing key
+        env:
+          CLAVE: ${{ secrets.LEXA_GPG_PRIVADA }}
+        run: |
+          test -n "$CLAVE" || { echo "Missing secret LEXA_GPG_PRIVADA"; exit 1; }
+          printf '%s\n' "$CLAVE" | gpg --batch --import
+          gpg --list-secret-keys --with-colons | grep -q "$HUELLA"
+          echo "%_gpg_name $HUELLA" >> ~/.rpmmacros
+
+      - name: Build the packages
+        run: |
+          packaging/armar.sh salida
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          cp "salida/lexa_${VERSION}_all.deb" salida/lexa.deb
+          cp "salida/lexa-${VERSION}-1.noarch.rpm" salida/lexa.rpm
+
+      - name: Fetch what is already published (keeps previous versions)
+        run: |
+          mkdir sitio
+          rc=0
+          git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git fetch --depth=1 origin gh-pages
+            git --work-tree=sitio checkout FETCH_HEAD -- . 
+            git reset -q
+          elif [ "$rc" -eq 2 ]; then
+            echo "gh-pages does not exist yet: creating it from scratch"
+          else
+            echo "::error::git ls-remote failed (code $rc): not publishing, to avoid overwriting gh-pages with an empty site"
+            exit 1
+          fi
+          mkdir -p sitio/apt sitio/rpm
+
+      - name: Signed apt and rpm repositories
+        run: |
+          packaging/armar-repo.sh "$PWD/sitio" "salida/lexa_${VERSION}_all.deb" "salida/lexa-${VERSION}-1.noarch.rpm"
+          cp "salida/lexa-${VERSION}-1.noarch.rpm" salida/lexa.rpm
+          mkdir -p "$RUNNER_TEMP/rpmdb" && rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --import packaging/lexa-firma.asc
+          rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --checksig salida/lexa.rpm
+
+      - name: Signed pacman repository (Arch, Manjaro, EndeavourOS)
+        env:
+          CLAVE: ${{ secrets.LEXA_GPG_PRIVADA }}
+        run: |
+          chmod -R a+rwX "$PWD"
+          docker run --rm -e CLAVE -e HUELLA -e GNUPGHOME=/tmp/gnupg -v "$PWD:/w" -w /w archlinux:base bash -ec '
+            sed -i "/^\\[options\\]/a DisableSandbox" /etc/pacman.conf   # no landlock inside docker
+            pacman -Syu --noconfirm --needed base-devel gnupg git >/dev/null
+            mkdir -m 700 /tmp/gnupg
+            printf "%s\n" "$CLAVE" | gpg --batch --import
+            packaging/armar-pacman.sh /w/sitio
+          '
+          sudo chown -R "$USER" sitio
+          test -s sitio/pacman/lexa.db.sig
+
+      - name: Download page
+        run: |
+          cp packaging/lexa-firma.asc sitio/lexa-firma.asc
+          touch sitio/.nojekyll
+          cat > sitio/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Install Lexa Agent</title>
+          <style>body{font-family:sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;line-height:1.5;font-size:1.15rem}
+          a.b{display:block;margin:.8rem 0;padding:1rem;background:#2b6cb0;color:#fff;text-align:center;border-radius:.6rem;text-decoration:none;font-size:1.2rem}</style></head>
+          <body><h1>Install Lexa Agent</h1>
+          <p>Pick the button for your computer:</p>
+          <a class="b" href="https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.deb">Ubuntu, Linux Mint, Debian, Zorin, elementary (lexa.deb)</a>
+          <a class="b" href="https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.rpm">Fedora, openSUSE (lexa.rpm)</a>
+          <p>Arch, Manjaro, EndeavourOS: open a terminal and paste this command:</p>
+          <pre>curl -fsSL https://github.com/sowaxer/lexa-agent-public/releases/latest/download/instalar.sh | bash</pre>
+          <h2>What to do</h2>
+          <ol><li>Download the file.</li><li>Double-click it.</li><li>Click «Install» and enter your password.</li>
+          <li>Open «Lexa Agent» from the applications menu.</li></ol>
+          <p>New versions arrive on their own through your system updater.</p>
+          </body></html>
+          HTML
+
+      - name: Publish to gh-pages
+        run: |
+          cd sitio
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Lexa Agent ${VERSION} packages"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
+
+      - name: Release v${{ env.VERSION }} (latest) with fixed asset names
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTAS="Double-click lexa.deb (Ubuntu, Mint, Debian) or lexa.rpm (Fedora, openSUSE). Arch, Manjaro, EndeavourOS: curl -fsSL https://github.com/sowaxer/lexa-agent-public/releases/latest/download/instalar.sh | bash. What changed: see CHANGELOG.md."
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" salida/lexa.deb salida/lexa.rpm instalar.sh --clobber
+            gh release edit "v${VERSION}" --latest --title "Lexa Agent ${VERSION}" --notes "$NOTAS"
+          else
+            gh release create "v${VERSION}" salida/lexa.deb salida/lexa.rpm instalar.sh \
+              --title "Lexa Agent ${VERSION}" --notes "$NOTAS" \
+              --target "${{ github.sha }}" --latest
+          fi

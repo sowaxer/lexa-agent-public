@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+# Comandos encadenados (fase 11): una frase de F12 → hasta 8 pasos locales, 0 IA.
+# Cubre: "abrí chrome y andá al workspace 3", "abrí una terminal y pegá lo copiado",
+# tope de 8, y confirmación antes de pegar en una terminal (nunca se lee el portapapeles).
+# Sin micrófono, sin red, sin IA real.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("VOZ_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.isdir(os.path.join(REPO, "config")):
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    _alt = os.path.join(_root, "voice") if _root else ""
+    if _alt and os.path.isdir(os.path.join(_alt, "config")):
+        REPO = _alt
+    else:
+        raise SystemExit("Falta VOZ_REPO o LEXA_AGENT_ROOT apuntando al módulo voice")
+LOCAL = os.path.expanduser("~/.local/bin")
+def _comandos_todos():
+    """Ejemplo básico + extra (el extra primero: gana la primera coincidencia) en un temporal."""
+    import atexit, tempfile
+    cfg = os.path.join(REPO, "config")
+    partes = [os.path.join(cfg, "comandos-extra.txt.ejemplo"), os.path.join(cfg, "comandos.txt.ejemplo")]
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
+    for p in partes:
+        with open(p, encoding="utf-8") as f:
+            tmp.write(f.read().rstrip("\n") + "\n")
+    tmp.close()
+    atexit.register(lambda: os.path.exists(tmp.name) and os.remove(tmp.name))
+    return tmp.name
+
+
+COMANDOS = os.environ.get("VOZ_COMANDOS") or _comandos_todos()
+CORRECCIONES = os.environ.get("VOZ_CORRECCIONES") or os.path.expanduser("~/.config/voz/correcciones.txt")
+
+TMP = tempfile.mkdtemp(prefix="voz-test-encadenados.")
+CASA = os.path.join(TMP, "home")
+LOG = os.path.join(TMP, "manos.log")
+STUB = os.path.join(TMP, "stub")
+os.makedirs(os.path.join(CASA, ".config", "voz"))
+os.makedirs(STUB)
+
+ENV = {
+    **os.environ,
+    "HOME": CASA,
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "PYTHONPATH": BIN + os.pathsep + LOCAL + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_MANOS_PRUEBA": "1",
+    "VOZ_MANOS_LOG": LOG,
+    "VOZ_TARJETA_PRUEBA": "1",
+    "VOZ_HABLA_PRUEBA": "1",
+}
+for k in ("VOZ_IA", "VOZ_TARJETA_RESPUESTA", "VOZ_MANOS_EN_TERMINAL"):
+    ENV.pop(k, None)
+
+STUB_LOG = os.path.join(TMP, "stub.log")
+for p in ("wtype", "hyprctl", "notify-send", "voz-tarjeta", "voz-hablar", "wl-paste", "wl-copy"):
+    path = os.path.join(STUB, p)
+    with open(path, "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{STUB_LOG}"\nexit 0\n')
+    os.chmod(path, 0o755)
+
+sys.path.insert(0, LOCAL)
+sys.path.insert(0, BIN)
+import voz_clave as v  # noqa: E402
+
+ok = total = 0
+CHROME = 'setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}"'
+KITTY = "setsid -f voz-app terminal"  # "abrí una terminal" abre la terminal del sistema (voz-app), no una fija
+WS3 = "hyprctl dispatch 'hl.dsp.focus({ workspace = 3 })'"
+PEGAR = "voz-manos tecla pegar"
+LEER = "voz-leer copiado"
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def cmds(frase, usar_ia=False):
+    llamadas = []
+
+    def fake(fr, _c):
+        llamadas.append(fr)
+        return [("buscame " + fr, 'voz-buscar "inventado"')]
+
+    v.buscar_aprendida = lambda *a, **k: None
+    v.preguntar_ia = fake
+    v.preguntar_ia_fonetico = fake
+    _, _, status, res, texto = v.procesar(frase, COMANDOS, CORRECCIONES, usar_ia=usar_ia)
+    cub = v.cobertura(texto, res) if res else 0
+    joined = " ;; ".join(c for _, c in res) if status == "MATCH" else "NOMATCH"
+    return joined, len(llamadas), cub, len(res), texto
+
+
+def manos(*args, extra=None):
+    e = {**ENV, **(extra or {})}
+    try:
+        os.remove(LOG)
+    except OSError:
+        pass
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-manos"), *args],
+                       env=e, capture_output=True, text=True, timeout=8)
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        lineas = []
+    return r.returncode, r.stdout, lineas
+
+
+print("--- frases de ejemplo (local, 0 IA) ---")
+c, n, cub, k, _ = cmds("abrí chrome y andá al workspace 3, Lexa", usar_ia=True)
+prueba("chrome + workspace 3", f"{CHROME} ;; {WS3}", c)
+prueba("chrome + workspace 3: 0 IA", 0, n)
+prueba("chrome + workspace 3: 2 pasos", 2, k)
+prueba("chrome + workspace 3: cubre > 50%", True, cub > 0.5)
+
+c, n, cub, k, _ = cmds("abrí una terminal y pegá lo copiado, Lexa", usar_ia=True)
+prueba("terminal + pegar", f"{KITTY} ;; {PEGAR}", c)
+prueba("terminal + pegar: 0 IA", 0, n)
+prueba("terminal + pegar: no es leer", True, LEER not in c)
+prueba("terminal + pegar: cubre > 50%", True, cub > 0.5)
+
+print("--- variantes ---")
+c, n, *_ = cmds("andá al workspace 3")
+prueba("andá al workspace 3", WS3, c)
+c, *_ = cmds("anda al escritorio tres")
+prueba("anda al escritorio tres", "hyprctl dispatch 'hl.dsp.focus({ workspace = 3 })'", c)
+c, *_ = cmds("ir al workspace 3")
+prueba("ir al workspace 3", WS3, c)
+c, n, *_ = cmds("pegá lo copiado")
+prueba("pegá lo copiado = pegar", PEGAR, c)
+prueba("pegá lo copiado ≠ leer", True, c != LEER)
+c, *_ = cmds("leeme lo copiado lexa")
+prueba("leeme lo copiado sigue leyendo", LEER, c)
+c, *_ = cmds("abrí una terminal")
+prueba("abrí una terminal", KITTY, c)
+c, *_ = cmds("open chrome and go to workspace 3")
+prueba("inglés: chrome and go to workspace 3", f"{CHROME} ;; {WS3}", c)
+c, *_ = cmds("abrí chrome, andá al workspace 3")
+prueba("coma como conector", f"{CHROME} ;; {WS3}", c)
+c, *_ = cmds("abrí chrome y después andá al workspace 3")
+prueba("y después", f"{CHROME} ;; {WS3}", c)
+c, *_ = cmds("open chrome and then go to workspace 3")
+prueba("and then", f"{CHROME} ;; {WS3}", c)
+c, n, *_ = cmds("pegá lo copiado, Lexa", usar_ia=True)
+prueba("pegar solo: 0 IA", 0, n)
+
+print("--- tope 8 ---")
+ocho = "abrí youtube y abrí twitter y abrí instagram y abrí github y abrí discord y abrí cursor y abrí spotify y abrí chrome"
+c, n, cub, k, _ = cmds(ocho)
+prueba("8 pasos: cantidad", 8, k)
+prueba("8 pasos: cubre > 50%", True, cub > 0.5)
+prueba("8 pasos: arranca youtube", True, c.startswith("setsid -f xdg-open https://www.youtube.com"))
+prueba("8 pasos: termina chrome", True, c.endswith(CHROME))
+nueve = ocho + " y abrí netflix"
+c, _, _, k, _ = cmds(nueve)
+prueba("9 pasos: se corta en 8", 8, k)
+prueba("9 pasos: no entra netflix", True, "netflix" not in c)
+
+print("--- peligroso no se cuela ---")
+c, n, *_ = cmds("abrí chrome y borra todo", usar_ia=True)
+prueba("no ejecuta rm/kill", True, "rm " not in c and "kill" not in c and "shutdown" not in c)
+
+print("--- IA no recibe portapapeles ---")
+v.buscar_aprendida = lambda *a, **k: None
+visto = []
+
+
+def fake_guarda(fr, _c):
+    visto.append(fr)
+    return []
+
+
+v.preguntar_ia = fake_guarda
+v.preguntar_ia_fonetico = fake_guarda
+v.procesar("abrí una terminal y pegá lo copiado", COMANDOS, CORRECCIONES, usar_ia=True)
+prueba("encadenado corto: IA no se llama", [], visto)
+# Si igual se llamara, la frase es solo lo dictado (nunca el portapapeles).
+prueba("la frase dictada no trae clipboard", True, all("clipboard" not in x.lower() and "wl-paste" not in x for x in visto))
+
+print("--- planificar: pegar después de terminal ---")
+plan, _, _ = v.planificar([KITTY, PEGAR], [])
+prueba("plan: marca pegar en terminal", [KITTY,"VOZ_MANOS_EN_TERMINAL=1 voz-manos tecla pegar"], plan)
+plan, _, _ = v.planificar([PEGAR, KITTY], [])
+prueba("plan: pegar antes de abrir: no marca", [PEGAR, KITTY], plan)
+plan, _, _ = v.planificar([CHROME, PEGAR], [])
+prueba("plan: chrome + pegar: no marca (no es terminal)", [CHROME, PEGAR], plan)
+plan, _, _ = v.planificar([PEGAR], [])
+prueba("plan: pegar solo: no marca", [PEGAR], plan)
+_hs = os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+plan, ws_, av_ = v.planificar([CHROME, KITTY], [])
+prueba("plan sin Hyprland: 2 ventanas tal cual, sin hyprctl", (True, None), (all("hyprctl" not in c for c in plan) and len(plan) == 2, ws_))
+os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "x"
+plan, ws_, av_ = v.planificar([CHROME, KITTY], [])
+prueba("plan con Hyprland: sigue usando hyprctl dispatch", True, any("hyprctl dispatch" in c for c in plan))
+if _hs is None: os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE")
+else: os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = _hs
+prueba("abre_terminal: kitty sí", True, v.abre_terminal(KITTY))
+prueba("abre_terminal: pegar no", False, v.abre_terminal(PEGAR))
+
+print("--- confirmar pegar en terminal ---")
+cod, out, l = manos("tecla", "pegar", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "kitty", "title": "~"})})
+prueba("pegar en kitty sin sí: exit 1", 1, cod)
+prueba("pegar en kitty sin sí: pide cartel", True, any("confirmar" in x and "terminal" in x.lower() for x in l))
+prueba("pegar en kitty sin sí: no wtype", False, any(x.startswith("wtype") for x in l))
+prueba("pegar en kitty sin sí: avisa", True, "No pegué nada" in out or any("No pegué nada" in x for x in l))
+
+cod, out, l = manos("tecla", "pegar", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "kitty", "title": "~"}),
+    "VOZ_TARJETA_RESPUESTA": "si"})
+prueba("pegar en kitty con sí: exit 0", 0, cod)
+prueba("pegar en kitty con sí: wtype ctrl+v", True, any("wtype" in x and "ctrl" in x and "-k v" in x for x in l))
+
+cod, _, l = manos("tecla", "pegar", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Docs"})})
+prueba("pegar en docs: sin cartel", False, any("confirmar" in x for x in l))
+prueba("pegar en docs: wtype", True, any("wtype" in x and "-k v" in x for x in l))
+
+cod, _, l = manos("tecla", "pegar", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Docs"}),
+    "VOZ_MANOS_EN_TERMINAL": "1"})
+prueba("cadena abrió terminal: pide cartel aunque el foco no cambió", True,
+       any("confirmar" in x for x in l))
+prueba("cadena abrió terminal: sin sí no pega", False, any(x.startswith("wtype") for x in l))
+prueba("cadena abrió terminal: exit 1", 1, cod)
+
+cod, _, l = manos("tecla", "pegar", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Docs"}),
+    "VOZ_MANOS_EN_TERMINAL": "1",
+    "VOZ_TARJETA_RESPUESTA": "si"})
+prueba("cadena + sí: pega", True, any("wtype" in x and "-k v" in x for x in l))
+
+cod, _, l = manos("tecla", "enter", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "alacritty", "title": "~"})})
+prueba("enter en terminal: sigue bloqueado", 1, cod)
+prueba("enter en terminal: no wtype", False, any(x.startswith("wtype") for x in l))
+
+print("--- terminal derecha -> izquierda ---")
+c, n, *_ = cmds("agarrá lo de la terminal de la derecha y pegalo en la izquierda")
+prueba("frase der->izq", "voz-manos mover-terminal derecha izquierda", c)
+c, n, *_ = cmds("pasá lo de la terminal de la izquierda a la derecha")
+prueba("frase izq->der", "voz-manos mover-terminal izquierda derecha", c)
+c, n, *_ = cmds("agarrá lo de la terminal de la derecha y pegalo en la izquierda", usar_ia=True)
+prueba("der->izq: 0 IA", 0, n)
+
+
+def ventanas(*xs):
+    return json.dumps([{"class": cl, "address": f"0x{i}", "at": [x, 60], "workspace": {"id": 1}}
+                       for i, (cl, x) in enumerate(xs, 1)])
+
+
+DOS = ventanas(("Alacritty", 965), ("Alacritty", 10))
+cod, out, l = manos("mover-terminal", "derecha", "izquierda", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "x", "workspace": {"id": 1}}),
+    "VOZ_MANOS_CLIENTES": DOS, "VOZ_MANOS_SELECCION": "ls -la"})
+prueba("mover sin sí: exit 1", 1, cod)
+prueba("mover sin sí: pide cartel", True, any("confirmar" in x for x in l))
+prueba("mover sin sí: no wtype", False, any(x.startswith("wtype") for x in l))
+cod, out, l = manos("mover-terminal", "derecha", "izquierda", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "x", "workspace": {"id": 1}}),
+    "VOZ_MANOS_CLIENTES": DOS, "VOZ_MANOS_SELECCION": "ls -la", "VOZ_TARJETA_RESPUESTA": "si"})
+prueba("mover con sí: exit 0", 0, cod)
+prueba("mover con sí: wtype ctrl+shift+v", True, any("wtype" in x and "shift" in x and "-k v" in x for x in l))
+prueba("mover con sí: nunca Enter", False, any("Return" in x or "enter" in x.lower() for x in l if x.startswith("wtype")))
+cod, out, l = manos("mover-terminal", "derecha", "izquierda", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "x", "workspace": {"id": 1}}),
+    "VOZ_MANOS_CLIENTES": DOS, "VOZ_MANOS_SELECCION": "", "VOZ_TARJETA_RESPUESTA": "si"})
+prueba("sin selección: exit 1 y no pega", True, cod == 1 and not any(x.startswith("wtype") for x in l))
+cod, out, l = manos("mover-terminal", "derecha", "izquierda", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "x", "workspace": {"id": 1}}),
+    "VOZ_MANOS_CLIENTES": ventanas(("Alacritty", 10)), "VOZ_MANOS_SELECCION": "x"})
+prueba("una sola terminal: exit 1", 1, cod)
+
+print("--- no se llamó a wl-paste ---")
+try:
+    with open(STUB_LOG, encoding="utf-8") as f:
+        stubs = f.read()
+except FileNotFoundError:
+    stubs = ""
+prueba("nunca se leyó el portapapeles (wl-paste/wl-copy)", True,
+       "wl-paste" not in stubs and "wl-copy" not in stubs)
+
+print(f"\nencadenados {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

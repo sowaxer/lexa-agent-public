@@ -1,0 +1,11 @@
+# frase=>lo que Lexa diría en voz alta ("" = nada: la búsqueda lee su propio resultado). Sin audio, sin IA.
+abrí github lexa=>Listo, abrí github.
+abrí github y youtube lexa=>Listo, abrí github y youtube.
+open kitty alexa=>Listo, abrí kitty.
+workspace 2 lexa=>Listo, fui al escritorio 2.
+abre kitty y workspace 3 lexa=>Listo, abrí kitty y fui al escritorio 3.
+busca pan y queso en google lexa=>Listo, busqué pan y queso en google.
+busca musica en youtube lexa=>Listo, busqué musica en youtube.
+buscame una panaderia inventada cerca lexa=>""
+abri github y buscame algo lexa=>Listo, abrí github.
+bla bla nada lexa=>No entendí.

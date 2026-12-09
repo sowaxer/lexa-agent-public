@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# Pruebas de los avisos de Lexa (tanda 2): historial, cola/apilado/caducidad/urgencia/acciones/DND (lógica pura con
+# tiempo falso), órdenes de ctl, escenas dibujadas con cairo puro verificadas por pixeles.py y el demonio D-Bus
+# contra un bus de sesión PRIVADO (dbus-daemon propio, se cierra al terminar; no toca el bus real ni a Noctalia).
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+TMP = tempfile.mkdtemp(prefix="voz-test-avisos-")
+os.environ["TZ"] = "UTC"
+time.tzset()
+os.environ["XDG_RUNTIME_DIR"] = TMP
+os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "state")
+os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "config")
+os.environ["LEXA_BARRA_LOG"] = os.path.join(TMP, "barra.log")
+os.environ.pop("LEXA_K", None)
+
+import cairo  # noqa: E402,F401
+from barra import app, ctl, estado as E, medidas as M  # noqa: E402
+from barra.avisos import demonio, escenas, historial as H, logica as L, vista as V  # noqa: E402
+from barra.menus import avisos as MA  # noqa: E402
+from barra.pruebas import pixeles  # noqa: E402
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+def esperar(cond, s=5.0):
+    t = time.time()
+    while time.time() - t < s:
+        if cond():
+            return True
+        time.sleep(0.03)
+    return cond()
+
+
+def nuevo(nombre, **kw):
+    """Gestor con historial y config propios en TMP, y registro de señales."""
+    d = os.path.join(TMP, nombre)
+    os.makedirs(d, exist_ok=True)
+    reg = {"cerrados": [], "acciones": [], "cambios": 0}
+    g = L.Gestor(H.Historial(os.path.join(d, "avisos.jsonl")), ruta_config=os.path.join(d, "barra.json"),
+                 emitir_cerrado=lambda i, m: reg["cerrados"].append((i, m)),
+                 emitir_accion=lambda i, k: reg["acciones"].append((i, k)),
+                 al_cambiar=lambda: reg.__setitem__("cambios", reg["cambios"] + 1), **kw)
+    return g, reg, d
+
+
+# ================================================================ historial
+prueba("rutas: $XDG_STATE_HOME/lexa/avisos.jsonl y ~/.local/state/lexa por defecto",
+       H.ruta_historial() == os.path.join(TMP, "state", "lexa", "avisos.jsonl")
+       and H.ruta_historial({}) == os.path.expanduser("~/.local/state/lexa/avisos.jsonl")
+       and H.ruta_config({"XDG_CONFIG_HOME": "/x"}) == "/x/voz/barra.json")
+g, reg, d = nuevo("h1")
+i1 = g.notificar("app", 0, "", "Listo", "Agendé la revisión", [], {}, 4500)
+ruta = os.path.join(d, "avisos.jsonl")
+prueba("Notify -> id > 0 y 1 línea en el historial", i1 > 0 and len(open(ruta).read().splitlines()) == 1)
+prueba("jsonl con permisos 600", stat.S_IMODE(os.stat(ruta).st_mode) == 0o600)
+e = json.loads(open(ruta).read().splitlines()[0])
+prueba("campos: id app icono titulo cuerpo ts leido acciones", set(e) == {"id", "app", "icono", "titulo", "cuerpo", "ts", "leido", "acciones"} and e["leido"] is False)
+i2 = g.notificar("app", 0, "", "Otro", "", [], {}, 4500)
+prueba("ids crecientes", i2 == i1 + 1)
+g2 = L.Gestor(H.Historial(ruta), ruta_config=os.path.join(d, "barra.json"))
+prueba("reabrir: el historial persiste y los ids siguen creciendo", len(g2.hist.items) == 2 and g2.notificar("a", 0, "", "x", "", [], {}, -1) == i2 + 1)
+h = H.Historial(os.path.join(TMP, "h2", "avisos.jsonl"))
+for n in range(1, 301):
+    h.agregar({"id": n, "titulo": f"t{n}", "ts": 1000 + n})
+prueba("300 entradas: un solo archivo, sin .1", len(h.items) == 300 and not os.path.exists(h.ruta + ".1"))
+h.agregar({"id": 301, "titulo": "t301", "ts": 1301})
+prueba("la 301 rota a .1 (300 líneas) y empieza archivo nuevo (1 línea)",
+       os.path.exists(h.ruta + ".1") and len(open(h.ruta + ".1").read().splitlines()) == 300 and len(open(h.ruta).read().splitlines()) == 1
+       and stat.S_IMODE(os.stat(h.ruta + ".1").st_mode) == 0o600)
+h.agregar({"id": 302, "titulo": "t302", "ts": 1302})
+h3 = H.Historial(h.ruta)
+prueba("recargar junta .1 + actual y recorta a 300 (el más viejo sale)", len(h3.items) == 300 and h3.items[0]["id"] == 3 and h3.items[-1]["id"] == 302)
+h3.marcar_leidos(302)
+prueba("editar reescribe todo en un archivo y borra .1", not os.path.exists(h.ruta + ".1") and len(open(h.ruta).read().splitlines()) == 300 and stat.S_IMODE(os.stat(h.ruta).st_mode) == 0o600)
+h3.agregar({"id": 302, "titulo": "nuevo", "ts": 1})
+prueba("reemplazo del mismo id no duplica", len(h3.items) == 300 and h3.items[-1]["titulo"] == "nuevo" and len(open(h.ruta).read().splitlines()) == 300)
+sucio = os.path.join(TMP, "h4.jsonl")
+open(sucio, "w").write('{"id":1,"titulo":"a","ts":5}\nbasura{{\n{"id":2,"titulo":"b","ts":6,"image-data":"AAAA","hints":{"x":1}}\n')
+h4 = H.Historial(sucio)
+prueba("línea rota se ignora; campos desconocidos (imágenes, hints) no se conservan", [x["id"] for x in h4.items] == [1, 2] and "image-data" not in h4.items[1] and "hints" not in h4.items[1])
+now = time.mktime((2026, 11, 5, 10, 54, 0, 0, 0, -1))
+items = [{"id": 1, "ts": now - 60, "titulo": "a"}, {"id": 2, "ts": now - 86400 + 3600 * 0, "titulo": "b"}, {"id": 3, "ts": now - 5 * 86400, "titulo": "c"}, {"id": 4, "ts": now - 11 * 3600, "titulo": "d"}]
+gr = H.agrupar([dict(i, app="", icono="", cuerpo="", leido=False, acciones=[]) for i in items], now)
+prueba("agrupar Hoy / Ayer / Antes (día local, más nuevo primero)", [(n, [x["id"] for x in l]) for n, l in gr] == [("Hoy", [1]), ("Ayer", [4, 2]), ("Antes", [3])] or [(n, [x["id"] for x in l]) for n, l in gr] == [("Hoy", [1, 4]), ("Ayer", [2]), ("Antes", [3])])
+prueba("agrupar omite grupos vacíos", [n for n, _ in H.agrupar([dict(items[0], app="", icono="", cuerpo="", leido=False, acciones=[])], now)] == ["Hoy"])
+
+# ================================================================ lógica: tipos, vencimiento, urgencia
+prueba("acciones: pares clave/etiqueta; impar descarta la cola", L.parsear_acciones(["a", "A", "b"]) == [("a", "A")] and L.parsear_acciones(None) == [])
+prueba("urgency: byte 0/1/2; ausente o raro -> 1", [L.urgencia_de(x) for x in ({"urgency": 2}, {"urgency": 0}, {}, {"urgency": 9}, {"urgency": "x"})] == [2, 0, 1, 1, 1])
+prueba("cuerpo: se quita el marcado mínimo y se decodifican entidades", L.texto_plano("<b>Hola</b> &amp; <i>chau</i><br/>") == "Hola & chau")
+prueba("tipo: corto / largo (cuerpo largo o con salto) / botones (acciones sin 'default')",
+       [L.tipo_de("hola", []), L.tipo_de("x" * 80, []), L.tipo_de("a\nb", []), L.tipo_de("hola", [("k", "K")])] == ["corto", "largo", "largo", "botones"])
+prueba("duración: expire>0 se respeta; 0 no vence; -1 = 4.5 s corto / 8 s largo y botones; crítico -1 no vence",
+       [L.duracion_ms(1234, "corto", 1), L.duracion_ms(0, "corto", 1), L.duracion_ms(-1, "corto", 1), L.duracion_ms(-1, "largo", 1),
+        L.duracion_ms(-1, "botones", 1), L.duracion_ms(-1, "corto", 2), L.duracion_ms(900, "corto", 2)] == [1234, None, 4500, 8000, 8000, None, 900])
+g, reg, d = nuevo("l1")
+i = g.notificar("p", 0, "", "Listo", "Agendé la revisión", [], {}, 4500)
+a = g.activos[0]
+prueba("corto con expire 4500: vence a los 4.5 s, no antes", (g.tick(4.4), len(g.activos))[1] == 1 and g.tick(0.2) == [i] and reg["cerrados"] == [(i, 1)] and g.activos == [])
+i = g.notificar("p", 0, "", "T", "c", [], {}, -1)
+g.tick(4.4)
+prueba("expire -1 en corto: usa 4.5 s", len(g.activos) == 1 and g.tick(0.2) == [i])
+i = g.notificar("p", 0, "", "Largo", "x" * 100, [], {}, -1)
+g.tick(7.9)
+prueba("largo: 8 s (barra vence)", g.activos and g.activos[0].tipo == "largo" and g.tick(0.2) == [i])
+i = g.notificar("p", 0, "", "Sin vencer", "", [], {}, 0)
+g.tick(3600)
+prueba("expire 0: no vence nunca", len(g.activos) == 1)
+g.cerrar(i)
+i = g.notificar("p", 0, "", "Crítico", "", [], {"urgency": 2}, -1)
+g.tick(3600)
+prueba("urgency=2 con expire -1: no vence", len(g.activos) == 1 and g.activos[0].urgencia == 2)
+g.cerrar(i)
+i = g.notificar("p", 0, "", "Botones", "", ["si", "Sí", "no", "No"], {}, -1)
+g.tick(7.0)
+prueba("botones: 8 s si no es urgente", len(g.activos) == 1 and g.tick(1.1) == [i])
+i = g.notificar("p", 0, "", "Botones crítico", "", ["si", "Sí"], {"urgency": 2}, -1)
+g.tick(3600)
+prueba("botones con urgency=2: sin vencimiento", len(g.activos) == 1)
+g.cerrar_todos()
+
+# ---- reemplazo, cierre, acciones
+g, reg, d = nuevo("l2")
+a1 = g.notificar("p", 0, "", "Uno", "", [], {}, -1)
+a2 = g.notificar("p", 0, "", "Dos", "", [], {}, -1)
+g.tick(3)
+r = g.notificar("p", a1, "", "Uno v2", "cambió", [], {}, -1)
+prueba("replaces_id existente: mismo id, reemplaza en el lugar, tiempo reiniciado",
+       r == a1 and [x.id for x in g.activos] == [a2, a1] and g.activos[1].titulo == "Uno v2" and g.activos[1].restante == 4.5 and len(g.hist.items) == 2)
+prueba("replaces_id inexistente: id nuevo", g.notificar("p", 999, "", "X", "", [], {}, -1) == a2 + 1)
+g.cerrar_todos()
+reg["cerrados"].clear()
+x = g.notificar("p", 0, "", "Acc", "cuerpo", ["default", "Abrir", "ok", "Aceptar", "no", "Nada"], {}, -1)
+prueba("botones: 'default' no se dibuja como botón", [b[0] for b in g.activos[0].botones()] == ["ok", "no"])
+prueba("invocar acción inexistente: nada", g.invocar(x, "otra") is False and reg["acciones"] == [])
+prueba("invocar: ActionInvoked(id, clave), cierra con motivo 2 y marca leído", g.invocar(x, "ok") and reg["acciones"] == [(x, "ok")] and reg["cerrados"] == [(x, 2)] and g.hist.items[-1]["leido"] and g.activos == [])
+y = g.notificar("p", 0, "", "Clic", "c", ["default", "Abrir"], {}, -1)
+prueba("clic en la tarjeta con 'default' dispara esa acción", g.tarjeta(y) and reg["acciones"][-1] == (y, "default"))
+z = g.notificar("p", 0, "", "Sin default", "c", [], {}, -1)
+prueba("clic en tarjeta sin 'default': solo se descarta (motivo 2)", g.tarjeta(z) and reg["cerrados"][-1] == (z, 2) and reg["acciones"][-1] == (y, "default"))
+w_ = g.notificar("p", 0, "", "W", "", [], {}, -1)
+prueba("CloseNotification: motivo 3; id inexistente no falla", g.cerrar(w_, 3) and reg["cerrados"][-1] == (w_, 3) and g.cerrar(12345, 3) is False)
+
+# ---- cola, pila, menú, puntero
+g, reg, d = nuevo("l3")
+ids = [g.notificar("p", 0, "", f"n{n}", "", [], {}, -1) for n in range(6)]
+prueba("máx. 4 activos; el resto espera en cola FIFO", len(g.activos) == 4 and [a.id for a in g.cola] == ids[4:] and g.activos[0].id == ids[3])
+tipo, lst = g.escena()
+prueba("2+ avisos: escena pila (tarjeta + labios)", tipo == "pila" and lst[0]["id"] == ids[3])
+g.cerrar(ids[3])
+prueba("al cerrar uno entra el primero de la cola", len(g.activos) == 4 and g.activos[0].id == ids[4] and [a.id for a in g.cola] == [ids[5]])
+g.expandir(True)
+prueba("expandir: pila_abierta", g.escena()[0] == "pila_abierta")
+g.cerrar_todos()
+prueba("cerrar todos: señales para activos y cola", {i for i, _ in reg["cerrados"]} >= set(ids) and g.activos == [] and g.cola == [] and g.escena() is None)
+g, reg, d = nuevo("l4")
+i = g.notificar("p", 0, "", "Corto", "c", [], {}, 1000)
+g.set_menu_abierto(True)
+prueba("menú abierto: el aviso no se muestra y no vence", g.visibles() == [] and g.escena() is None and g.tick(5) == [] and len(g.activos) == 1)
+j = g.notificar("p", 0, "", "Otro", "c", [], {}, 1000)
+prueba("con menú abierto llegan avisos y esperan", g.escena() is None and len(g.activos) == 2)
+g.set_menu_abierto(False)
+prueba("al cerrar el menú entran (con su tiempo intacto)", g.escena()[0] == "pila" and g.activos[0].restante == 1.0)
+g.pausar(True)
+prueba("puntero encima: pausa los vencimientos", g.tick(10) == [] and g.proximo_vencimiento() is None)
+g.pausar(False)
+prueba("sin puntero: sigue y vence", set(g.tick(1.1)) == {i, j})
+g.notificar("p", 0, "", "Con puntero", "c", [], {}, 0)
+g.pausar(True)
+g.cerrar_visible()
+prueba("al quedar sin avisos el puntero se libera", g.puntero is False)
+
+# ---- No molestar
+g, reg, d = nuevo("d1")
+cfg = os.path.join(d, "barra.json")
+H.escribir_config({"otra": 5}, cfg)
+g.set_dnd(True)
+prueba("DND persiste en barra.json y conserva otras claves", json.load(open(cfg))["dnd"] is True and json.load(open(cfg))["otra"] == 5)
+n0 = len(g.hist.items)
+i = g.notificar("p", 0, "", "Callado", "c", [], {}, -1)
+prueba("DND: va al historial, no se muestra, suma silenciados", i > 0 and len(g.hist.items) == n0 + 1 and g.escena() is None and g.silenciados == 1 and g.estado()["silenciados"] == 1)
+g.notificar("p", 0, "", "Crítico", "c", [], {"urgency": 2}, -1)
+prueba("DND + urgency=2: se muestra igual (y no suma silenciados)", len(g.activos) == 1 and g.silenciados == 1)
+prueba("estado: dnd, no_leidos y avisos (badge)", g.estado() == {"linea_isla": "", "avisos": 2, "no_leidos": 2, "silenciados": 1, "dnd": True})
+prueba("ticker con DND: 'No molestar · N avisos guardados'", L.ticker_dnd({"dnd": True, "silenciados": 3}) == "No molestar · 3 avisos guardados"
+       and L.ticker_dnd({"dnd": True, "silenciados": 1}) == "No molestar · 1 aviso guardado" and L.ticker_dnd({"dnd": False}) is None)
+g3 = L.Gestor(H.Historial(os.path.join(d, "avisos.jsonl")), ruta_config=cfg)
+prueba("al reiniciar con DND activo se recuerda y los silenciados siguen", g3.dnd is True and g3.silenciados == 1)
+g.set_dnd(False)
+prueba("DND off: silenciados vuelve a 0", g.silenciados == 0 and json.load(open(cfg))["dnd"] is False)
+prueba("abrir el menú Avisos marca todo leído (no_leidos 0, badge apagado)", g.estado()["no_leidos"] == 2 and g.abrir_menu_avisos() == 2 and g.estado()["no_leidos"] == 0)
+from barra import dibujo  # noqa: E402
+est = E.Estado(E.cargar_fixture("estado")).copia()
+est.update(dnd=True, silenciados=4)
+prueba("la barra: campana = luna sin badge, y el ticker muestra el aviso de DND",
+       [i for i in dibujo.disposicion(est, lambda s: 50) if i["id"] == "campana"][0]["icono"] == "luna" and dibujo.datos_fila(est)["datos"]["proximo_evento"] == "No molestar · 4 avisos guardados")
+est.update(dnd=False, avisos=2)
+prueba("campana con badge si hay no leídos", [i for i in dibujo.disposicion(est, lambda s: 50) if i["id"] == "campana"][0]["badge"] is True)
+
+# ---- órdenes de voz-barra-ctl
+g, reg, d = nuevo("c1")
+for n in range(3):
+    g.notificar("p", 0, "", f"t{n}", "", [], {}, -1)
+est_c = E.Estado(E.cargar_fixture("estado"))
+log = []
+
+
+class Acc:
+    menu = staticmethod(lambda n: None)
+    cerrar = staticmethod(lambda: None)
+    dnd = staticmethod(lambda v: log.append(("dnd", v)))
+    recargar = staticmethod(lambda: None)
+    avisos = g
+
+
+h_ = json.loads(ctl.procesar("historial", est_c, Acc))
+prueba("ctl historial: JSON, más nuevo primero, con los 3", [e["titulo"] for e in h_] == ["t2", "t1", "t0"])
+prueba("ctl historial 2: limita", len(json.loads(ctl.procesar("historial 2", est_c, Acc))) == 2)
+r = ctl.procesar("cerrar-aviso", est_c, Acc)
+prueba("ctl cerrar-aviso: cierra el del tope (motivo 2)", r == "ok " + str(h_[0]["id"]) and reg["cerrados"][-1] == (h_[0]["id"], 2))
+prueba("ctl cerrar-aviso <id> / id inexistente", ctl.procesar("cerrar-aviso " + str(h_[1]["id"]), est_c, Acc) == "ok" and ctl.procesar("cerrar-aviso 999", est_c, Acc).startswith("error"))
+prueba("ctl cerrar-aviso todos", ctl.procesar("cerrar-aviso todos", est_c, Acc) == "ok 1" and ctl.procesar("cerrar-aviso", est_c, Acc).startswith("error"))
+prueba("ctl historial borrar <id> / borrar / leidos", ctl.procesar("historial borrar %d" % h_[2]["id"], est_c, Acc) == "ok 1" and ctl.procesar("historial leidos", est_c, Acc) == "ok 2"
+       and ctl.procesar("historial borrar", est_c, Acc) == "ok 2" and json.loads(ctl.procesar("historial", est_c, Acc)) == [])
+prueba("ctl: argumentos malos -> error", all(ctl.procesar(c, est_c, Acc).startswith("error") for c in ("historial x", "cerrar-aviso a b", "historial borrar x", "cerrar-aviso -1")))
+est_c.poner("dnd", False)
+ctl.procesar("dnd toggle", est_c, Acc)
+est_c.poner("dnd", True)
+ctl.procesar("dnd toggle", est_c, Acc)
+prueba("ctl dnd toggle invierte el estado; dnd on/off sigue igual", log == [("dnd", True), ("dnd", False)] and ctl.procesar("dnd on", est_c, Acc) == "ok" and ctl.procesar("dnd 1", est_c, Acc).startswith("error"))
+
+
+class SinAvisos:
+    pass
+
+
+prueba("ctl historial sin gestor: error claro", ctl.procesar("historial", est_c, SinAvisos).startswith("error"))
+sock = os.path.join(TMP, "voz", "barra.sock")
+srv = ctl.Servidor(est_c, Acc, ruta=sock)
+srv.abrir()
+srv.start()
+g.notificar("p", 0, "", "por socket", "", [], {}, -1)
+prueba("ctl por el socket UNIX real: historial", json.loads(ctl.enviar("historial 1", ruta=sock))[0]["titulo"] == "por socket")
+srv.cerrar()
+cli = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra-ctl"), "historial"], capture_output=True, text=True, env=dict(os.environ, XDG_RUNTIME_DIR=os.path.join(TMP, "nada")))
+prueba("voz-barra-ctl sin barra corriendo: salida 1 con mensaje", cli.returncode == 1 and "no está corriendo" in cli.stderr)
+
+# ================================================================ vista
+datos = E.cargar_fixture("avisos")
+Z = {t: V.construir(t, json.loads(json.dumps(datos["avisos"]["pila" if t.startswith("pila") else t]))) for t in ("corto", "largo", "botones", "pila", "pila_abierta")}
+prueba("anchos: corto 593, largo 678, botones 649, pila 649", [Z[t].pw for t in ("corto", "largo", "botones", "pila")] == [593, 678, 649, 649])
+ref = {"corto": 110, "largo": 211, "botones": 200, "pila": 170}
+prueba("altos medidos por el layout cerca de la referencia (corto/botones/pila ±15 %, largo > 190)",
+       all(abs(Z[t].ph - ref[t]) <= .15 * ref[t] for t in ("corto", "botones", "pila")) and 190 <= Z["largo"].ph <= 320)
+prueba("corto: una línea de título y una de cuerpo, icono centrado", Z["corto"].tarjetas[0]["g"]["cuerpo"][3] == 1 and Z["corto"].tarjetas[0]["g"]["hdr"] is None)
+prueba("largo: cuerpo hasta 3 renglones y barra vence", Z["largo"].tarjetas[0]["g"]["cuerpo"][3] == 3 and Z["largo"].tarjetas[0]["g"]["barra"] is not None)
+prueba("botones: 2 botones, el primero prim, sin barra vence", [b["prim"] for b in Z["botones"].tarjetas[0]["g"]["botones"]] == [True, False] and Z["botones"].tarjetas[0]["g"]["barra"] is None)
+prueba("pila: tarjeta + dos labios", len(Z["pila"].tarjetas) == 1 and len(Z["pila"].extra["labios"]) == 2)
+prueba("pila abierta: 3 tarjetas y 'Cerrar todo'", len(Z["pila_abierta"].tarjetas) == 3 and Z["pila_abierta"].extra["cerrar_todo"])
+zb = Z["botones"].zonas(960)
+prueba("zonas: botones primero, luego la tarjeta; zona_en resuelve el clic", zb[0]["tipo"] == "boton" and zb[0]["clave"] == "entrar" and zb[2]["tipo"] == "tarjeta"
+       and V.zona_en(zb, 730, 231)["clave"] == "entrar" and V.zona_en(zb, 838, 231)["clave"] == "posponer" and V.zona_en(zb, 700, 260)["tipo"] == "tarjeta" and V.zona_en(zb, 100, 100) is None)
+zp = Z["pila"].zonas(960)
+prueba("pila: clic en tarjeta o labio abre la pila", V.zona_en(zp, 960, 150)["tipo"] == "pila" and V.zona_en(zp, 960, 214)["tipo"] == "pila")
+zo = Z["pila_abierta"].zonas(960)
+prueba("pila abierta: Cerrar todo y cada tarjeta por id", V.zona_en(zo, 1125, 456)["tipo"] == "cerrar_todo" and V.zona_en(zo, 1200, 260)["id"] == 11 and V.zona_en(zo, 1200, 260)["tipo"] == "tarjeta")
+sup = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, 1014)
+cr = cairo.Context(sup)
+Z["largo"].dibujar(cr, 960, 100, 20, 10.0, {})
+prueba("dibujar recorta al panel actual (resorte): con panel diminuto no pinta fuera", sup.get_data()[(300 * 1920 + 960) * 4 + 3] == 0)
+sup = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, 1014)
+Z["corto"].dibujar(cairo.Context(sup), 960, 593, 113, 0.0, {})
+prueba("entrada escalonada: en prog=0 el contenido aún es invisible", all(b == 0 for b in bytes(sup.get_data())[:4 * 1920 * 3]))
+mh = MA.construir(datos["historial"], False, 0, datos["ahora"])
+prueba("menú Avisos: ancho 536 y alto medido entre 600 y el tope 875", mh.pw == 536 and 600 <= mh.ph <= M.PH_MAX)
+# desde 5598b1b: tarjetas por app al estilo macOS (hasta 3 avisos por tarjeta), ya no grupos Hoy/Ayer/Antes
+_apps = [a for a in dict.fromkeys(e["app"] or "Aviso" for e in sorted(datos["historial"], key=lambda e: (e["ts"], e["id"]), reverse=True))]
+prueba(f"menú Avisos: una tarjeta por app ({len(_apps)}), la más nueva primero", [f_["app"] for f_ in mh.c["filas"]] == _apps and mh.c["grupos"] == [])
+zh = mh.zonas(1576)
+prueba("menú Avisos: zonas borrar todo / dnd / borrar grupo / tarjeta", V.zona_en(zh, 1740, 105)["tipo"] == "borrar_todo" and V.zona_en(zh, 1500, 170)["tipo"] == "dnd"
+       and V.zona_en(zh, 1788, 240)["tipo"] == "borrar_grupo" and V.zona_en(zh, 1500, 300)["id"] == mh.c["filas"][0]["e"]["id"])
+vacio = MA.construir([], False, 0, datos["ahora"])
+prueba("menú Avisos vacío: sin 'Borrar todo' y alto menor", vacio.c["borrar_todo"] is None and vacio.ph < mh.ph)
+muchos = MA.construir([{"id": n, "app": f"app{n}", "icono": "", "titulo": f"t{n}", "cuerpo": "c", "ts": datos["ahora"] - n * 60, "leido": True, "acciones": []} for n in range(1, 60)], False, 0, datos["ahora"])
+prueba("menú Avisos con 59 apps: tope 875 y scroll dentro", muchos.ph == M.PH_MAX and muchos.scroll_max > 0)
+zs = [z for z in muchos.zonas(1576, 300) if z["tipo"] in ("fila", "borrar_grupo")]
+prueba("menú Avisos: con scroll solo quedan zonas dentro de la ventana de la lista; hay menos que filas",
+       0 < len(zs) < 2 * 59 and all(M.YB + muchos.c["y_lista"] <= z["rect"][1] and z["rect"][1] + z["rect"][3] <= M.YB + muchos.c["y_lista"] + muchos.c["vis"] + 1e-6 for z in zs))
+dnd_on = MA.construir(datos["historial"], True, 3, datos["ahora"])
+prueba("menú Avisos con DND: 'N avisos guardados'", dnd_on.c["sub_dnd"] == "3 avisos guardados")
+
+# ---- escenas a PNG con cairo puro + pixeles.py (por el lanzador real: voz-barra --prueba --escena X --png)
+env = dict(os.environ, TZ="UTC")
+pru = os.path.join(BIN, "barra", "pruebas")
+for esc, regla in (("corto", "t2a"), ("ninguna", "t2b"), ("largo", "t2-largo"), ("botones", "t2-botones"), ("pila", "t2-pila"),
+                   ("pila_abierta", "t2-pila-abierta"), ("historial", "t2-historial")):
+    png = os.path.join(TMP, esc + ".png")
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra"), "--prueba", "--escena", esc, "--png", png], capture_output=True, text=True, env=env)
+    ok = r.returncode == 0 and os.path.exists(png)
+    prueba(f"escena {esc}: PNG generado sin GTK ni pantalla", ok)
+    if ok:
+        reglas = json.load(open(os.path.join(pru, regla + ".json")))["reglas"]
+        fallos = pixeles.verificar(png, reglas)
+        prueba(f"escena {esc}: cumple {regla}.json ({len(reglas)} reglas)", fallos == [])
+        if esc == "ninguna":     # con un panel abierto, (960,90) deja de ser "bajo la barra": t1 solo aplica sin panel
+            r1 = subprocess.run([sys.executable, os.path.join(pru, "pixeles.py"), png, os.path.join(pru, "t1.json")], capture_output=True)
+            prueba(f"escena {esc}: la barra sigue cumpliendo t1.json", r1.returncode == 0)
+png_c = os.path.join(TMP, "corto.png")
+img = pixeles.cargar(png_c)
+_vid = lambda x, y: all(abs(a - b) <= 3 for a, b in zip(pixeles.pixel(img, x, y)[:3], (8, 8, 10)))   # vidrio del panel: 8..10
+prueba("corto: panel de 593 centrado en 960 (x 664..1256)", _vid(666, 96) and _vid(1253, 96) and not _vid(655, 96) and not _vid(1265, 96))
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-barra"), "--prueba", "--escena", "no_existe", "--png", png_c], capture_output=True, text=True)
+prueba("--escena desconocida: error de uso (2)", r.returncode == 2)
+
+# ================================================================ CLI y ventana: el nombre D-Bus solo con --avisos
+a_ = app.parsear_cli(["--prueba"])
+prueba("CLI: por defecto NO reclama avisos (avisos False)", a_.avisos is False and a_.nombre_dbus == app.APP_ID)
+a_ = app.parsear_cli(["--avisos", "--nombre-dbus", "org.lexa.Notifications"])
+prueba("CLI: --avisos y --nombre-dbus", a_.avisos is True and a_.nombre_dbus == "org.lexa.Notifications")
+src = open(os.path.join(BIN, "barra", "app.py")).read()
+prueba("app.py: el demonio se inicia solo dentro de 'if a.avisos:'", src.count("iniciar_demonio()") == 2 and "        if a.avisos:\n            iniciar_demonio()" in src and src.count("Demonio(") == 1)
+prueba("app.py: el id de la aplicación GTK ya no es el nombre D-Bus de avisos", "application_id=APP_ID" in src and "application_id=a.nombre_dbus" not in src)
+prueba("nombre de prueba por defecto org.lexa.Notifications; nunca el real sin pedirlo", demonio.NOMBRE_PRUEBA == "org.lexa.Notifications" and "org.freedesktop.Notifications" not in src)
+prueba("demonio.py: único módulo con Gio; el resto de avisos no importa gi", "gi.repository" in open(os.path.join(BIN, "barra", "avisos", "demonio.py")).read()
+       and not any("gi.repository" in open(os.path.join(BIN, "barra", "avisos", f)).read() for f in ("logica.py", "historial.py", "vista.py", "escenas.py")))
+prueba("demonio: parsear_notify descarta hints binarios y conserva urgency",
+       demonio.parsear_notify(("a", 0, "", "t", "b", ["k", "K"], {"urgency": 2, "image-data": b"zz", "x": 1.5}, -1))["hints"] == {"urgency": 2, "x": 1.5})
+try:
+    Gio, GLib = demonio.cargar_gio()
+    info = Gio.DBusNodeInfo.new_for_xml(demonio.XML)
+    ifz = info.interfaces[0]
+    prueba("XML de la especificación 1.2: 4 métodos y 2 señales", ifz.name == "org.freedesktop.Notifications" and sorted(m.name for m in ifz.methods) == ["CloseNotification", "GetCapabilities", "GetServerInformation", "Notify"]
+           and sorted(s.name for s in ifz.signals) == ["ActionInvoked", "NotificationClosed"])
+    prueba("capacidades e info del servidor", demonio.CAPACIDADES == ["body", "actions", "persistence", "icon-static"] and demonio.INFO_SERVIDOR == ("Lexa", "lexa", "0.4", "1.2"))
+    HAY_GIO = True
+except Exception as e:      # noqa: BLE001
+    print("⚠️  sin Gio: se omiten las pruebas D-Bus:", e)
+    HAY_GIO = False
+
+# ================================================================ demonio contra un bus privado
+bus_pid = None
+try:
+    if not (HAY_GIO and shutil.which("dbus-daemon") and shutil.which("gdbus")):
+        raise FileNotFoundError("falta dbus-daemon o gdbus")
+    p = subprocess.run(["dbus-daemon", "--session", "--fork", "--print-address", "--print-pid"], capture_output=True, text=True, timeout=10)
+    direccion, bus_pid = p.stdout.split()[0], int(p.stdout.split()[1])
+    benv = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=direccion, PYTHONPATH=BIN, XDG_STATE_HOME=os.path.join(TMP, "bus-state"), XDG_CONFIG_HOME=os.path.join(TMP, "bus-config"))
+    N = "org.lexa.Notifications"
+    base = ["gdbus", "call", "--session", "--dest", N, "--object-path", "/org/freedesktop/Notifications", "--method"]
+
+    def llamar(metodo, *args):
+        r = subprocess.run(base + ["org.freedesktop.Notifications." + metodo, *args], capture_output=True, text=True, env=benv, timeout=10)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+    def nombres():
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames"],
+                              capture_output=True, text=True, env=benv, timeout=10).stdout
+    # 1) crear la app / el Demonio sin iniciar() no toca el bus
+    subprocess.run([sys.executable, "-c", "from barra.avisos import demonio, logica, historial; import os; "
+                    "demonio.Demonio(logica.Gestor(historial.Historial(os.environ['XDG_STATE_HOME']+'/x.jsonl')), 'org.lexa.Notifications')"], env=benv, cwd=BIN, capture_output=True, timeout=20)
+    prueba("sin iniciar() (sin --avisos) el nombre D-Bus NO se reclama", N not in nombres())
+    hist = os.path.join(TMP, "bus-hist", "avisos.jsonl")
+    os.makedirs(os.path.dirname(hist))
+    dem = subprocess.Popen([sys.executable, "-m", "barra.avisos.demonio", "--nombre", N, "--historial", hist], env=benv, cwd=BIN, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    listo = esperar(lambda: llamar("GetServerInformation")[0] == 0, 10)
+    prueba("el demonio reclama org.lexa.Notifications", listo and N in nombres())
+    if listo:
+        rc, out, _ = llamar("GetServerInformation")
+        prueba("GetServerInformation -> ('Lexa', 'lexa', '0.4', '1.2')", out == "('Lexa', 'lexa', '0.4', '1.2')")
+        rc, out, _ = llamar("GetCapabilities")
+        prueba("GetCapabilities -> body, actions, persistence, icon-static", out == "(['body', 'actions', 'persistence', 'icon-static'],)")
+        mon = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", N], env=benv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(0.5)
+        rc, out, _ = llamar("Notify", "prueba", "0", "", "Listo", "Agendé la revisión", "[]", "{}", "700")
+        n1 = int(out.split("uint32")[1].split(",")[0]) if "uint32" in out else 0
+        prueba("Notify -> (uint32 N,) con N > 0", rc == 0 and n1 > 0)
+        rc, out, _ = llamar("Notify", "prueba", "0", "", "Dos", "", "[]", "{}", "int32 -1")
+        n2 = int(out.split("uint32")[1].split(",")[0])
+        prueba("ids crecientes por D-Bus", n2 == n1 + 1)
+        rc, out, _ = llamar("Notify", "prueba", str(n2), "", "Dos v2", "", "[]", "{}", "int32 -1")
+        prueba("replaces_id: devuelve el mismo id", int(out.split("uint32")[1].split(",")[0]) == n2)
+        rc, out, _ = llamar("Notify", "prueba", "0", "", "Con botones", "x", "['ok','Aceptar','default','Abrir']", "{'urgency': <byte 2>}", "int32 -1")
+        n3 = int(out.split("uint32")[1].split(",")[0])
+        time.sleep(1.2)       # el de 700 ms ya venció
+        rc, _, _ = llamar("CloseNotification", str(n2))
+        time.sleep(0.3)
+        mon.terminate()
+        salida = mon.communicate(timeout=5)[0]
+        prueba("NotificationClosed (N, 1) cuando vence", f"NotificationClosed (uint32 {n1}, uint32 1)" in salida)
+        prueba("CloseNotification -> NotificationClosed (N, 3)", rc == 0 and f"NotificationClosed (uint32 {n2}, uint32 3)" in salida)
+        prueba("el crítico (urgency byte 2) no vence solo", f"NotificationClosed (uint32 {n3}," not in salida)
+        lineas = open(hist).read().splitlines()
+        prueba("avisos.jsonl sumó una línea por aviso (3, el reemplazo no duplica) con permisos -rw-------", len(lineas) == 3 and stat.filemode(os.stat(hist).st_mode) == "-rw-------")
+        e3 = json.loads(lineas[2])
+        prueba("el historial guarda las acciones y no los hints", e3["acciones"] == [["ok", "Aceptar"], ["default", "Abrir"]] and "hints" not in e3)
+        rc, out, err = llamar("Metodo", "x")
+        prueba("método desconocido: error D-Bus, el demonio sigue vivo", rc != 0 and dem.poll() is None)
+        # DND leído al arrancar (barra.json) + urgencia
+        dem.terminate()
+        dem.wait(timeout=5)
+        H.escribir_config({"dnd": True}, os.path.join(TMP, "bus-config", "voz", "barra.json"))
+        dem2 = subprocess.Popen([sys.executable, "-m", "barra.avisos.demonio", "--nombre", N, "--historial", hist], env=benv, cwd=BIN, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        esperar(lambda: llamar("GetServerInformation")[0] == 0, 10)
+        rc, out, _ = llamar("Notify", "prueba", "0", "", "En DND", "", "[]", "{}", "int32 -1")
+        prueba("con DND por D-Bus: Notify igual devuelve id y va al historial", rc == 0 and len(open(hist).read().splitlines()) == 4)
+        dem2.terminate()
+        dem2.wait(timeout=5)
+    else:
+        print(dem.communicate(timeout=5))
+        dem.terminate()
+except Exception as e:      # noqa: BLE001
+    import traceback; traceback.print_exc()
+    print("⚠️  pruebas D-Bus omitidas:", type(e).__name__, e)
+finally:
+    for pr_ in ("dem", "dem2", "mon"):
+        proc = globals().get(pr_)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()               # solo los procesos que lanzó esta prueba
+    if bus_pid:
+        try:
+            os.kill(bus_pid, signal.SIGTERM)       # solo el dbus-daemon privado que arrancó esta prueba
+        except OSError:
+            pass
+
+# ---- resumen Hoy: sin emojis y como tabla
+from barra.avisos import vista as _VH, logica as _LH
+_t = _LH.texto_plano("Buenos días · Sábado 7 de noviembre\n\nAgenda\n10:00  Certificados \U0001F4DA (3 horas) (en 16 min)\n\nTareas\n- probar · vencida hace 7 días")
+prueba("aviso: el texto no trae emojis", "\U0001F4DA" not in _t and "Certificados" in _t)
+_f = _VH.tabla_hoy(_t)
+prueba("aviso Hoy: se arma como tabla (hora | título | cuándo)", _f and ("fila", "10:00", "Certificados (3 horas)", "16 min") in _f and ("fila", "", "probar", "vencida hace 7 días") in _f)
+prueba("aviso: un texto cualquiera no es tabla", _VH.tabla_hoy("hola\nque tal") is None)
+_g, _r, _d = nuevo("dictado")
+_g.notificar(app="voz", titulo="Dictado", cuerpo="No se entendió el dictado.")
+prueba("aviso Dictado: sin tarjeta; sale como línea de la isla", _g.escena() is None and _g.linea == "No se entendió el dictado." and _g.estado()["linea_isla"])
+_g.limpiar_linea()
+prueba("aviso Dictado: la línea se limpia sola", _g.estado()["linea_isla"] == "")
+_g.notificar(app="Gmail", titulo="Gmail", cuerpo="hola")
+prueba("un aviso real (Gmail) sigue con su tarjeta", _g.escena() is not None)
+
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"avisos {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

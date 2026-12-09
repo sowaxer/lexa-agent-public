@@ -1,0 +1,67 @@
+{
+ "reglas": [
+  {
+   "nombre": "bateria: dentro del panel, abajo (1296,728) es vidrio",
+   "xy": [
+    1296,
+    728
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "bateria: bajo el panel (1552,685) no es vidrio",
+   "xy": [
+    1552,
+    710
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "bateria: título del menú",
+   "caja": [
+    1335,
+    99,
+    1555,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "bateria: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    1282,
+    379
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "bateria: barra de carga verde (VERDE_APPLE #8CD9B0, antes lav) en (1464,182)",
+   "xy": [
+    1464,
+    182
+   ],
+   "rgb": [
+    140,
+    217,
+    176
+   ],
+   "tol": 10
+  }
+ ]
+}

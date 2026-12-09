@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# Fusiona la config de hyprwhspr con las claves de Lexa, sin pisar lo del usuario.
+#   voz-hyprwhspr-config [--mostrar] [--config RUTA] [--bin DIR] [--ejemplo RUTA]
+# Asegura: post_transcription_hook, mic_osd_enabled, mic_osd_style, audio_device_name,
+# use_hypr_bindings, silence_timeout. No cambia un hook ni un transcription_backend ajenos.
+# Backup config.json.bak-FECHA solo si algo cambia. JSON inválido: no toca nada, exit 1.
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from datetime import datetime
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mostrar", action="store_true", help="dry-run: solo imprime qué cambiaría")
+    ap.add_argument("--config", default=os.path.join(os.path.expanduser("~"), ".config", "hyprwhspr", "config.json"))
+    ap.add_argument("--bin", default=os.path.join(os.path.expanduser("~"), ".local", "bin"))
+    ap.add_argument("--ejemplo", default=None)
+    a = ap.parse_args()
+
+    ejemplo = a.ejemplo or next((p for p in (
+        os.path.join(AQUI, "..", "config", "hyprwhspr-config.ejemplo.json"),
+        os.path.join(AQUI, "hyprwhspr-config.ejemplo.json")) if os.path.isfile(p)), None)
+    if not ejemplo or not os.path.isfile(ejemplo):
+        print("❌ no encuentro hyprwhspr-config.ejemplo.json (usá --ejemplo)", file=sys.stderr)
+        return 1
+    try:
+        with open(ejemplo, encoding="utf-8") as f:
+            base = json.load(f)
+    except ValueError as e:
+        print(f"❌ el ejemplo no es JSON válido: {e}", file=sys.stderr)
+        return 1
+
+    hook = os.path.join(a.bin, "voz-ia")
+    existia = os.path.exists(a.config)
+    if existia:
+        try:
+            with open(a.config, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (ValueError, OSError) as e:
+            print(f"❌ {a.config} no es JSON válido ({e}); no lo toco. Arreglalo y volvé a correr.", file=sys.stderr)
+            return 1
+        if not isinstance(cfg, dict):
+            print(f"❌ {a.config} no es un objeto JSON; no lo toco.", file=sys.stderr)
+            return 1
+    else:
+        cfg = {}
+
+    orig = json.dumps(cfg, sort_keys=True)
+    cambios, avisos = [], []
+
+    def poner(k, v):
+        if cfg.get(k) != v or type(cfg.get(k)) is not type(v):
+            cambios.append(f"{k}: {json.dumps(cfg[k], ensure_ascii=False) + ' → ' if k in cfg else ''}{json.dumps(v, ensure_ascii=False)}")
+            cfg[k] = v
+
+    # Claves del ejemplo que faltan: solo si el archivo es nuevo o no tiene transcription_backend.
+    if not existia or "transcription_backend" not in cfg:
+        for k, v in base.items():
+            if k == "post_transcription_hook" or k in cfg:
+                continue
+            cfg[k] = v
+            cambios.append(f"{k}: agregado del ejemplo")
+    else:
+        avisos.append(f"transcription_backend ya es {json.dumps(cfg['transcription_backend'])}: lo dejo")
+
+    # Hook: no pisar uno distinto.
+    actual = cfg.get("post_transcription_hook")
+    if actual in (None, ""):
+        poner("post_transcription_hook", hook)
+    elif os.path.expanduser(str(actual)) != hook:
+        avisos.append(f"post_transcription_hook ya es {json.dumps(actual)} (Lexa usaría {hook}): lo dejo")
+
+    # Si el hook ya es el voz-ia de Lexa (en cualquier ruta), esta config ya la armó Lexa o su dueño a mano:
+    # no se agregan más claves (cambiarían cómo anda un dictado que ya funciona).
+    if existia and str(actual or "").rstrip("/").endswith("/voz-ia"):
+        for av in avisos:
+            print(f"⚠️  {av}")
+        print(f"✅ {a.config}: ya usa voz-ia de Lexa, no cambio nada")
+        return 0
+
+    poner("mic_osd_enabled", True)
+    poner("mic_osd_style", "pill")
+    poner("audio_device_name", "pipewire")
+    poner("use_hypr_bindings", True)
+    poner("silence_timeout", 0)
+
+    for av in avisos:
+        print(f"⚠️  {av}")
+    if not cambios:
+        print(f"✅ {a.config}: ya está al día, no cambio nada")
+        return 0
+    pref = "cambiaría" if a.mostrar else "cambio"
+    print(f"{'📝' if not a.mostrar else '👀'} {a.config}: {pref} {len(cambios)} clave(s)" + ("" if existia else " (archivo nuevo)"))
+    for c in cambios:
+        print(f"   - {c}")
+    if a.mostrar:
+        return 0
+
+    d = os.path.dirname(a.config)
+    os.makedirs(d, exist_ok=True)
+    if existia:
+        bak = f"{a.config}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        shutil.copy2(a.config, bak)
+        print(f"   backup: {bak}")
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".config.json.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    if existia:
+        shutil.copymode(a.config, tmp)
+    else:
+        os.chmod(tmp, 0o644)
+    os.replace(tmp, a.config)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

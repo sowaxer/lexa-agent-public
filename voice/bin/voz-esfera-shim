@@ -1,0 +1,6 @@
+#!/bin/sh
+# Se instala como "voz-esfera": la burbuja ahora es voz-isla. --prueba sigue yendo a la vieja (voz-esfera-vieja).
+if [ "$1" = "--prueba" ]; then
+    exec voz-esfera-vieja "$@"
+fi
+exec voz-isla "$@"

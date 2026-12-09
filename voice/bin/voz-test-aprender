@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+# Pruebas de voz-aprender y del registro de pares (aprender.log): en una carpeta temporal, sin audio, sin IA.
+# No toca correcciones.txt ni el aprender.log reales. VOZ_BIN permite probar copias.
+import os
+import subprocess
+import sys
+import tempfile
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+import voz_clave as v
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado: {esperado!r}\n     obtenido: {obtenido!r}")
+
+
+def leer(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    comandos, correcciones, log = (os.path.join(tmp, n) for n in ("comandos.txt", "correcciones.txt", "aprender.log"))
+    with open(comandos, "w", encoding="utf-8") as f:
+        f.write("abrir inventado|open inventado=setsid -f inventado\nleeme esto=voz-leer seleccion\n"
+                "buscame {q}=voz-buscar \"{q}\"\nworkspace {n}=hyprctl dispatch workspace {n}\n")
+    CORR = "ya estaba=abrir inventado\n"
+    with open(correcciones, "w", encoding="utf-8") as f:
+        f.write(CORR)
+    env = dict(os.environ, VOZ_APRENDER_LOG=log, VOZ_CORRECCIONES=correcciones, VOZ_COMANDOS=comandos,
+               VOZ_TARJETA_PRUEBA="1",
+               **{f"VOZ_{n.upper()}": os.path.join(tmp, f"{n}.txt") for n in ("log", "rechazadas", "contactos", "pruebas")})
+
+    def aprender(*args, entrada=""):
+        r = subprocess.run([os.path.join(BIN, "voz-aprender"), *args], env=env, input=entrada,
+                           capture_output=True, text=True)
+        return r.stdout
+
+    # --- 1) registrar_par: solo un comando fijo de comandos.txt ---
+    prueba("registra un comando fijo", True, v.registrar_par("Abrí el inventao", [("abrir inventado", "setsid -f inventado")], comandos, log))
+    prueba("guarda fecha, frase, frase del comando y comando", ["abri el inventao", "abrir inventado", "setsid -f inventado"],
+           leer(log).strip().split("\t")[1:])
+    prueba("no registra búsquedas", False, v.registrar_par("pan con queso", [("buscame pan", 'voz-buscar "pan"')], comandos, log))
+    prueba("no registra comandos con número", False, v.registrar_par("escritorio tre", [("workspace 3", "hyprctl dispatch workspace 3")], comandos, log))
+    prueba("no registra dos comandos juntos", False, v.registrar_par("una cosa y otra", [("abrir inventado", "setsid -f inventado"), ("leeme esto", "voz-leer seleccion")], comandos, log))
+    prueba("no registra comandos que no están en comandos.txt", False, v.registrar_par("borra todo ya", [("abrir inventado", "rm -rf /")], comandos, log))
+    prueba("no registra si la frase ya es la del comando", False, v.registrar_par("abrir inventado", [("abrir inventado", "setsid -f inventado")], comandos, log))
+    prueba("el registro quedó con una sola línea", 1, len(leer(log).splitlines()))
+
+    # --- 2) voz-aprender: propone solo lo repetido y nunca escribe sin "aplicar" ---
+    prueba("una sola vez: no propone", True, "Nada para aprender" in aprender())
+    v.registrar_par("abri el inventao", [("abrir inventado", "setsid -f inventado")], comandos, log)
+    v.registrar_par("deme esto ya", [("leeme esto", "voz-leer seleccion")], comandos, log)
+    with open(log, "a", encoding="utf-8") as f:
+        for mala, buena, comando in [("inventao", "abrir inventado", "setsid -f inventado"),
+                                     ("ya estaba", "abrir inventado", "setsid -f inventado"),
+                                     ("open inventado", "abrir inventado", "setsid -f inventado"),
+                                     ("cosa vieja rara", "abrir viejo", "setsid -f viejo")]:
+            f.write(f"2026-10-01 10:00:00\t{mala}\t{buena}\t{comando}\n" * 2)
+    salida = aprender()
+    prueba("dos veces: propone", True, '2 veces: "abri el inventao" → "abrir inventado"' in salida)
+    prueba("una vez (deme esto ya): no propone", False, "deme esto ya" in salida)
+    prueba("palabra suelta: no propone", False, '"inventao"' in salida)
+    prueba("ya está en correcciones.txt: no duplica", False, "ya estaba" in salida)
+    prueba("ya es una frase de comandos.txt: no propone", False, '"open inventado"' in salida)
+    prueba("comando que ya no existe: no propone", False, "cosa vieja rara" in salida)
+    prueba("mostrar no escribe correcciones.txt", CORR, leer(correcciones))
+    prueba("mostrar no crea backup", False, os.path.exists(correcciones + ".bak1"))
+
+    # --- 3) aplicar: solo con "s", con backup que no pisa ---
+    aprender("aplicar", entrada="n\n")
+    prueba("aplicar con n: no escribe", CORR, leer(correcciones))
+    prueba("aplicar con n: no crea backup", False, os.path.exists(correcciones + ".bak1"))
+    aprender("aplicar", entrada="\n")
+    prueba("aplicar con Enter solo: no escribe", CORR, leer(correcciones))
+    with open(correcciones + ".bak1", "w", encoding="utf-8") as f:
+        f.write("backup viejo\n")
+    aprender("aplicar", entrada="s\n")
+    prueba("aplicar con s: la suma a la línea que ya tiene ese destino", "ya estaba|abri el inventao=abrir inventado\n",
+           leer(correcciones))
+    prueba("el backup viejo no se pisó", "backup viejo\n", leer(correcciones + ".bak1"))
+    prueba("el backup nuevo es .bak2 con lo de antes", CORR, leer(correcciones + ".bak2"))
+    prueba("después de aplicar no vuelve a proponerla", True, "Nada para aprender" in aprender())
+    _, _, status, resueltos, _ = v.procesar("abrí el inventao", comandos, correcciones, usar_ia=False)
+    prueba("la corrección nueva funciona en el match local", ("MATCH", "setsid -f inventado"),
+           (status, resueltos[0][1] if resueltos else ""))
+
+# --- 4) log.txt: errores repetidos, búsquedas repetidas, segundo intento, frenos, aplicar y modo manual ---
+with tempfile.TemporaryDirectory() as tmp:
+    comandos, correcciones, log, rech, contactos, pruebas = (
+        os.path.join(tmp, n + ".txt") for n in ("comandos", "correcciones", "log", "rechazadas", "contactos", "pruebas"))
+    with open(comandos, "w", encoding="utf-8") as f:
+        f.write("abri inventado=setsid -f inventado\nabri zzcosa=setsid -f zzcosa\ndale play|play|pone play=voz-media play\n"
+                "busca {q} en spotify=setsid -f voz-spotify \"https://open.spotify.com/search/{q}\"\n")
+    CORR = "inventao=inventado\n"
+    with open(correcciones, "w", encoding="utf-8") as f:
+        f.write(CORR)
+    with open(contactos, "w", encoding="utf-8") as f:
+        f.write("# nombre|mail\nFulano Detal|fulano@example.com\n")
+    with open(pruebas, "w", encoding="utf-8") as f:
+        f.write("abri zzcosa=>setsid -f zzcosa\nabri inventado=>setsid -f inventado\n")
+    env = dict(os.environ, VOZ_APRENDER_LOG=os.path.join(tmp, "aprender.log"), VOZ_CORRECCIONES=correcciones,
+               VOZ_COMANDOS=comandos, VOZ_LOG=log, VOZ_RECHAZADAS=rech, VOZ_CONTACTOS=contactos, VOZ_PRUEBAS=pruebas)
+
+    def aprender(*args, entrada=""):
+        r = subprocess.run([os.path.join(BIN, "voz-aprender"), *args], env=env, input=entrada,
+                           capture_output=True, text=True)
+        return r.stdout + r.stderr
+
+    hora = [0]
+
+    def caso(dictada, repetida, segundos=20, veces=2, tipo="orden", ejecutado="abri inventado"):
+        """Agrega al log el mismo error `veces` veces, cada uno en su propia hora."""
+        with open(log, "a", encoding="utf-8") as f:
+            for _ in range(veces):
+                hora[0] += 1
+                d, h = divmod(hora[0], 24)
+                t0 = f"2026-10-{d + 1:02d} {h:02d}:00:00"
+                t1 = f"2026-10-{d + 1:02d} {h:02d}:00:{segundos:02d}"
+                if tipo == "orden":
+                    f.write(f"{t0} | {dictada} | NOMATCH\n{t1} | {repetida} | OK: {ejecutado}\n")
+                elif tipo == "busqueda":
+                    f.write(f"{t0} | {dictada} | OK: {v.normalizar(dictada)}\n{t1} | {repetida} | OK: {v.normalizar(repetida)}\n")
+                else:
+                    f.write(f"{t0} | {dictada} | WHISPER-ES (nomatch): {repetida}\n{t0} | {repetida} | OK: {ejecutado}\n")
+
+    caso("Abrí imbentado, Lexa.", "Abrí inventado, Lexa.")
+    caso("Abrí invuntado.", "Abrí inventado.", segundos=40)
+    caso("Buscá show estero en Spotify.", "Buscá soda stereo en Spotify.", tipo="busqueda")
+    caso("Dale plei, Lexa.", "Dale play, Lexa.", tipo="whisper", ejecutado="dale play")
+    caso("Abrí inbentadu.", "Abrí inventado.", veces=1)
+    caso("Playa.", "Play, Lexa.", ejecutado="play")
+    caso("Poné playa.", "Poné play.", ejecutado="pone play")
+    caso("Error: abri imventado", "Abrí inventado.")
+    caso("Error: The daemon is already processing audio", "Abrí inventado.", tipo="whisper")
+    caso("Абри inventado.", "Abri inventado.")
+    caso("Abrí zzcosa.", "Abrí inventado.")
+    os.environ["LEXA_WORK_FILTER"] = "acmetrabajo"
+    caso("Abrí acmetrabajo.", "Abrí inventado.")
+    caso("Abrí fulano.", "Abrí inventado.")
+    caso("Abrí inv@ntado.", "Abrí inventado.")
+    salida = aprender()
+    prueba("NOMATCH + OK a 20 s: propone", True, '2 veces: "imbentado" → "inventado"' in salida)
+    prueba("muestra las dos frases del log", True, 'oyó: "Abrí imbentado, Lexa."  ·  quisiste: "Abrí inventado, Lexa."' in salida)
+    prueba("NOMATCH + OK a 40 s: no propone", False, "invuntado" in salida)
+    prueba("búsqueda repetida: propone el nombre", True, '2 veces: "show estero" → "soda stereo"' in salida)
+    prueba("Parakeet falla y Whisper matchea: propone", True, '2 veces: "plei" → "play"' in salida)
+    prueba("una sola vez: no propone", False, "inbentadu" in salida)
+    prueba("palabra común suelta: no propone", False, '"playa"' in salida)
+    prueba("palabra común con la de al lado: propone", True, '"pone playa" → "pone play"' in salida)
+    prueba("marca DUDOSA lo que también es una frase real", True,
+           any('"pone playa"' in l and "[DUDOSA:" in l for l in salida.splitlines()))
+    prueba("no marca DUDOSA un error inventado", False,
+           any('"imbentado"' in l and "DUDOSA" in l for l in salida.splitlines()))
+    prueba("Error: se ignora", False, "imventado" in salida or "error" in salida.lower())
+    prueba("cirílico: se ignora", False, "абри" in salida.lower())
+    prueba("propuesta que rompe una prueba de voz-test: no se muestra", False, "zzcosa" in salida)
+    prueba("acmetrabajo: se descarta en silencio", False, "acmetrabajo" in salida.lower())
+    prueba("nombre de contactos.txt: se descarta en silencio", False, "fulano" in salida.lower())
+    prueba("frase con @: se descarta en silencio", False, "invntado" in salida or "@" in salida)
+    prueba("mostrar no escribe nada", (CORR, False, False),
+           (leer(correcciones), os.path.exists(correcciones + ".bak1"), os.path.exists(rech)))
+
+    def responder(respuestas):
+        """voz-aprender aplicar contestando por lo que oyó: {"plei": "s"}; el resto, "n"."""
+        orden = [l.split('"')[1] for l in aprender().splitlines() if " veces: " in l]
+        return aprender("aplicar", entrada="".join(respuestas.get(m, "n") + "\n" for m in orden))
+
+    responder({"show estero": "x"})
+    prueba("x: va a rechazadas.txt", "show estero=soda stereo\n", leer(rech))
+    prueba("x: no escribe correcciones.txt ni crea backup", (CORR, False), (leer(correcciones), os.path.exists(correcciones + ".bak1")))
+    prueba("x: no vuelve a preguntar", False, "show estero" in aprender())
+    with open(correcciones + ".bak1", "w", encoding="utf-8") as f:
+        f.write("backup viejo\n")
+    responder({"imbentado": "s"})
+    prueba("s: se suma a la línea que ya tiene ese destino", "inventao|imbentado=inventado\n", leer(correcciones))
+    prueba("el backup viejo no se pisó", "backup viejo\n", leer(correcciones + ".bak1"))
+    prueba("el backup nuevo es .bak2 con lo de antes", CORR, leer(correcciones + ".bak2"))
+    prueba("lo aceptado no se vuelve a proponer", False, "imbentado" in aprender())
+    responder({"pone playa": "e\npone la playa\n"})
+    prueba("e: se puede cambiar antes de sumar", "inventao|imbentado=inventado\npone la playa=pone play\n", leer(correcciones))
+    aprender("sodo estereo", "Soda Stereo", entrada="n\n")
+    prueba("manual con n: no escribe", False, "sodo estereo" in leer(correcciones))
+    aprender("Sodo Estéreo", "Soda Stereo", entrada="s\n")
+    prueba("manual con s: suma la línea", True, leer(correcciones).endswith("sodo estereo=soda stereo\n"))
+    prueba("manual: backup nuevo sin pisar", True, os.path.exists(correcciones + ".bak4") and not os.path.exists(correcciones + ".bak5"))
+    antes = leer(correcciones)
+    salida = aprender("zzcosa", "inventado", entrada="s\n")
+    prueba("manual que rompe una prueba: no se suma", (True, antes), ("rompe" in salida, leer(correcciones)))
+    salida = aprender("fulano@example.com", "inventado", entrada="s\n")
+    prueba("manual con mail: se descarta en silencio", ("", antes), (salida, leer(correcciones)))
+    prueba("manual repetido: avisa que ya está", True, "ya está" in aprender("imbentado", "inventado", entrada="s\n"))
+    _, _, status, resueltos, _ = v.procesar("abrí imbentado, lexa", comandos, correcciones, usar_ia=False)
+    prueba("la corrección aprendida funciona en el match local", ("MATCH", "setsid -f inventado"),
+           (status, resueltos[0][1] if resueltos else ""))
+    # Tope de backups: nunca más de 5, siempre los más nuevos, y la numeración sigue subiendo.
+    for _ in range(8):
+        aprender("tope%d" % _, "inventado", entrada="s\n")
+    baks = sorted(n for n in os.listdir(tmp) if n.startswith("correcciones.txt.bak"))
+    nums = sorted(int(n.rsplit("bak", 1)[1]) for n in baks)
+    prueba("backups: quedan solo 5", 5, len(baks))
+    prueba("backups: son los más nuevos y consecutivos", list(range(nums[0], nums[0] + 5)), nums)
+    prueba("backups: el mas nuevo supera al .bak4 de antes", True, nums[-1] > 4)
+
+print(f"\naprender {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

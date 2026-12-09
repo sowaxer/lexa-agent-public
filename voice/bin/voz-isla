@@ -1,0 +1,1172 @@
+#!/usr/bin/env python3
+# Burbuja-isla de Lexa (ventana real): GTK4 + gtk4-layer-shell + Cairo. Dibuja con voz_isla.render_superficie.
+# La lógica pura (decidir_escena, calcular_region_entrada, estado_boton, accion_boton, parsear_cli) no importa GTK:
+# se prueba sin pantalla (bin/voz-test-isla-gtk). Todo lo de GTK vive en funciones chicas dentro de mostrar().
+# Paridad con voz-esfera: oído (voz-escucha), avisos (--aviso / esfera.aviso), esfera.pid de compatibilidad.
+# La burbuja es RESIDENTE: la fila (Nudo + Lexa Agent + texto rotativo + botón) está siempre visible. El botón "Charla" y
+# --alternar (SUPER+SHIFT+L) alternan el MODO CHARLA (voz-escucha encendido/apagado), NO cierran la burbuja; --cerrar sí.
+# Geometría y escala: ver voz_isla.py (K = 1920/1360; superficie 900x970; barra x 17..1903, y 14..83).
+# bin/voz-esfera-shim redirige voz-esfera a este script.
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_estado  # noqa: E402
+
+NS = "lexa-esfera"            # namespace: ya tiene layer_rule de Hyprland (blur + ignore_alpha 0.3)
+APP_ID = "ar.lexa.isla"
+SW, SH = 900, 970
+FPS_ACTIVO = 60
+FPS_REPOSO = 15
+POLL_MS = 100
+ESTADOS_CLI = voz_estado.ESTADOS
+ESTADOS_VIEJOS = {"reposo": "oido", "dictando": "escuchando"}   # voz-esfera --estado reposo|dictando
+ESCENA_FORZADA_ARCHIVO = "isla.escena"   # "nombre hasta_ts": lo escribe --escena, lo lee la ventana abierta
+PEDIDO_ALTERNAR_ARCHIVO = "isla.alternar"   # lo escribe --alternar; la burbuja residente lo lee y alterna la charla
+MODO_CHARLA_ARCHIVO = "isla.charla"         # "on" | "off" | "pausa": lo escribe la burbuja (informativo)
+
+
+# ================================================================ lógica pura (sin GTK)
+def _isla():
+    import voz_isla
+    return voz_isla
+
+
+def decidir_escena(estado, forzada=None, aviso=None):
+    """(nombre_escena | None, alto_objetivo_px). Con el oído prendido (charla "on") abre la tira "cinta" (56 px),
+    también en hablando. Sin oído: escuchando/pensando abren su panel; el resto, solo la fila.
+    forzada: nombre de escena pedido con --escena (gana si existe).
+    aviso: datos del aviso abierto (dict con titulo/texto/botones) o None: gana sobre todo, con alto según el texto."""
+    ESC = _isla().ESCENAS
+    if aviso is not None:
+        return "aviso", _isla().alto_escena("aviso", aviso)
+    if forzada == "aviso":
+        return "aviso", _isla().alto_escena("aviso", {"titulo": "Aviso", "texto": "Escena de prueba"})
+    if forzada in ESC:
+        return forzada, min(_isla().PH_MAX, ESC[forzada][0])
+    if _isla().oido_prendido(estado):
+        return "cinta", min(_isla().PH_MAX, ESC["cinta"][0])
+    e = (estado or {}).get("estado")
+    if e in ("escuchando", "pensando") and e in ESC:
+        return e, min(_isla().PH_MAX, ESC[e][0])
+    return None, 0
+
+
+def estado_para_render(estado, forzada=None, aviso=None, charla=None):
+    """Copia del estado lista para voz_isla.render_superficie: el panel solo lo gobierna decidir_escena.
+    charla ("on" | "off" | "pausa"): fija el estado visual como el botón y decide si va la tira del oído."""
+    d = dict(estado or {})
+    if charla is not None:
+        d["estado"] = estado_boton(d, charla)
+        d["charla"] = charla
+    if aviso is not None or forzada == "aviso":
+        d["escena"] = "aviso"
+        d["datos"] = dict(aviso if aviso is not None else {"titulo": "Aviso", "texto": "Escena de prueba"})
+        return d
+    nombre, _ = decidir_escena(d, forzada)
+    d["escena"] = None
+    if nombre == "cinta":
+        d["escena"] = "cinta"
+    elif nombre and nombre == forzada:
+        if nombre in ("escuchando", "pensando"):
+            d["estado"] = nombre   # voz_isla abre esas dos escenas según el estado
+        else:
+            d["escena"] = nombre
+    elif nombre is None and d.get("estado") in ("escuchando", "pensando"):
+        d["estado"] = "oido"  # no pasa con decidir_escena actual; por si cambian las escenas disponibles
+    return d
+
+
+def geometria_boton():
+    """Rectángulo (x, y, w, h) enteros del botón charla en coordenadas de superficie: el más ancho de sus tres
+    estados, pegado al borde derecho de la fila (igual que dibujar_fila). Alto = BOTON_H (37)."""
+    I = _isla()
+    bw = I.ancho_boton_max()
+    bx = I.FILA_X + I.FILA_W - bw
+    cy = I.BARRA["y0"] + (I.BARRA["yb"] - I.BARRA["y0"]) / 2
+    x0, y0 = int(math.floor(bx)), int(math.floor(cy - I.BOTON_H / 2))
+    return (x0, y0, int(math.ceil(I.FILA_X + I.FILA_W)) - x0, int(math.ceil(cy + I.BOTON_H / 2)) - y0)
+
+
+def geometria_apagar_cinta():
+    """Rectángulo (x, y, w, h) del botón redondo de apagado de la tira, en coordenadas de superficie (con 4 px de margen)."""
+    I = _isla()
+    bx, by, bs = I.cinta_geometria()["boton"]
+    x0 = I.CX - I.CINTA_W / 2.0 + bx
+    y0 = I.BARRA["yb"] + by
+    return (int(math.floor(x0)) - 4, int(math.floor(y0)) - 4, int(math.ceil(bs)) + 8, int(math.ceil(bs)) + 8)
+
+
+def calcular_region_entrada(ph=0.0, pw=None, boton=True):
+    """Rectángulos (x, y, w, h) que reciben clics: el botón charla y el panel visible (envolvente con filetes).
+    Todo lo demás deja pasar el clic a la barra de Noctalia."""
+    I = _isla()
+    pw = I.PW if pw is None else pw
+    rects = [geometria_boton()] if boton else []
+    if ph is not None and ph > 0.5:
+        yb = I.BARRA["yb"]
+        x0 = max(0, int(math.floor(I.CX - pw / 2 - I.FILETE)))
+        x1 = min(SW, int(math.ceil(I.CX + pw / 2 + I.FILETE)))
+        y1 = min(SH, int(math.ceil(yb + ph)))
+        rects.append((x0, yb, x1 - x0, y1 - yb))
+    return rects
+
+
+def boton_aviso_en(datos, x, y):
+    """Índice del botón del aviso bajo (x, y) de superficie, o None. Sin botones -> None."""
+    I = _isla()
+    g = I.aviso_geometria(datos)
+    ox, oy = I.CX - I.PW / 2, I.BARRA["yb"]
+    for i, (bx, by, bw, bh) in enumerate(g["botones"]):
+        if bx + ox <= x <= bx + ox + bw and by + oy <= y <= by + oy + bh:
+            return i
+    return None
+
+
+def en_panel(ph, pw, x, y):
+    I = _isla()
+    yb = I.BARRA["yb"]
+    return I.CX - pw / 2 <= x <= I.CX + pw / 2 and yb <= y <= yb + ph
+
+
+def en_rects(rects, x, y):
+    return any(rx <= x < rx + rw and ry <= y < ry + rh for rx, ry, rw, rh in rects)
+
+
+def estado_boton(estado, charla):
+    """Estado visual del botón: "apagada" (contorno) / "oido" (invertido con barras) / "pausada" (punteado).
+    estado: dict de estado_efectivo; charla: "on" | "pausa" | "off" (la charla real, por pid + charla.pausa)."""
+    e = (estado or {}).get("estado", "oido")
+    if charla == "pausa":
+        return "pausada"
+    if charla == "off":
+        return "apagada" if e in ("oido", "listo", "pausada", "apagada") else e
+    return "oido" if e in ("apagada", "pausada", "listo") else e
+
+
+def accion_boton(charla):
+    """Qué hace el clic (charla = "on" | "off" | "pausa"): pausada -> "seguir" (borra charla.pausa);
+    encendida -> "apagar" (corta voz-escucha); apagada -> "encender" (lanza voz-escucha). NUNCA cierra la burbuja."""
+    if charla == "pausa":
+        return "seguir"
+    return "apagar" if charla == "on" else "encender"
+
+
+class Charla:
+    """Modo charla (oído abierto) dentro de la burbuja residente: encendido = voz-escucha vivo.
+    lanzar/cortar se inyectan para probarlo sin procesos reales."""
+
+    def __init__(self, lanzar=None, cortar=None):
+        self._lanzar = lanzar or (lambda: lanzar_oido())
+        self._cortar = cortar or (lambda o: cortar_oido(o))
+        self.quiere = False
+        self.oido = None
+
+    def encender(self):
+        if not self.quiere:
+            self.quiere = True
+            self.oido = self._lanzar()
+        return self.quiere
+
+    def apagar(self):
+        self.quiere = False
+        oido, self.oido = self.oido, None
+        self._cortar(oido)
+        return self.quiere
+
+    def alternar(self):
+        return self.apagar() if self.quiere else self.encender()
+
+    def modo(self):
+        return "off" if not self.quiere else "pausa" if voz_estado.esta_pausada() else "on"
+
+    def clic(self):
+        nombre = accion_boton(self.modo())
+        if nombre == "seguir":
+            voz_estado.seguir()
+        elif nombre == "apagar":
+            self.apagar()
+        else:
+            self.encender()
+        return nombre
+
+
+def path_pedido_alternar():
+    return os.path.join(voz_estado.directorio(), PEDIDO_ALTERNAR_ARCHIVO)
+
+
+def pedir_alternar():
+    """--alternar con la burbuja viva: deja un pedido (contenido único) para que ella alterne la charla."""
+    asegurar_runtime()
+    try:
+        with open(path_pedido_alternar() + ".tmp", "w", encoding="utf-8") as f:
+            f.write(f"{time.time_ns()}\n")
+        os.replace(path_pedido_alternar() + ".tmp", path_pedido_alternar())
+        return True
+    except OSError:
+        return False
+
+
+def leer_pedido_alternar():
+    try:
+        with open(path_pedido_alternar(), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def escribir_modo_charla(modo):
+    try:
+        asegurar_runtime()
+        with open(os.path.join(voz_estado.directorio(), MODO_CHARLA_ARCHIVO), "w", encoding="utf-8") as f:
+            f.write(modo + "\n")
+    except OSError:
+        pass
+
+
+def necesita_60(estado, ctx, t, forzada=False):
+    """¿Hace falta animar a 60 cuadros? panel moviéndose, escuchando/pensando/hablando, texto rotando, escena forzada."""
+    I = _isla()
+    if forzada or (estado or {}).get("estado") in ("escuchando", "pensando", "hablando"):
+        return True
+    if not (ctx.ph.quieto() and ctx.pw.quieto()) or ctx.escena:
+        return True
+    return (t % I.ROTA_CADA) < I.ROTA_DUR + 0.05
+
+
+def leer_nivel_mic(ruta=None):
+    """Nivel 0..1 como lo lee la burbuja vieja (raíz del valor crudo)."""
+    ruta = ruta or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "hyprwhspr", "audio_level")
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            return min(1.0, math.sqrt(max(0.0, float(f.read().strip() or 0))))
+    except (OSError, ValueError):
+        return 0.0
+
+
+def leer_parcial():
+    try:
+        with open(os.path.join(voz_estado.directorio(), "parcial.txt"), encoding="utf-8") as f:
+            return f.read().strip()[-200:]
+    except OSError:
+        return ""
+
+
+def completar_estado(estado):
+    """Agrega nivel_mic y parcial (pildora.json manda; si no hay, parcial.txt) mientras se escucha."""
+    d = dict(estado or {})
+    if d.get("estado") == "escuchando":
+        d["nivel_mic"] = leer_nivel_mic()
+        if not d.get("parcial"):
+            p = leer_parcial()
+            if p:
+                d["parcial"] = p
+    return d
+
+
+def leer_forzada(ahora=None):
+    """Nombre de la escena forzada vigente (archivo isla.escena) o None."""
+    ahora = time.time() if ahora is None else ahora
+    try:
+        with open(os.path.join(voz_estado.directorio(), ESCENA_FORZADA_ARCHIVO), encoding="utf-8") as f:
+            nombre, hasta = f.read().split()
+        return nombre if float(hasta) > ahora else None
+    except (OSError, ValueError):
+        return None
+
+
+def parsear_cli(argv):
+    """-> dict(accion=..., ...) o dict(accion="uso", error=...)."""
+    a = list(argv)
+    if not a:
+        return {"accion": "abrir"}
+    if a[0] in ("-h", "--help", "help"):
+        return {"accion": "uso"}
+    if a[0] in ("--cerrar", "--alternar", "--prueba"):
+        return {"accion": a[0][2:]} if len(a) == 1 else {"accion": "uso", "error": "sobran argumentos"}
+    if a[0] == "--aviso":
+        return {"accion": "aviso"} if len(a) == 1 else {"accion": "uso", "error": "--aviso no lleva argumentos"}
+    if a[0] == "--cerrar-aviso":
+        if len(a) > 2:
+            return {"accion": "uso", "error": "uso: --cerrar-aviso [ID]"}
+        return {"accion": "cerrar_aviso", "id": a[1] if len(a) == 2 else "aviso"}
+    if a[0] == "--render-png":
+        return {"accion": "render", "args": a[1:]}
+    if a[0] == "--estado":
+        if len(a) != 2:
+            return {"accion": "uso", "error": "--estado pide un estado"}
+        e = a[1].strip().lower()
+        if e in ESTADOS_VIEJOS:   # palabras de la burbuja vieja (reposo, dictando): se aceptan tal cual
+            return {"accion": "estado", "estado": ESTADOS_VIEJOS[e], "viejo": e}
+        if e not in ESTADOS_CLI:
+            return {"accion": "uso", "error": f"estado inválido: {a[1]} (válidos: {', '.join(ESTADOS_CLI)})"}
+        return {"accion": "estado", "estado": e}
+    if a[0] == "--escena":
+        if len(a) not in (2, 4) or (len(a) == 4 and a[2] != "--seg"):
+            return {"accion": "uso", "error": "uso: --escena NOMBRE [--seg N]"}
+        seg = 5.0
+        if len(a) == 4:
+            try:
+                seg = float(a[3])
+            except ValueError:
+                return {"accion": "uso", "error": "--seg pide un número"}
+            if not (0 < seg <= 3600):
+                return {"accion": "uso", "error": "--seg fuera de rango (0-3600)"}
+        return {"accion": "escena", "escena": a[1].strip().lower(), "seg": seg}
+    return {"accion": "uso", "error": f"argumento desconocido: {a[0]}"}
+
+
+# ================================================================ archivos, pid, log
+def path_pid():
+    return os.path.join(voz_estado.directorio(), "isla.pid")
+
+
+def path_pid_compat():
+    """esfera.pid: lo leen la app (_burbuja_abierta), voz-tarjeta y lexa-chequeo; lo escribimos también."""
+    return os.path.join(voz_estado.directorio(), "esfera.pid")
+
+
+def path_aviso():
+    return os.path.join(voz_estado.directorio(), "esfera.aviso")
+
+
+def path_pid_aviso():
+    return os.path.join(voz_estado.directorio(), "esfera-aviso.pid")
+
+
+def path_estado():
+    return voz_estado.ruta_viejo()   # esfera.estado
+
+
+def asegurar_runtime():
+    d = voz_estado.directorio()
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
+def leer_pid(path=None):
+    try:
+        with open(path or path_pid(), encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _vivo(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+NOMBRES_BURBUJA = (b"voz-isla", b"voz-esfera")
+
+
+def es_voz_isla(pid):
+    """El proceso es una burbuja nuestra (voz-isla) o la vieja (voz-esfera): por /proc/<pid>/cmdline."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            raw = f.read()
+        return any(n in raw for n in NOMBRES_BURBUJA)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+es_voz_esfera = es_voz_isla
+
+
+def _unlink(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _escribir_pid(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}\n")
+
+
+def guardar_pid():
+    """isla.pid y esfera.pid (compatibilidad), los dos con nuestro pid."""
+    asegurar_runtime()
+    for ruta in (path_pid(), path_pid_compat()):
+        try:
+            _escribir_pid(ruta)
+        except OSError:
+            pass
+
+
+def borrar_pid_si_mio():
+    for ruta in (path_pid(), path_pid_compat()):
+        if leer_pid(ruta) == os.getpid():
+            _unlink(ruta)
+
+
+def ya_hay_isla():
+    """Hay una burbuja viva (esta u otra, o la vieja por esfera.pid). Limpia los pid huérfanos."""
+    hay = False
+    for ruta in (path_pid(), path_pid_compat()):
+        pid = leer_pid(ruta)
+        if pid is None:
+            _unlink(ruta)
+        elif pid == os.getpid():
+            continue
+        elif es_voz_isla(pid) and _vivo(pid):
+            hay = True
+        else:
+            _unlink(ruta)
+    return hay
+
+
+ya_hay_esfera = ya_hay_isla
+
+
+def cerrar_isla():
+    for ruta in (path_pid(), path_pid_compat()):
+        pid = leer_pid(ruta)
+        if pid is not None and pid != os.getpid() and es_voz_isla(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(20):
+                if not _vivo(pid):
+                    break
+                time.sleep(0.05)
+        if pid != os.getpid():
+            _unlink(ruta)
+    return 0
+
+
+cerrar_esfera = cerrar_isla
+
+
+def cortar_isla_suelta():
+    """Al prender la burbuja, la que abrió un aviso se va: los que esperan respuesta vuelven a preguntar."""
+    pid = leer_pid(path_pid_aviso())
+    if pid and pid != os.getpid() and es_voz_isla(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- oído (voz-escucha)
+def ruta_escucha():
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), "voz-escucha")
+
+
+def lanzar_oido(ruta=None):
+    """voz-escucha vive lo mismo que la burbuja: si no está instalado, la burbuja igual se ve.
+    VOZ_ESFERA_PID = nuestro pid (voz-escucha se corta solo si su padre ya no es ese)."""
+    ruta = ruta or ruta_escucha()
+    env = {k: val for k, val in os.environ.items() if k != "LD_PRELOAD"}
+    env["VOZ_ESFERA_PID"] = str(os.getpid())
+    try:
+        return subprocess.Popen([ruta], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, env=env)
+    except OSError:
+        return None
+
+
+def cortar_oido(oido):
+    if oido is None:
+        return
+    try:
+        oido.terminate()   # sin esperarlo: la ventana se cierra ya; voz-escucha termina solo
+    except OSError:
+        pass
+
+
+def registrar_fallos():
+    """Si la ventana se muere de golpe (GTK, Wayland), que quede escrito por qué en isla.err."""
+    import atexit
+    import faulthandler
+    try:
+        asegurar_runtime()
+        f = open(os.path.join(voz_estado.directorio(), "isla.err"), "a", buffering=1, encoding="utf-8")
+        os.dup2(f.fileno(), 2)
+        faulthandler.enable(f)
+        sello = lambda que: f.write(f"{time.strftime('%F %T')} pid={os.getpid()} {que}\n")
+        sello(f"abre {sys.argv[1:]}")
+        atexit.register(sello, "cierra normal")
+        registrar_fallos.archivo = f
+    except OSError:
+        pass
+
+
+def precargar_layer_shell():
+    """gtk4-layer-shell debe cargarse antes que libwayland: se reinicia este mismo script con LD_PRELOAD."""
+    if "libgtk4-layer-shell" in os.environ.get("LD_PRELOAD", "") or os.environ.get("VOZ_ISLA_PRECARGA") == "1":
+        return
+    lib = next((os.path.realpath(p) for p in (  # Arch / Fedora y openSUSE / Debian y Ubuntu
+        "/usr/lib/libgtk4-layer-shell.so.0", "/usr/lib64/libgtk4-layer-shell.so.0",
+        f"/usr/lib/{os.uname().machine}-linux-gnu/libgtk4-layer-shell.so.0") if os.path.isfile(p)), "")
+    if not os.path.isfile(lib):
+        return
+    env = dict(os.environ, VOZ_ISLA_PRECARGA="1",
+               LD_PRELOAD=" ".join(x for x in (lib, os.environ.get("LD_PRELOAD", "")) if x))
+    try:
+        os.execve(sys.executable, [sys.executable, os.path.realpath(__file__), *sys.argv[1:]], env)
+    except OSError:
+        pass
+
+
+def charla_real():
+    """"on" | "pausa" | "off": pid de modo-charla.pid vivo (y que sea voz-modo-charla) + charla.pausa."""
+    pid = leer_pid(os.path.join(voz_estado.directorio(), "modo-charla.pid"))
+    if not pid or not _vivo(pid):
+        return "off"
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if b"voz-modo-charla" not in f.read():
+                return "off"
+    except OSError:
+        return "off"
+    return "pausa" if voz_estado.esta_pausada() else "on"
+
+
+# ================================================================ avisos (contrato de esfera.aviso)
+def escribir_resp(ruta, valor):
+    """Respuesta atómica (tmp + rename) para quien espera la confirmación."""
+    if not ruta:
+        return False
+    try:
+        with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+            f.write(valor)
+        os.replace(ruta + ".tmp", ruta)
+        return True
+    except OSError:
+        return False
+
+
+class Avisos:
+    """Cola y vida de los avisos. Contrato de esfera.aviso (JSON): titulo, texto, segundos, id, botones[<=2], resp;
+    {"cerrar": id} cierra el aviso con ese id (si es pregunta cuenta como "no"). Botón 1 -> "no", botón 2 -> "si"
+    (con un solo botón: "si"); "resp" es el archivo donde se escribe. Sin tope de tiempo solo las preguntas."""
+
+    def __init__(self):
+        self.actual = None      # dict del aviso en pantalla
+        self.cola = []
+        self.hasta = 0.0
+        self.mtime = None
+
+    # ---- lectura del archivo
+    def revisar(self, ruta=None, ahora=None):
+        ruta = ruta or path_aviso()
+        ahora = time.monotonic() if ahora is None else ahora
+        try:
+            mt = os.stat(ruta).st_mtime_ns
+        except OSError:
+            return
+        if mt == self.mtime:
+            return
+        self.mtime = mt
+        try:
+            with open(ruta, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return
+        if isinstance(d, dict):
+            self.recibir(d, ahora)
+
+    def recibir(self, d, ahora):
+        if d.get("cerrar"):
+            if self.actual and str(d["cerrar"]) == self.actual["id"]:
+                if self.actual["botones"]:
+                    self.responder("no")
+                self.hasta = 0.0
+            return
+        resp = d.get("resp")
+        if resp:
+            if (self.actual and resp == self.actual["resp"]) or any(c.get("resp") == resp for c in self.cola):
+                return  # el que pregunta repitió su pedido: ya está
+            escribir_resp(resp + ".visto", "1")
+        if self.actual and self.actual["botones"]:  # no se pisa una pregunta abierta: sigue cuando la contesten
+            self.cola.append(d)
+            return
+        self.mostrar(d, ahora)
+
+    def mostrar(self, d, ahora):
+        botones = [str(b) for b in (d.get("botones") or [])][:2]
+        self.actual = {"titulo": str(d.get("titulo") or ""), "texto": str(d.get("texto") or ""), "botones": botones,
+                       "id": str(d.get("id") or "aviso"), "resp": d.get("resp")}
+        try:
+            seg = float(d.get("segundos") or 0)
+        except (TypeError, ValueError):
+            seg = 0.0
+        self.hasta = float("inf") if botones and seg <= 0 else ahora + max(1.0, seg or 4.0)
+
+    # ---- acciones
+    def responder(self, valor):
+        a = self.actual
+        if a is None:
+            return
+        ruta, a["resp"], a["botones"] = a["resp"], None, []
+        escribir_resp(ruta, valor)
+        self.hasta = 0.0
+
+    def clic_boton(self, i):
+        """Índice del botón tocado (0 = primero) -> "no" (primero de dos) / "si"."""
+        n = len((self.actual or {}).get("botones") or [])
+        if not n:
+            return False
+        self.responder(("no", "si")[-n:][i])
+        return True
+
+    def cerrar_si_sin_botones(self):
+        if self.actual and not self.actual["botones"]:
+            self.hasta = 0.0
+
+    def paso(self, ahora):
+        """Vencimientos: una pregunta vencida cuenta como "no"; luego sigue la cola. True si hay aviso en pantalla."""
+        if self.actual and self.actual["botones"] and ahora >= self.hasta:
+            self.responder("no")
+        if self.actual and ahora >= self.hasta:
+            self.actual = None
+            if self.cola:
+                self.mostrar(self.cola.pop(0), ahora)
+        return self.actual is not None
+
+    def datos(self):
+        """Lo que dibuja la escena aviso, o None."""
+        a = self.actual
+        return None if a is None else {"titulo": a["titulo"], "texto": a["texto"], "botones": list(a["botones"])}
+
+    def ocupado(self):
+        return self.actual is not None or bool(self.cola)
+
+
+def escribir_aviso(d, ruta=None):
+    ruta = ruta or path_aviso()
+    asegurar_runtime()
+    try:
+        with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(ruta + ".tmp", ruta)
+        return True
+    except OSError:
+        return False
+
+
+# ================================================================ GTK (no se puede probar sin pantalla)
+CSS = """
+window.lexa-isla { background-color: transparent; background-image: none; box-shadow: none; }
+"""
+
+
+def usar_xwayland(env, gi=None):
+    """Wayland sin layer-shell instalado (Pop!_OS 24.04 COSMIC: Ubuntu 24.04 no lo empaqueta): la burbuja va por
+    XWayland, sin gestor de ventanas, para quedar arriba y centrada; como ventana Wayland común el compositor le pone
+    barra de título y la tira al medio. GNOME no (ahí va como ventana sin bordes) ni sin XWayland."""
+    if not env.get("WAYLAND_DISPLAY") or not env.get("DISPLAY"):
+        return False
+    backend = (env.get("GDK_BACKEND") or "").strip()
+    if backend and not backend.startswith("wayland"):   # COSMIC exporta "wayland,x11"; otra cosa la eligió alguien
+        return False
+    escritorio = (env.get("XDG_CURRENT_DESKTOP") or "").lower()
+    if "gnome" in escritorio or env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    if gi is None:
+        return True
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")   # solo mira que esté instalado (no carga GTK)
+        return False
+    except ValueError:
+        return True
+
+
+def usar_x11_gnome(env):
+    """GNOME en Wayland no tiene layer-shell: como ventana Wayland común la burbuja queda debajo de cualquier ventana
+    maximizada. Por XWayland, mutter la trata como un panel (DOCK): encima de todo y con su franja reservada."""
+    if not env.get("WAYLAND_DISPLAY") or not env.get("DISPLAY") or env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    if (env.get("GDK_BACKEND") or "").strip():   # alguien eligió el backend a mano
+        return False
+    return "gnome" in (env.get("XDG_CURRENT_DESKTOP") or "").lower()
+
+
+def cargar_gtk():
+    """Importa GTK4 + Gtk4LayerShell + PangoCairo. Lanza RuntimeError con mensaje claro si falta algo."""
+    os.environ.setdefault("GSK_RENDERER", "cairo")  # todo se dibuja con Cairo: el renderizador cairo gasta menos
+    try:
+        import gi
+        if usar_xwayland(os.environ, gi):
+            os.environ["GDK_BACKEND"] = "x11"
+            os.environ["LEXA_ISLA_XWAYLAND"] = "1"
+        elif usar_x11_gnome(os.environ):
+            os.environ["GDK_BACKEND"] = "x11"
+            os.environ["LEXA_ISLA_GNOME"] = "1"
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk, PangoCairo  # noqa: F401
+        import cairo  # noqa: F401
+    except (ImportError, ValueError) as e:
+        raise RuntimeError(f"falta GTK4 / PangoCairo: {e}") from e
+    # Sin layer-shell (GNOME, o la librería no está): la burbuja sale como ventana común sin bordes, no desaparece.
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell
+        if not Gtk4LayerShell.is_supported():
+            Gtk4LayerShell = None
+    except (ImportError, ValueError):
+        Gtk4LayerShell = None
+    if Gtk4LayerShell is None:
+        print("voz-isla: el escritorio no soporta layer-shell: la burbuja va como ventana común", file=sys.stderr)
+    return Gtk, Gdk, GLib, Gio, Gtk4LayerShell, cairo
+
+
+def aplicar_css(Gtk, Gdk):
+    display = Gdk.Display.get_default()
+    if display is None:
+        raise RuntimeError("sin display")
+    prov = Gtk.CssProvider()
+    try:
+        prov.load_from_string(CSS)          # GTK >= 4.12
+    except AttributeError:
+        prov.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_display(display, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+
+def preparar_layer_shell(Gtk4LayerShell, win, reservar=0):
+    """900x970, anclada SOLO arriba (centrada en x), OVERLAY, sin foco. exclusive_zone -1: ignora la zona de la
+    barra y toma y desde el borde de pantalla (así y=14..83 de la geometría coincide con la barra); no reserva nada."""
+    L = Gtk4LayerShell
+    L.init_for_window(win)
+    L.set_namespace(win, NS)
+    L.set_layer(win, L.Layer.OVERLAY)
+    L.set_keyboard_mode(win, L.KeyboardMode.NONE)
+    # reservar > 0 (fuera de Hyprland, burbuja residente): el compositor deja libre esa franja de arriba y las
+    # ventanas van debajo; en Hyprland la barra ya reserva su lugar y la isla se monta encima (-1).
+    L.set_exclusive_zone(win, reservar if reservar > 0 else -1)
+    for borde in (L.Edge.LEFT, L.Edge.RIGHT, L.Edge.BOTTOM):
+        L.set_anchor(win, borde, False)
+        L.set_margin(win, borde, 0)
+    L.set_anchor(win, L.Edge.TOP, True)
+    L.set_margin(win, L.Edge.TOP, 0)
+
+
+def aplicar_region_entrada(win, cairo, rects):
+    """Gdk.Surface.set_input_region con cairo.Region (GTK4): solo esos rectángulos reciben clics."""
+    surf = win.get_surface()
+    if surf is None:
+        return False
+    reg = cairo.Region()
+    for x, y, w, h in rects:
+        reg.union(cairo.RectangleInt(x, y, w, h))
+    surf.set_input_region(reg)
+    return True
+
+
+def mostrar(suelta=False, charla=None):
+    """charla: instancia de Charla (burbuja residente); None en la burbuja suelta de avisos (sin botón ni micrófono)."""
+    Gtk, Gdk, GLib, Gio, Gtk4LayerShell, cairo = cargar_gtk()
+    import voz_isla as I
+    aplicar_css(Gtk, Gdk)
+    S = {"estado": {"estado": "oido"}, "boton": "apagada", "charla": "off", "forzada": None,
+         "rects": None, "tick": None, "t0": time.monotonic(), "ctx": I.Ctx(), "cuadros": 0,
+         "avisos": Avisos(), "vio_aviso": False, "pedido": leer_pedido_alternar(), "modo_pub": None,
+         "oido_desde": None}
+    AV = S["avisos"]
+    if not suelta:
+        _unlink(path_aviso())   # un aviso viejo no revive al prender la burbuja
+    app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)  # la instancia única la da el pid
+
+    def activate(_app):
+        win = Gtk.Window(application=app)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_title("Lexa Isla")
+        win.remove_css_class("background")
+        win.add_css_class("lexa-isla")
+        if Gtk4LayerShell is not None:
+            preparar_layer_shell(Gtk4LayerShell, win,
+                                 reservar=(I.BARRA["yb"] + 4) if (I.FILA_CON_FONDO and not suelta) else 0)
+        else:
+            try:   # X11 (Cinnamon, XFCE, MATE...): centrada arriba, encima de todo y fuera de la barra de tareas
+                import voz_x11
+                # la burbuja residente reserva su franja (las ventanas van debajo); la suelta de avisos, no
+                reserva = None if suelta else (int(I.FILA_X), int(I.FILA_X + I.FILA_W), I.BARRA["yb"] + 4)
+                voz_x11.preparar(win, Gdk, GLib, SW, reserva, xwayland=bool(os.environ.get("LEXA_ISLA_XWAYLAND")),
+                                 bajo_panel=bool(os.environ.get("LEXA_ISLA_GNOME")))
+            except Exception as e:   # noqa: BLE001 — sin X11 la burbuja sigue como ventana común
+                print(f"voz-isla: no pude ubicarla en X11: {e}", file=sys.stderr)
+
+        da = Gtk.DrawingArea()
+        da.set_content_width(SW)
+        da.set_content_height(SH)
+        da.set_hexpand(False)
+        da.set_vexpand(False)
+        win.set_child(da)
+
+        def dibujar(_area, cr, w, h):
+            # fondo totalmente transparente y luego el cuadro
+            cr.set_operator(cairo.OPERATOR_CLEAR)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            est = estado_para_render(S["estado"], S["forzada"], AV.datos(), charla=S["charla"])
+            if not suelta:
+                est = _con_boton(est)
+            I.render_superficie(cr, est, time.monotonic() - S["t0"], S["ctx"], fila=not suelta)
+            S["cuadros"] += 1
+            actualizar_region()
+
+        def _con_boton(est):
+            # el botón sigue al modo charla ("on"/"off"/"pausa"); el Nudo, a estado_boton: lavanda girando con la
+            # charla encendida, tenue (apagada) o gris (pausada). Escuchando/pensando/hablando no se tocan.
+            est["estado"] = S["boton"]
+            est["charla"] = S["charla"]
+            desde = S["oido_desde"]
+            est["oido_seg"] = 0.0 if desde is None else time.monotonic() - desde   # tiempo del oído (la tira lo muestra)
+            return est
+
+        da.set_draw_func(dibujar)
+
+        def actualizar_region():
+            ctx = S["ctx"]
+            rects = calcular_region_entrada(ctx.ph.valor, ctx.pw.valor, boton=not suelta)
+            if rects != S["rects"] and aplicar_region_entrada(win, cairo, rects):
+                S["rects"] = rects
+
+        # --- clic: solo cuenta dentro del botón (el resto ni llega: la región de entrada lo deja pasar)
+        def al_clic(_g, _n, x, y):
+            datos = AV.datos()
+            if datos is not None and en_panel(S["ctx"].ph.valor, S["ctx"].pw.valor, x, y):
+                i = boton_aviso_en(datos, x, y)
+                if i is not None:
+                    AV.clic_boton(i)
+                else:
+                    AV.cerrar_si_sin_botones()   # tocar el texto cierra el aviso; una pregunta espera su botón
+                refrescar()
+            elif not suelta and S["charla"] == "on" and S["ctx"].escena == "cinta" and en_rects([geometria_apagar_cinta()], x, y):
+                charla.clic()          # encendida -> apagar: corta el oído, igual que el botón Charla
+                refrescar()
+            elif not suelta and en_rects([geometria_boton()], x, y):
+                charla.clic()
+                refrescar()
+
+        clic = Gtk.GestureClick()
+        clic.set_button(1)
+        clic.connect("released", al_clic)
+        da.add_controller(clic)
+
+        # --- bucle de cuadros: 60 con tick mientras haya animación; en reposo, un timer a ~15 cuadros
+        def tick(_w, _clock):
+            t = time.monotonic() - S["t0"]
+            if not necesita_60(S["estado"], S["ctx"], t, bool(S["forzada"]) or AV.ocupado()):
+                S["tick"] = None
+                return GLib.SOURCE_REMOVE
+            da.queue_draw()
+            return GLib.SOURCE_CONTINUE
+
+        def pedir_tick():
+            if S["tick"] is None:
+                S["tick"] = da.add_tick_callback(tick)
+
+        def reposo():
+            if S["tick"] is None:
+                da.queue_draw()
+            return GLib.SOURCE_CONTINUE
+
+        GLib.timeout_add(int(1000 / FPS_REPOSO), reposo)
+
+        # --- estado en vivo cada 100 ms
+        def refrescar():
+            S["forzada"] = leer_forzada()
+            AV.revisar()
+            if AV.paso(time.monotonic()):
+                S["vio_aviso"] = True
+            elif suelta and (S["vio_aviso"] or time.monotonic() - S["t0"] > 8) and not AV.ocupado() \
+                    and S["ctx"].escena is None:
+                app.quit()   # la burbuja suelta se va cuando el aviso ya se cerró del todo
+                return GLib.SOURCE_REMOVE
+            if charla is not None:
+                ped = leer_pedido_alternar()
+                if ped != S["pedido"]:
+                    S["pedido"] = ped
+                    charla.alternar()      # SUPER+SHIFT+L: alterna la charla, la burbuja sigue ahí
+            S["charla"] = "off" if charla is None else charla.modo()
+            encendido = S["charla"] in ("on", "pausa")   # el tiempo del oído corre con la charla encendida (pausa incluida)
+            if not encendido:
+                S["oido_desde"] = None
+            elif S["oido_desde"] is None:
+                S["oido_desde"] = time.monotonic()
+            if charla is not None and S["charla"] != S["modo_pub"]:
+                S["modo_pub"] = S["charla"]
+                escribir_modo_charla(S["charla"])
+            S["estado"] = {"estado": "oido"} if suelta else completar_estado(voz_estado.estado_efectivo())
+            S["boton"] = estado_boton(S["estado"], S["charla"])
+            if necesita_60(S["estado"], S["ctx"], time.monotonic() - S["t0"], bool(S["forzada"]) or AV.ocupado()):
+                pedir_tick()
+            return GLib.SOURCE_CONTINUE
+
+        refrescar()
+        GLib.timeout_add(POLL_MS, refrescar)
+
+        # --- salir limpio con TERM/INT (señales de Unix dentro del bucle de GLib)
+        def salir():
+            app.quit()
+            return GLib.SOURCE_REMOVE
+
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, salir)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, salir)
+
+        win.present()
+
+    app.connect("activate", activate)
+    return app.run(None)
+
+
+# ================================================================ CLI
+def json_prueba():
+    I = _isla()
+    return json.dumps({
+        "superficie": [SW, SH], "namespace": NS, "capa": "overlay", "ancla": "top",
+        "pid_path": path_pid(), "pid_compat_path": path_pid_compat(), "aviso_path": path_aviso(),
+        "pid_aviso_path": path_pid_aviso(), "estado_path": voz_estado.ruta_pildora(), "pausa_path": voz_estado.ruta_pausa(),
+        "boton": list(geometria_boton()), "k": _isla().K, "fila": [_isla().FILA_X, _isla().FILA_W],
+        "barra": _isla().BARRA, "escenas": sorted(I.ESCENAS),
+        "fps": {"activo": FPS_ACTIVO, "reposo": FPS_REPOSO}, "poll_ms": POLL_MS,
+    }, ensure_ascii=False)
+
+
+def uso(error=None):
+    if error:
+        print(f"voz-isla: {error}", file=sys.stderr)
+    print("uso: voz-isla | --cerrar | --alternar | --estado ESTADO | --prueba | --escena NOMBRE [--seg N] | "
+          "--aviso | --cerrar-aviso [ID] | --render-png ESCENA SALIDA.png [--t SEG] [--estado E] "
+          "[--titulo T] [--texto T] [--boton B]...", file=sys.stderr)
+    return 2
+
+
+def publicar_estado(e, viejo=None):
+    voz_estado.publicar(estado=e)
+    # esfera.estado (viejo) solo entiende sus 6 palabras
+    inv = {"oido": "reposo", "apagada": "reposo", "pausada": "reposo"}
+    if viejo:
+        inv[e] = viejo
+    try:
+        asegurar_runtime()
+        with open(voz_estado.ruta_viejo(), "w", encoding="utf-8") as f:
+            f.write(inv.get(e, e) + "\n")
+    except OSError:
+        pass
+    return e
+
+
+def forzar_escena(nombre, seg):
+    if nombre not in _isla().ESCENAS:
+        print(f"voz-isla: la escena {nombre!r} no existe; se ignora", file=sys.stderr)
+        return 0
+    asegurar_runtime()
+    ruta = os.path.join(voz_estado.directorio(), ESCENA_FORZADA_ARCHIVO)
+    fd = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{nombre} {time.time() + seg}\n")
+    return 0
+
+
+def abrir():
+    """Burbuja residente. El modo charla arranca ENCENDIDO (lanza voz-escucha); --cerrar apaga todo."""
+    if ya_hay_isla():
+        return 0
+    try:
+        precargar_layer_shell()
+        cargar_gtk()  # falla rápido y claro (stderr real, código 1) si falta algo, antes de dejar el pid
+        registrar_fallos()
+        cortar_isla_suelta()
+        guardar_pid()
+        charla = Charla()
+        charla.encender()
+        try:
+            return mostrar(charla=charla)
+        finally:
+            charla.apagar()
+            borrar_pid_si_mio()
+    except Exception as e:  # noqa: BLE001
+        print(f"voz-isla: {e}", file=sys.stderr)
+        borrar_pid_si_mio()
+        return 1
+
+
+def abrir_aviso():
+    """Burbuja apagada: aparece para un aviso, sin micrófono, y se va. Si hay burbuja o ya hay una suelta, no hace nada."""
+    if ya_hay_isla():
+        return 0
+    otro = leer_pid(path_pid_aviso())
+    if otro and otro != os.getpid() and es_voz_isla(otro) and _vivo(otro):
+        return 0
+    try:
+        precargar_layer_shell()
+        cargar_gtk()
+        registrar_fallos()
+        asegurar_runtime()
+        ruta = path_pid_aviso()
+        _escribir_pid(ruta)
+        try:
+            return mostrar(suelta=True)
+        finally:
+            if leer_pid(ruta) == os.getpid():
+                _unlink(ruta)
+    except Exception as e:  # noqa: BLE001
+        print(f"voz-isla: {e}", file=sys.stderr)
+        return 1
+
+
+def cerrar_aviso(ident):
+    return 0 if escribir_aviso({"cerrar": ident}) else 1
+
+
+def render_png(argv):
+    """--render-png ESCENA SALIDA.png [--t SEG] [--estado E] [--titulo T] [--texto T] [--boton B]...: sin pantalla."""
+    try:
+        import cairo as _cairo
+        import voz_isla as isla
+    except Exception as ex:  # noqa: BLE001
+        print(f"voz-isla: no puedo importar voz_isla/cairo: {ex}", file=sys.stderr)
+        return 3
+    pos, t, est, titulo, texto, botones = [], 2.0, None, None, None, []
+    i = 0
+    while i < len(argv):
+        k = argv[i]
+        if k in ("--t", "--estado", "--titulo", "--texto", "--boton") and i + 1 < len(argv):
+            v_ = argv[i + 1]
+            if k == "--t":
+                try:
+                    t = float(v_)
+                except ValueError:
+                    return uso("--t pide un número")
+            elif k == "--estado":
+                est = v_.strip().lower()
+            elif k == "--titulo":
+                titulo = v_
+            elif k == "--texto":
+                texto = v_.replace("\\n", "\n")
+            else:
+                botones.append(v_)
+            i += 2
+        else:
+            pos.append(k)
+            i += 1
+    if len(pos) != 2:
+        return uso()
+    escena, salida = pos
+    validos = ("oido", "pausada", "apagada", "escuchando", "pensando", "hablando")
+    if est is not None and est not in validos:
+        print(f"estado inválido: {est} (válidos: {', '.join(validos)})", file=sys.stderr)
+        return 2
+    if est is None:
+        est = escena if escena in ("escuchando", "pensando") else "oido"
+    estado = {
+        "estado": est, "modo": "charla", "nivel_mic": 0.5 + 0.4 * math.sin(t * 7),
+        "parcial": "abrí mi agenda de hoy y decime qué reuniones tengo por la tarde, "
+                   "y si hay alguna que se pise con el almuerzo con Ana avisame para moverla",
+        "palabras": 33, "pasos": ["Leyendo Google Calendar", "Calculando cuánto falta", "Armando la respuesta"], "paso": 1,
+        "datos": {"proximo_evento": "Reunión de equipo · 14:30", "ventana_activa": "Terminal — voz-lexa"},
+    }
+    if escena == "aviso":
+        estado["escena"] = "aviso"
+        estado["datos"] = {"titulo": titulo if titulo is not None else "Aviso",
+                           "texto": texto if texto is not None else "Listo, ya lo hice.", "botones": botones[:2]}
+    elif escena not in ("reposo", "escuchando", "pensando") and escena in isla.ESCENAS:
+        estado["escena"] = escena
+        if escena == "cinta":   # muestra de la tira: hora del oído, subtítulo (con --estado hablando) y una tabla
+            estado["oido_seg"] = 3725
+            estado["subtitulo"] = {"texto": "Hoy tenés tres cosas. A las diez entrás a trabajar, en poco más de una hora."}
+            estado["datos"]["tabla"] = {"titulo": "Agenda de hoy", "filas": [
+                {"hora": "10:00", "titulo": "Trabajo", "en": "en 1 h 4 min"},
+                {"hora": "17:00", "titulo": "Gym, tirón", "en": "en 8 h 4 min"},
+                {"hora": "18:30", "titulo": "Certificados", "en": "en 9 h 34 min"}]}
+    PW_ = isla.ANCHO_PANTALLA   # el PNG es de pantalla completa (1920 de ancho): x del PNG = x de pantalla
+    sf = _cairo.ImageSurface(_cairo.FORMAT_ARGB32, PW_, isla.SH)
+    cr = _cairo.Context(sf)
+    g = _cairo.LinearGradient(0, 0, PW_, isla.SH)  # fondo sintético gris oscuro con algo de variación
+    g.add_color_stop_rgb(0, 0.20, 0.22, 0.21)
+    g.add_color_stop_rgb(1, 0.34, 0.33, 0.38)
+    cr.set_source(g)
+    cr.paint()
+    cr.set_source_rgba(0.5, 0.5, 0.55, 0.35)
+    cr.rectangle(0, 300, PW_, 40)
+    cr.fill()
+    ctx = isla.Ctx()
+    cr.translate(isla.ORIGEN_X, 0)   # desde acá, coordenadas de superficie (la barra real queda en x 17..1903)
+    paso, k = 1 / 60.0, 0
+    while True:  # simula los cuadros desde 0 hasta t, para que el resorte llegue igual que en vivo
+        tt = min(k * paso, t)
+        cuadro = dict(estado, nivel_mic=0.5 + 0.4 * math.sin(tt * 7))
+        if tt >= t:
+            cr.save()
+            cr.rectangle(-isla.ORIGEN_X, 0, PW_, isla.BARRA["yb"])  # la barra simulada: misma forma, solo y<yb
+            cr.clip()
+            isla.camino_barra_y_panel(cr, ph=ctx.ph.valor, pw=ctx.pw.valor)
+            cr.set_source_rgba(*isla.VIDRIO)
+            cr.fill_preserve()
+            cr.set_source_rgba(*isla.BORDE)
+            cr.set_line_width(1)
+            cr.stroke()
+            cr.restore()
+            isla.render_superficie(cr, cuadro, tt, ctx)
+            break
+        isla.render_superficie(_cairo.Context(_cairo.ImageSurface(_cairo.FORMAT_ARGB32, 1, 1)), cuadro, tt, ctx)
+        k += 1
+    sf.write_to_png(salida)
+    print(salida)
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cli = parsear_cli(argv)
+    a = cli["accion"]
+    if a == "uso":
+        return uso(cli.get("error"))
+    if a == "alternar":
+        # con la burbuja viva: alterna el MODO CHARLA (no la cierra); sin burbuja: la abre (charla encendida)
+        return (0 if pedir_alternar() else 1) if ya_hay_isla() else abrir()
+    if a == "abrir":
+        return abrir()
+    if a == "prueba":
+        print(json_prueba())
+        return 0
+    if a == "cerrar":
+        return cerrar_isla()
+    if a == "estado":
+        publicar_estado(cli["estado"], cli.get("viejo"))
+        print(cli.get("viejo") or cli["estado"])
+        return 0
+    if a == "escena":
+        return forzar_escena(cli["escena"], cli["seg"])
+    if a == "aviso":
+        return abrir_aviso()
+    if a == "cerrar_aviso":
+        return cerrar_aviso(cli["id"])
+    if a == "render":
+        return render_png(cli["args"])
+    return uso()
+
+
+if __name__ == "__main__":
+    # antes de cargar nada pesado: reiniciar con layer-shell precargado si vamos a abrir ventana
+    _c = parsear_cli(sys.argv[1:])
+    if _c["accion"] in ("abrir", "alternar", "aviso") and not ya_hay_isla():
+        precargar_layer_shell()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        borrar_pid_si_mio()
+        sys.exit(1)

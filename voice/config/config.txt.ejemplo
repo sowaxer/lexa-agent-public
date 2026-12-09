@@ -1,0 +1,39 @@
+# Lexa: búsquedas en internet (voz-buscar). Zona general, sin dirección ni ubicación en tiempo real.
+# ZONA=tu ciudad y región (ej. Madrid, España)  (opcional; sin esto la búsqueda no usa zona)
+# LEXA_CIUDAD=tu ciudad  (para el clima)
+MAX_BUSQUEDAS=300
+AVISO_BUSQUEDAS=240
+
+# Lexa habla (voz-hablar, Piper local): 1 = prendido, 0 = apagado
+VOZ_HABLA=1
+
+# Lexa confirma en voz alta ("Listo, abrí gmail."): 1 = sí, 0 = no (errores y búsquedas hablan igual)
+VOZ_CONFIRMA=0
+
+# Lexa dice los errores en voz alta ("No entendí." / "No te escuché."): 1 = sí, 0 = no (queda solo el cartel)
+VOZ_ERRORES=0
+
+# Gasto de IA: precios en service/lexa_bot/precios.json; uso en
+# ~/.local/share/lexa-bot/uso.jsonl (LEXA_BOT_DATA). Proveedor y key: LEXA_IA_PROVEEDOR / LEXA_IA_KEY en ~/.config/voz/.env.
+
+# Modo charla (voz-charla): cuántos mensajes recuerda (6 = 3 idas y vueltas) y a los cuántos minutos sin hablar
+# se olvida de la charla
+CHARLA_TURNOS=6
+CHARLA_MINUTOS=10
+# Charla con búsqueda web Anthropic (web_search_20250305): 1 = sí (default), 0 = off
+CHARLA_INTERNET=1
+
+# Modo charla por voz ("hablar con Lexa"): sale solo a los CHARLA_SILENCIO segundos sin que hables, y como máximo
+# CHARLA_MAX_TURNOS turnos por sesión
+CHARLA_SILENCIO=20
+CHARLA_MAX_TURNOS=30
+# Modo charla: pausa que cierra tu turno (ms) y escucha ("dictado" = la de hypr-dicta con la píldora; "propia" = la vieja).
+CHARLA_PAUSA_MS=1300
+CHARLA_ESCUCHA=dictado
+
+# Calendario por voz (voz-agenda): confirmar el alta con tarjeta (si) o guardar directo (no).
+CAL_CONFIRMAR_AGREGAR=si
+
+# Después de preguntar día/hora (tarea o agenda), Lexa reescucha sola como F12.
+# 1 = sí (defecto); 0 = no (dice "Apretá F12 y decime" y espera el atajo).
+reescuchar=1

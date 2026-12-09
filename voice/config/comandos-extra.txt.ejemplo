@@ -1,0 +1,44 @@
+# EJEMPLO para copiar: comandos personales/específicos (Proton, Supabase, Vercel, Cursor, Netflix, redes, Google Workspace, etc.).
+# No se instala solo: copiá a ~/.config/voz/comandos.txt las líneas que te sirvan y cambiá apps/URLs por las tuyas.
+# Al copiarlas, ponelas ANTES de las líneas genéricas de búsqueda ("busca {q} en internet"): gana la primera que coincide.
+# Mismo formato que comandos.txt.ejemplo. Sus pruebas: config/pruebas-extra.txt (ver el encabezado de ese archivo).
+# Apps fijas del autor (la plantilla base abre el navegador por defecto y cualquier app instalada, sin nombrarlas).
+abrir librewolf|open librewolf=setsid -f librewolf
+abrir kitty|open kitty=setsid -f kitty
+abrir chrome|abrir chrome personal|open chrome=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}"
+abrir proton vpn|open proton vpn|abrir vpn|abrir la vpn|vpn|open vpn|open the vpn=setsid -f protonvpn-app
+abrir proton mail|abrir correo|open proton mail|open correo|mail|mails|abrir mail|abrir el mail|abrir los mails|correo|abrir el correo|open mail|abrir proton|open proton|abrir email|abrir el email|abrir mi mail|abrir mi email|open email|open my email=setsid -f librewolf https://mail.proton.me
+abrir google docs|google docs|abrir docs|open google docs=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://docs.google.com/document/
+abrir google sheets|google sheets|abrir sheets|abrir hojas de calculo|open google sheets=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://docs.google.com/spreadsheets/
+abrir yahoo finance|open yahoo finance|yahoo finance=setsid -f librewolf https://finance.yahoo.com
+abrir noticias|open news|abrir cnn|open cnn=setsid -f librewolf https://edition.cnn.com
+abrir chrome trabajo|chrome trabajo|chrome de trabajo|open chrome work=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}"
+abrir netflix|open netflix=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" https://www.netflix.com
+mail de trabajo|correo de trabajo|abrir mail de trabajo|open work mail|abrir gmail|gmail|open gmail|abrir el gmail|abrir el mail de trabajo|abrir correo de trabajo|email de trabajo|abrir email de trabajo|abrir el email de trabajo=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://mail.google.com
+abrir twitter|abrir x|open twitter|abrir tuiter|abrir el twitter|open x=setsid -f librewolf https://x.com
+abrir instagram|abrir insta|open instagram|abrir ig|abrir el insta|open insta|open ig=setsid -f librewolf https://www.instagram.com
+abrir whatsapp|whatsapp|whatsapp web|abrir whatsapp web|open whatsapp|abrir el whatsapp|abrir wasap|open whatsapp web|abrir whats up|open whats up=setsid -f librewolf https://web.whatsapp.com
+abrir notebooklm|notebooklm|open notebooklm=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://notebooklm.google.com
+abrir supabase|abrir super base|open supabase|abrir mis proyectos de supabase|proyectos de supabase|open supabase projects=setsid -f librewolf https://supabase.com/dashboard
+abrir vercel|abrir verse|abrir versel|open vercel|abrir ver cell|abrir mis proyectos de vercel|proyectos de vercel|abrir los deploys|abrir deploys|open vercel projects=setsid -f librewolf https://vercel.com/dashboard
+abrir discord|open discord|abrir el discord|abrir mis servidores|open discord app|abrir this cord|open this cord=setsid -f librewolf https://discord.com/app
+abrir cursor|open cursor|abrir el cursor|abrir el editor|abrir editor|open the editor|open editor|abrir kursor|abrir corsor|abrir cursos|open kursor=setsid -f cursor
+abrir mis suscripciones|mis suscripciones|abrir suscripciones|open my subscriptions=setsid -f librewolf https://www.youtube.com/feed/subscriptions
+abrir mi historial|mi historial|abrir el historial|open youtube history|open my history=setsid -f librewolf https://www.youtube.com/feed/history
+abrir mis repos|mis repos|abrir mis repositorios|open my repos|open my repositories=setsid -f librewolf https://github.com/repos
+busca {q} en twitter|buscar {q} en twitter|busca {q} en x|buscar {q} en x|search {q} on twitter|search {q} on x=setsid -f librewolf "https://x.com/search?q={q}"
+busca {q} en netflix|buscar {q} en netflix|netflix {q}|search {q} on netflix=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_PERSONAL:-Default}" "https://www.netflix.com/search?q={q}"
+busca {q} en proton mail|buscar {q} en proton mail|busca {q} en proton|busca {q} en mis mails|busca {q} en mi mail|busca {q} en el mail|busca {q} en mis correos|search {q} in proton mail|search {q} in my mail|search {q} in my email=setsid -f librewolf "https://mail.proton.me/u/0/all-mail#keyword={q}"
+abri un google docs nuevo|abri google docs nuevo|nuevo google docs|nuevo google doc|abri un documento de google|crea un google doc|create a google doc|new google doc|new google docs|open a new google doc=voz-manos doc-nuevo google
+abri writer en blanco|abrir writer en blanco|writer en blanco|nuevo writer|libreoffice writer en blanco|open writer blank|new writer document|open a blank writer=voz-manos doc-nuevo writer
+abrir google slides|google slides|abrir slides|abrir presentaciones|abrir presentacion|open google slides=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://docs.google.com/presentation/
+abrir google drive|google drive|abrir drive|abrir el drive|open google drive|open drive=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://drive.google.com
+abrir calendario de trabajo|calendario de trabajo|abrir calendar|abrir google calendar|abrir el calendario|calendario|open calendar=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://calendar.google.com
+abrir google meet|google meet|abrir meet|open google meet|open meet=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://meet.google.com
+hoja nueva|nueva hoja|abrir una hoja nueva|abrime una hoja nueva|nueva hoja de calculo|new sheet|new spreadsheet=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://sheets.new
+doc nuevo|nuevo doc|abrir un doc nuevo|abrime un doc nuevo|nuevo google doc|new doc|new google doc=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://docs.new
+presentacion nueva|nueva presentacion|nuevas slides|new slides=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://slides.new
+modo trabajo|activar modo trabajo|poneme en modo trabajo|work mode=setsid -f google-chrome-stable --profile-directory="${CHROME_PROFILE_WORK:-Default}" https://mail.google.com
+modo personal|activar modo personal|poneme en modo personal|personal mode=setsid -f librewolf https://mail.proton.me https://www.youtube.com https://x.com https://www.instagram.com
+agarra lo de la terminal de la derecha y pegalo en la izquierda|pasa lo de la terminal de la derecha a la izquierda|pasa lo de la derecha a la izquierda|copia la terminal de la derecha en la izquierda|mueve lo seleccionado de derecha a izquierda|take the right terminal selection to the left=voz-manos mover-terminal derecha izquierda
+agarra lo de la terminal de la izquierda y pegalo en la derecha|pasa lo de la terminal de la izquierda a la derecha|pasa lo de la izquierda a la derecha|copia la terminal de la izquierda en la derecha|mueve lo seleccionado de izquierda a derecha|take the left terminal selection to the right=voz-manos mover-terminal izquierda derecha

@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+# Lexa "busca": Anthropic + tool server-side web_search_20250305 (Haiku 5.5; Sonnet si es compleja).
+# Contesta corto y natural en español; fuente al final solo si ayuda (reemplaza grounding previo).
+# Uso: voz-buscar "consulta" (quote_plus o texto).
+# A la API solo van la consulta, ZONA y charla reciente. Nunca portapapeles, pantalla, archivos,
+# calendario, mails, tareas, gastos, notas ni contactos. Queries con email/clave/número largo se bloquean.
+# VOZ_BUSCAR_FG=1: primer plano (pruebas). Si no, se separa.
+# Charla seguida: SEGUIR_MIN / SEGUIR_TURNOS como antes.
+# Gasto: voz_llm → lexa_bot.gasto / uso.jsonl (tokens + USD 0.01/búsqueda). MAX_BUSQUEDAS local aparte.
+import base64
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+from urllib.parse import unquote_plus, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_path  # noqa: F401
+import voz_aviso
+import voz_llm
+import voz_pildora
+from voz_clave import MSG_NO_ENTENDI, es_pedido_edicion, normalizar
+
+CFG = os.path.expanduser("~/.config/voz")
+CACHE = os.path.expanduser("~/.cache/voz")
+CONFIG = os.path.join(CFG, "config.txt")
+ULTIMA = os.path.join(CACHE, "ultima-busqueda.json")
+TEXTO = os.path.join(CACHE, "ultima-busqueda.txt")
+USO = os.path.join(CACHE, "busquedas-uso.log")
+VOZ_PID = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "voz", "voz.pid")  # grabación de Lexa (lo escribe voz)
+VOZ_HABLAR = os.path.expanduser("~/.local/bin/voz-hablar")
+MODO_CLASE = os.environ.get("VOZ_MODO_CLASE") or os.path.join(CACHE, "modo-clase")  # bandera: Lexa no habla
+TIMEOUT = 45
+SEGUIR_MIN = 5
+SEGUIR_TURNOS = 3
+
+REGLAS = """Sos Lexa, un asistente de voz que busca en internet con la herramienta web_search. Responde en espanol, corto y natural (2 a 4 oraciones), sin markdown. Habla en voseo, como un amigo. Nada de frases de manual.
+Usa web_search cuando el dato sea actual (noticias, precios, resultados, que hay en Netflix, clima fuera del script local). Si falta un dato para recomendar (genero, presupuesto), pregunta antes de buscar.
+Da nombres concretos y datos utiles. Si depende del lugar ("cerca", "por aca"), usa la ZONA. Si no, ignora la ZONA.
+No inventes: si la busqueda no alcanza, decilo simple. Al final, agrega "Fuente: dominio" solo si ayuda (una sola).
+NUNCA busques ni pegues en la query datos de calendario, mails, tareas, gastos, notas, contactos, emails, claves ni numeros largos.
+Si la pregunta sigue la charla anterior ("ese", "el primero"), responde sobre eso sin repetir todo."""
+
+
+def avisar(texto):
+    """Errores y tope de búsquedas: tarjeta de vidrio (voz_aviso; fallback notify-send)."""
+    segs = 10 if "tope" in (texto or "").lower() else 8
+    voz_aviso.aviso("Lexa", texto, segundos=segs, id="lexa")
+
+
+def _zona_es_placeholder(z):
+    """Vacío o el texto de ejemplo ("Tu ciudad y región…") no es una zona: no viaja a la búsqueda."""
+    z = (z or "").strip().lower()
+    return not z or z.startswith("tu ciudad") or z.startswith("your city")
+
+
+def leer_config():
+    cfg = {"ZONA": "", "MAX_BUSQUEDAS": "300", "AVISO_BUSQUEDAS": "240"}
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    if _zona_es_placeholder(cfg.get("ZONA", "")):
+        cfg["ZONA"] = ""
+    return cfg
+
+
+def contador_mes(sumar=0):
+    """Búsquedas de Google del mes; con sumar > 0 las suma primero y devuelve (antes, después)."""
+    path = os.path.join(CACHE, time.strftime("busquedas-%Y-%m.count"))
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        n = int(f.read().strip() or 0)
+        if sumar:
+            f.seek(0)
+            f.truncate()
+            f.write(f"{n + sumar}\n")
+    return n, n + sumar
+
+
+def tope_alcanzado():
+    tope = int(leer_config()["MAX_BUSQUEDAS"])
+    if contador_mes()[0] >= tope:
+        avisar(f"Llegaste al tope de {tope} búsquedas de Google este mes. No busco más hasta el mes que viene (el resto de Lexa sigue normal).")
+        return True
+    return False
+
+
+def contar(busquedas):
+    """Suma al mes las búsquedas de Google del pedido y avisa al cruzar AVISO_BUSQUEDAS o MAX_BUSQUEDAS."""
+    cfg = leer_config()
+    tope, aviso = int(cfg["MAX_BUSQUEDAS"]), int(cfg["AVISO_BUSQUEDAS"])
+    antes, n = contador_mes(busquedas)
+    if antes < tope <= n:
+        avisar(f"Llegaste al tope: {n} búsquedas de Google este mes (tope {tope}). No busco más hasta el mes que viene.")
+    elif antes < aviso <= n:
+        avisar(f"Aviso: ya van {n} búsquedas de Google este mes (tope {tope}).")
+    return n
+
+
+def charla_previa():
+    """Últimos turnos de la charla si la última búsqueda fue hace menos de SEGUIR_MIN minutos; si no, []."""
+    try:
+        with open(ULTIMA, encoding="utf-8") as f:
+            ult = json.load(f)
+        if time.time() - ult.get("ts", 0) > SEGUIR_MIN * 60:
+            return []
+        return ult.get("charla") or [{"pregunta": ult["pregunta"], "respuesta": ult["respuesta"]}]
+    except (FileNotFoundError, KeyError, ValueError):
+        return []
+
+
+TITULOS = {}  # url -> título de la fuente (para la escena de la barra)
+
+
+def _fuentes_urls(r):
+    urls = []
+    for f in (r or {}).get("fuentes") or []:
+        if isinstance(f, dict):
+            u = (f.get("url") or "").strip()
+            t = (f.get("title") or f.get("titulo") or "").strip()
+            if u and t:
+                TITULOS[u] = t
+        else:
+            u = str(f).strip()
+        if u and u not in urls:
+            urls.append(u)
+    return urls
+
+
+def _agregar_fuente_si_ayuda(texto, fuentes):
+    """Si el modelo no citó y hay fuentes, agrega 'Fuente: dominio' una sola vez."""
+    t = (texto or "").strip()
+    if not t or not fuentes:
+        return t
+    if re.search(r"(?i)\bfuente[s]?\s*:", t):
+        return t
+    d = dominio_fuente(fuentes[0])
+    if not d:
+        return t
+    return f"{t}\nFuente: {d}"
+
+
+def buscar(consulta, zona, charla):
+    """Anthropic + web_search. Devuelve (texto, lista de URLs de fuentes)."""
+    aviso = voz_llm.bloquear_si_personal(consulta)
+    if aviso:
+        raise voz_llm.ErrorAPI(aviso)
+    hist = []
+    for t in charla:
+        hist.append({"rol": "user", "texto": f"Busqueda: {t['pregunta']}"})
+        hist.append({"rol": "assistant", "texto": t["respuesta"]})
+    key = voz_llm.leer_key(avisar_falta=False)
+    if not key:
+        raise voz_llm.FaltaKey(voz_llm.MSG_FALTA_KEY)
+    zona = "" if _zona_es_placeholder(zona) else zona.strip()
+    user = f"Busqueda: {consulta}" + (f"\nZONA: {zona}" if zona else "")
+    modelo = voz_llm.modelo_vision() if voz_llm.pregunta_compleja(consulta) else voz_llm.modelo_rapido()
+    nivel = 2 if modelo == voz_llm.modelo_vision() else 1
+    r = voz_llm.consultar_texto(
+        REGLAS, user, historial=hist, modelo=modelo,
+        max_tokens=600, temperature=None, timeout=TIMEOUT, nivel=nivel, key=key,
+        web_search=True, max_uses=voz_llm.web_max_uses(),
+    )
+    texto = re.sub(r"\*\*|__|^#+\s*", "", r.get("texto") or "", flags=re.M).strip()
+    fuentes = _fuentes_urls(r)
+    texto = _agregar_fuente_si_ayuda(texto, fuentes)
+    # Contador local: 1 pedido voz-buscar (+ las web_search_requests reales van a uso.jsonl vía voz_llm)
+    busquedas = 1
+    total = contar(busquedas)
+    registrar_uso(r, busquedas, total, len(charla))
+    return texto, fuentes
+
+
+def registrar_uso(r, busquedas, total, turnos):
+    u = (r or {}).get("uso") or {}
+    linea = {"fecha": time.strftime("%F %T"), "modelo": (r or {}).get("modelo") or voz_llm.modelo_rapido(),
+             "turnos_previos": turnos,
+             "entrada": u.get("input_tokens", 0), "salida": u.get("output_tokens", 0),
+             "cache_write": u.get("cache_write_tokens", 0), "cache_read": u.get("cache_read_tokens", 0),
+             "web_search_requests": u.get("web_search_requests", 0) or (r or {}).get("web_search_requests", 0),
+             "fuentes": [f.get("url") if isinstance(f, dict) else f for f in ((r or {}).get("fuentes") or [])][:5],
+             "busquedas": busquedas, "total_mes": total}
+    try:
+        with open(USO, "a", encoding="utf-8") as f:
+            f.write(json.dumps(linea, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def b64txt(s):
+    """Texto libre para voz-tarjeta: prefijo b64: + base64 url-safe sin padding."""
+    return "b64:" + base64.urlsafe_b64encode((s or "").encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def bin_tarjeta():
+    """VOZ_TARJETA (si está, no sigue buscando), si no which, si no ~/.local/bin/voz-tarjeta."""
+    env = os.environ.get("VOZ_TARJETA")
+    if env:
+        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
+    for p in (shutil.which("voz-tarjeta"), os.path.expanduser("~/.local/bin/voz-tarjeta")):
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def dominio_fuente(src):
+    """Saca el dominio de una URL o de un título que ya sea un host. Si no, vacío."""
+    s = (src or "").strip()
+    if not s:
+        return ""
+    host = s
+    if "://" in s or s.startswith("//") or "/" in s:
+        p = urlparse(s if "://" in s or s.startswith("//") else "https://" + s)
+        host = p.netloc or ""
+    host = host.lower()
+    if "@" in host:
+        host = host.rsplit("@", 1)[-1]
+    if ":" in host:
+        host = host.rsplit(":", 1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if "." in host and " " not in host and not host.startswith("."):
+        return host
+    return ""
+
+
+def _abrir_privado(path):
+    """Archivo de texto 0600 (aunque ya existiera más abierto)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def _dir_privado(d):
+    """Crea d (0700); si es ~/.cache/voz, también corrige el modo si ya existía."""
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        if os.path.abspath(d) == os.path.expanduser("~/.cache/voz"):
+            os.chmod(d, 0o700)
+
+
+def mostrar_zenity():
+    """Fallback si no hay voz-tarjeta: la ventana zenity de antes."""
+    zenity = ["zenity", "--text-info", f"--filename={TEXTO}", "--title=Lexa busca", "--width=640", "--height=340"]
+    cmd = "hl.dsp.exec_cmd([==[" + shlex.join(zenity) + "]==], { float = true })"
+    try:
+        r = subprocess.run(["hyprctl", "dispatch", cmd], capture_output=True, text=True, check=False)
+        falla = r.returncode != 0 or "error" in (r.stdout + r.stderr).lower()
+    except OSError:  # sin hyprctl (otra sesión): zenity normal
+        falla = True
+    if falla:
+        subprocess.Popen(zenity, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def mostrar(consulta, texto, fuentes):
+    _dir_privado(CACHE)
+    with _abrir_privado(TEXTO) as f:
+        f.write(texto + "\n")
+        if fuentes:
+            f.write("\nFuentes: " + ", ".join(fuentes[:5]) + "\n")
+    exe = bin_tarjeta()
+    if not exe:
+        mostrar_zenity()
+        return
+    dominios = []
+    for src in fuentes or []:
+        d = dominio_fuente(src)
+        if d and d not in dominios:
+            dominios.append(d)
+        if len(dominios) >= 4:
+            break
+    args = [exe, "respuesta", b64txt(texto), "--centro", "--consulta", b64txt(consulta), "--segundos", "0"]
+    if dominios:
+        args += ["--fuentes", ",".join(dominios)]
+    try:
+        if os.environ.get("VOZ_TARJETA_PRUEBA") == "1":
+            subprocess.run(args, timeout=5, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        if os.environ.get("VOZ_TARJETA_PRUEBA") != "1":
+            mostrar_zenity()
+
+
+def grabando():
+    """True si Lexa está grabando (F12): no debe escucharse a sí misma."""
+    try:
+        with open(VOZ_PID) as f:
+            os.kill(int(f.read().strip()), 0)
+        return True
+    except PermissionError:
+        return True
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return False
+
+
+def hablar(texto):
+    """Lee el resultado con voz-hablar (Piper local, corta en ~400 caracteres), sin esperar.
+    VOZ_HABLA_PRUEBA=1 solo imprime; VOZ_HABLA=0 en config.txt la apaga; en modo clase no habla (la ventana se abre igual)."""
+    if not texto or grabando() or os.path.exists(MODO_CLASE):
+        return
+    if os.environ.get("VOZ_SIN_VOZ") == "1":  # orden suelta: el resultado ya está escrito en la tarjeta
+        return
+    if os.environ.get("VOZ_HABLA_PRUEBA") == "1":
+        print(f"[hablaría] {texto}")
+        return
+    if leer_config().get("VOZ_HABLA") == "0":
+        return
+    # Sin sesión nueva: voz-hablar arma su propio grupo de procesos (para que --parar lo corte entero).
+    subprocess.Popen([VOZ_HABLAR, texto], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def no_es_busqueda(consulta):
+    """True si la frase es un imperativo de edición/formato, no una pregunta ni un 'buscame'."""
+    return es_pedido_edicion(normalizar((consulta or "").replace("+", " ")))
+
+
+def main():
+    consulta = " ".join(unquote_plus(a) for a in sys.argv[1:]).strip()
+    if not consulta:
+        print("Uso: voz-buscar \"consulta\"", file=sys.stderr)
+        return 2
+    if os.environ.get("VOZ_BUSCAR_FG") != "1":
+        subprocess.Popen([sys.argv[0], *sys.argv[1:]], env={**os.environ, "VOZ_BUSCAR_FG": "1"},
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+
+    os.makedirs(CACHE, exist_ok=True)
+    if no_es_busqueda(consulta):
+        avisar(MSG_NO_ENTENDI)
+        hablar(MSG_NO_ENTENDI)
+        print(MSG_NO_ENTENDI)
+        return 1
+    if tope_alcanzado():
+        return 1
+    if not voz_llm.permitir("busqueda"):  # presupuesto mensual: no se llama
+        return 1
+    if not voz_llm.leer_key(avisar_falta=True):
+        return 1
+    charla = charla_previa()
+    try:
+        texto, fuentes = buscar(consulta, leer_config()["ZONA"], charla)
+    except voz_llm.FaltaKey as e:
+        avisar(str(e))
+        return 1
+    except voz_llm.ErrorAPI as e:
+        avisar(f"No pude buscar: {e}")
+        return 1
+    except voz_llm.ErrorRed as e:
+        avisar(f"No pude buscar: {e}")
+        return 1
+    except urllib.error.HTTPError as e:
+        avisar(f"No pude buscar: error de la API ({e.code})")
+        return 1
+    except (TimeoutError, urllib.error.URLError):
+        avisar(f"No pude buscar: sin conexión o tardó más de {TIMEOUT} s")
+        return 1
+    except Exception as e:
+        avisar(f"No pude buscar: {type(e).__name__}")
+        return 1
+    if not texto:
+        avisar("No encontré nada para: " + consulta)
+        return 1
+
+    _dir_privado(CACHE)
+    with _abrir_privado(ULTIMA) as f:
+        charla = (charla + [{"pregunta": consulta, "respuesta": texto}])[-SEGUIR_TURNOS:]
+        json.dump({"fecha": time.strftime("%F %T"), "ts": time.time(), "pregunta": consulta, "respuesta": texto,
+                   "fuentes": fuentes, "charla": charla}, f, ensure_ascii=False, indent=2)
+    mostrar(consulta, texto, fuentes)
+    if not voz_pildora.silencio():  # la barra: escena "Busqué en internet" con la pregunta, el texto y las fuentes
+        voz_pildora.respuesta_busqueda(consulta, texto, fuentes, TITULOS)
+    hablar(texto)
+    print(texto)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

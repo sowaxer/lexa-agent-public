@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Chequeo de audio antes de grabar (lo llaman voz al apretar F12 y voz-modo-charla al entrar). No cambia nada del audio.
+# - Micrófono por defecto en mute: cartel + voz "El micrófono está apagado" y sale con 1 (no se graba).
+# - Salida por defecto en mute o en 0: solo el cartel "Parlante en mute" y sigue (sale con 0).
+# Pruebas: VOZ_HABLA_PRUEBA=1 solo imprime lo que diría; VOZ_AUDIO_FALSO="mic=mute salida=ok" (mute | cero | ok) reemplaza a wpctl, sin tocar el audio real.
+set -uo pipefail
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+MODO_CLASE="${VOZ_MODO_CLASE:-$HOME/.cache/voz/modo-clase}"
+VOZ_RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/voz/run}/voz"
+DEBUG_LOG="${VOZ_CHARLA_DEBUG:-$VOZ_RUN/voz-debug.log}"
+
+# estado mic|salida: mute, cero u ok. Si wpctl no contesta, ok (no se frena a Lexa por eso).
+estado() {
+    local linea
+    if [ -n "${VOZ_AUDIO_FALSO+x}" ]; then
+        linea=$(echo " $VOZ_AUDIO_FALSO " | sed -nE "s/.* $1=([a-z]+) .*/\1/p")
+        echo "${linea:-ok}"
+        return 0
+    fi
+    [ "$1" = mic ] && linea=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null) || linea=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
+    case "$linea" in
+        *MUTED*) echo mute ;;
+        "Volume: 0.00"*) echo cero ;;
+        *) echo ok ;;
+    esac
+}
+
+SALIDA=$(estado salida)
+MIC=$(estado mic)
+if [ "$SALIDA" != ok ] || [ "$MIC" != ok ]; then
+    mkdir -p "$VOZ_RUN"
+    chmod 700 "$VOZ_RUN" 2>/dev/null || true
+    echo "[audio] salida=$SALIDA mic=$MIC" >> "$DEBUG_LOG"
+fi
+# Aviso en tarjeta de vidrio; si no hay voz-tarjeta, el notify-send de siempre.
+_b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+_tarjeta() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -x "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+    else
+        command -v voz-tarjeta 2>/dev/null || true
+    fi
+}
+aviso() {
+    local texto="$1" segs="${2:-4}" id="${3:-lexa}" t
+    t=$(_tarjeta)
+    if [ -n "$t" ]; then
+        if [ "${VOZ_TARJETA_PRUEBA:-}" = 1 ]; then
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos "$segs" --id "$id" >/dev/null 2>&1 || true
+        else
+            "$t" aviso "b64:$(_b64 Lexa)" "b64:$(_b64 "$texto")" --segundos "$segs" --id "$id" >/dev/null 2>&1 &
+        fi
+    else
+        notify-send "Voz" "$texto" 2>/dev/null || true
+    fi
+}
+
+if [ "$SALIDA" != ok ]; then
+    aviso "Parlante en mute"
+fi
+if [ "$MIC" = mute ]; then
+    echo "Micrófono apagado"
+    aviso "El micrófono está apagado (en mute): no grabo" 8
+    if [ "${VOZ_HABLA_PRUEBA:-0}" = 1 ]; then
+        echo "[hablaría] El micrófono está apagado."
+    elif [ ! -f "$MODO_CLASE" ]; then
+        voz-hablar "El micrófono está apagado." >/dev/null 2>&1 &
+        disown
+    fi
+    exit 1
+fi
+exit 0

@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+# Abre la escucha de Lexa después de una pregunta de día/hora (tarea o agenda),
+# como si el usuario hubiera apretado F12. No usa el micrófono si hay stub en PATH,
+# VOZ_REESCUCHAR_FAKE, o modo prueba (VOZ_FLOW_PRUEBA / VOZ_AGENDA_PRUEBA).
+# Guardas: reescuchar=0, modo charla, dictado hyprwhspr, mic mute, grabación
+# de Lexa en curso (PIDFILE), ya reescuchando, confirmaciones sí/no (el caller
+# no llama acá). Máx. 1 reescucha por pregunta; nunca anidada.
+# Tope de silencio inicial: SILENCIO_INICIAL_S (6). F12 gana si aparece.
+import os
+import re
+import subprocess
+import sys
+import time
+
+SILENCIO_INICIAL_S = 6
+HABLAR_TOPE_S = 8
+HINT_F12 = " Apretá F12 y decime."
+MSG_FALLO = "No pude escucharte. Apretá F12."
+
+
+def _config_path():
+    return os.environ.get("VOZ_CONFIG") or os.path.expanduser("~/.config/voz/config.txt")
+
+
+def _run_dir():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run"), "voz")
+
+
+def _pidfile_lexa():
+    return os.path.join(_run_dir(), "voz.pid")
+
+
+def _flag_reescuchando():
+    return os.path.join(_run_dir(), "reescuchando")
+
+
+def _hablar_pid():
+    return os.environ.get("VOZ_HABLAR_PID") or os.path.expanduser("~/.cache/voz/hablar.pid")
+
+
+def _recording_status():
+    return os.environ.get("VOZ_RECORDING_STATUS") or os.path.expanduser(
+        "~/.config/hyprwhspr/recording_status")
+
+
+def _charla_lock():
+    return os.environ.get("VOZ_CHARLA_LOCK") or os.path.expanduser("~/.cache/voz/modo-charla.lock")
+
+
+def _leer_config(clave, default=""):
+    path = _config_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == clave:
+                    return v.strip()
+    except OSError:
+        pass
+    return os.environ.get(clave) or default
+
+
+def reescuchar_activa():
+    """True si reescuchar=1 (defecto). Apagable con 0. VOZ_REESCUCHAR gana."""
+    env = os.environ.get("VOZ_REESCUCHAR")
+    if env is not None:
+        return env.strip() not in ("0", "off", "false", "no")
+    v = (_leer_config("reescuchar", "1") or "1").strip().lower()
+    return v not in ("0", "off", "false", "no")
+
+
+def en_charla():
+    if os.environ.get("VOZ_FLOW_EN_CHARLA") == "1":
+        return True
+    lock = _charla_lock()
+    try:
+        with open(lock, encoding="utf-8") as f:
+            pid = f.read().strip()
+        if not pid:
+            return False
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"voz-modo-charla" in f.read()
+    except OSError:
+        return False
+
+
+def dictado_activo():
+    try:
+        with open(_recording_status(), encoding="utf-8") as f:
+            return f.read().strip().lower() == "true"
+    except OSError:
+        return False
+
+
+def mic_mute():
+    fake = os.environ.get("VOZ_AUDIO_FALSO")
+    if fake is not None:
+        m = re.search(r"(?:^|\s)mic=([a-z]+)", " " + fake + " ")
+        return (m.group(1) if m else "ok") == "mute"
+    try:
+        r = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+            capture_output=True, text=True, timeout=1)
+        return "MUTED" in (r.stdout or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _pid_vivo(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def grabacion_lexa():
+    return _pid_vivo(_pidfile_lexa())
+
+
+def ya_reescuchando():
+    flag = _flag_reescuchando()
+    if not os.path.exists(flag):
+        return False
+    if _pid_vivo(flag):
+        return True
+    try:
+        os.remove(flag)
+    except OSError:
+        pass
+    return False
+
+
+def puede_abrir():
+    """(ok, motivo). motivo: ok, apagado, charla, anidado, dictado, mute, grabando, reescuchando."""
+    if os.environ.get("VOZ_REESCUCHANDO") == "1":
+        return False, "anidado"
+    if en_charla():
+        return False, "charla"
+    if not reescuchar_activa():
+        return False, "apagado"
+    if ya_reescuchando():
+        return False, "reescuchando"
+    if grabacion_lexa():
+        return False, "grabando"
+    if dictado_activo():
+        return False, "dictado"
+    if mic_mute():
+        return False, "mute"
+    return True, "ok"
+
+
+def abandono_silencio(hubo_voz, segs, tope=None):
+    """True si hay que irse sin molestar: silencio inicial sin voz ≥ tope (6 s)."""
+    if tope is None:
+        tope = SILENCIO_INICIAL_S
+    try:
+        segs = float(segs)
+    except (TypeError, ValueError):
+        return False
+    return (not hubo_voz) and segs >= float(tope)
+
+
+def _tope_hablar():
+    raw = os.environ.get("VOZ_HABLAR_TOPE_S")
+    if raw is not None:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return float(HABLAR_TOPE_S)
+
+
+def esperar_hablar(tope=None):
+    """Espera a que voz-hablar termine (hablar.pid). 'ok', 'f12' (F12 ganó) o 'timeout'."""
+    if tope is None:
+        tope = _tope_hablar()
+    t0 = time.monotonic()
+    pidf = _hablar_pid()
+    while time.monotonic() - t0 < tope:
+        if grabacion_lexa() or dictado_activo():
+            return "f12"
+        if not _pid_vivo(pidf):
+            return "ok"
+        time.sleep(0.05)
+    try:
+        subprocess.run(["voz-hablar", "--parar"], timeout=2,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if grabacion_lexa() or dictado_activo():
+        return "f12"
+    return "timeout"
+
+
+def _sin_microfono():
+    return (
+        os.environ.get("VOZ_REESCUCHAR_FAKE") is not None
+        or os.environ.get("VOZ_FLOW_PRUEBA") == "1"
+        or os.environ.get("VOZ_AGENDA_PRUEBA") == "1"
+        or os.environ.get("VOZ_INDICADOR_PRUEBA") == "1"
+    )
+
+
+def _prueba():
+    return os.environ.get("VOZ_FLOW_PRUEBA") == "1" or os.environ.get("VOZ_AGENDA_PRUEBA") == "1"
+
+
+def _bin():
+    return os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+
+
+def _decir_corto(msg):
+    if _prueba():
+        dest = os.environ.get("VOZ_FLOW_LOG") or os.environ.get("VOZ_AGENDA_LOG")
+        if dest:
+            try:
+                os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+                with open(dest, "a", encoding="utf-8") as f:
+                    f.write(f"voz-hablar {msg}\n")
+            except OSError:
+                pass
+        print(msg)
+        return
+    try:
+        subprocess.run(["voz-hablar", msg], timeout=15, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _hay_pendiente(path):
+    try:
+        import json
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or not d.get("tipo"):
+            return None
+        t = float(d.get("t") or 0)
+        if time.time() - t > 120:
+            return None
+        return d
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _pendiente_tarea():
+    env = os.environ.get("VOZ_TAREA_PENDIENTE")
+    if env:
+        return _hay_pendiente(env)
+    return _hay_pendiente(os.path.join(_run_dir(), "tarea-pendiente.json"))
+
+
+def _pendiente_agenda():
+    env = os.environ.get("VOZ_AGENDA_PENDIENTE")
+    if env:
+        return _hay_pendiente(env)
+    return _hay_pendiente(os.path.join(_run_dir(), "agenda-pendiente.json"))
+
+
+def _abrir_fake(fake):
+    fake = (fake or "").strip()
+    low = fake.lower()
+    if low in ("silencio", "silence", ""):
+        return 0
+    if low in ("fallo", "fail", "error"):
+        _decir_corto(MSG_FALLO)
+        return 1
+    if low in ("abrir", "ok", "1"):
+        return 0
+    prev = os.environ.get("VOZ_REESCUCHANDO")
+    os.environ["VOZ_REESCUCHANDO"] = "1"
+    try:
+        py = sys.executable
+        bin_dir = _bin()
+        tarea = _pendiente_tarea()
+        agenda = _pendiente_agenda()
+        if tarea and tarea.get("tipo") in ("dia", "hora"):
+            subprocess.run([py, os.path.join(bin_dir, "voz-flow"), "responder", fake],
+                           timeout=15, check=False)
+        elif agenda and agenda.get("tipo") == "hora":
+            subprocess.run([py, os.path.join(bin_dir, "voz-agenda"), "responder", fake],
+                           timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        if prev is None:
+            os.environ.pop("VOZ_REESCUCHANDO", None)
+        else:
+            os.environ["VOZ_REESCUCHANDO"] = prev
+    return 0
+
+
+def _marcar_flag():
+    path = _flag_reescuchando()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()) + "\n")
+
+
+def _borrar_flag():
+    try:
+        path = _flag_reescuchando()
+        with open(path, encoding="utf-8") as f:
+            if f.read().strip() == str(os.getpid()):
+                os.remove(path)
+    except OSError:
+        pass
+
+
+def _watchdog_silencio():
+    """Si en 6 s no hubo voz (orden.voz), descarta la grabación de F12."""
+    t0 = time.monotonic()
+    orden = os.path.join(_run_dir(), "orden.voz")
+    while time.monotonic() - t0 < SILENCIO_INICIAL_S:
+        if os.path.exists(orden):
+            return
+        if not dictado_activo() and not grabacion_lexa():
+            return
+        time.sleep(0.1)
+    if os.path.exists(orden):
+        return
+    try:
+        subprocess.run(["voz-indicador", "descartar"], timeout=3,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _abrir_real():
+    _marcar_flag()
+    env = os.environ.copy()
+    env["VOZ_REESCUCHANDO"] = "1"
+    import threading
+    wd = threading.Thread(target=_watchdog_silencio, daemon=True)
+    wd.start()
+    try:
+        r = subprocess.run(["voz", "--f12"], env=env, timeout=60)
+        return 0 if r.returncode == 0 else 1
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
+    finally:
+        _borrar_flag()
+
+
+def abrir_escucha():
+    """Abre la escucha (F12) o el fake de prueba. 0 ok, 1 fallo, 2 skip."""
+    fake = os.environ.get("VOZ_REESCUCHAR_FAKE")
+    if fake is not None:
+        return _abrir_fake(fake)
+    if _sin_microfono():
+        return 0
+    return _abrir_real()
+
+
+def lanzar():
+    """Invoca voz-reescuchar del PATH (los tests lo reemplazan por un stub).
+    En prueba espera al stub; en vivo lo manda al fondo."""
+    cmd = ["voz-reescuchar"]
+    if _prueba():
+        try:
+            r = subprocess.run(cmd, timeout=5, check=False)
+            return r.returncode
+        except (OSError, subprocess.TimeoutExpired):
+            return 1
+    try:
+        subprocess.Popen(cmd, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    except OSError:
+        return 1
+
+
+def preguntar(base, decir, leer_p, guardar_p):
+    """Dice la pregunta; si corresponde, lanza voz-reescuchar (sin hint F12)."""
+    base = (base or "").rstrip()
+    if en_charla() or os.environ.get("VOZ_REESCUCHANDO") == "1":
+        decir(base)
+        return "charla" if en_charla() else "anidado"
+    p = (leer_p() or {}) if leer_p else {}
+    tipo = p.get("tipo")
+    if tipo and p.get("reescuchada") == tipo:
+        decir(base + HINT_F12)
+        return "ya"
+    ok, motivo = puede_abrir()
+    if not ok:
+        if motivo == "charla":
+            decir(base)
+        else:
+            decir(base + HINT_F12)
+        return motivo
+    decir(base)
+    if guardar_p and p:
+        guardar_p({**p, "reescuchada": tipo})
+    rc = lanzar()
+    if rc == 1 and _prueba():
+        decir(MSG_FALLO)
+        return "fallo"
+    return "ok"
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("-h", "--help"):
+        print("uso: voz-reescuchar [--chequeo]", file=sys.stderr)
+        return 2
+    if argv[:1] == ["--chequeo"]:
+        ok, motivo = puede_abrir()
+        print(motivo)
+        return 0 if ok else 2
+    ok, motivo = puede_abrir()
+    if not ok:
+        return 2
+    espera = esperar_hablar()
+    if espera == "f12":
+        return 2
+    ok, motivo = puede_abrir()
+    if not ok:
+        if motivo in ("mute", "dictado", "grabando"):
+            _decir_corto(MSG_FALLO)
+            return 1
+        return 2
+    rc = abrir_escucha()
+    if rc == 1:
+        _decir_corto(MSG_FALLO)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

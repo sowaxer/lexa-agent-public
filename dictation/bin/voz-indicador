@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# Indicador del dictado: notificación "Grabando…" → "Procesando…" → se cierra al pegar.
+# No es un daemon: vive solo mientras dura esta grabación.
+#   voz-indicador            toggle de hyprwhspr + watcher si está grabando
+#   voz-indicador grabando | procesando | listo
+#   voz-indicador descartar  corta una grabación de orden sin mandarla ni pegarla
+#   voz-indicador cancelar   Esc: descarta grabación o corta el pegado (no pega nada)
+#   voz-indicador orden      como el toque normal, pero lo dictado va a Lexa en vez de pegarse (atajo F12)
+#   voz-indicador soltar     al soltar la tecla: si se mantuvo apretada (DICTADO_MANTENER_MS, 600; 0 = apagado)
+#                            corta la grabación. Un toque corto sigue siendo toggle (tocar para empezar y para parar).
+# Tope: DICTADO_MAX_SEGUNDOS (300; 0 = sin tope) corta sola y pega. Esc: bindn transitorio. Manos libres: doble toque.
+set -u
+CONFIG="${VOZ_CONFIG:-$HOME/.config/voz/config.txt}"
+STATUS="${VOZ_RECORDING_STATUS:-$HOME/.config/hyprwhspr/recording_status}"
+RECORD="${VOZ_HYPRWHSPR_RECORD:-/usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh}"
+# Dir de ejecución: $XDG_RUNTIME_DIR; sin él, ~/.cache/voz/run (0700, nuestro y no symlink). Nunca /tmp suelto.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    RUN_BASE="$XDG_RUNTIME_DIR"
+else
+    RUN_BASE="$HOME/.cache/voz/run"
+    mkdir -p -m 700 "$RUN_BASE" 2>/dev/null || true
+    chmod 700 "$RUN_BASE" 2>/dev/null || true
+fi
+RUN="${VOZ_INDICADOR_DIR:-$RUN_BASE/voz}"
+ID_FILE="$RUN/indicador.id"
+DONE_FILE="$RUN/indicador.done"
+PID_FILE="$RUN/indicador.pid"
+ABAJO_FILE="$RUN/tecla.abajo"
+INICIO_FILE="$RUN/tecla.inicio"
+MANOS_FILE="$RUN/manos.libres"
+SESION_FILE="$RUN/dictado.sesion"
+LISTO_FILE="$RUN/indicador.listo"
+CANCELAR_FILE="$RUN/dictado.cancelar"
+ESC_FILE="$RUN/esc.activo"
+# Marca "orden": esta grabación no se pega, voz-ia se la manda a Lexa (F12). La pone "voz-indicador orden".
+ORDEN_FILE="$RUN/dictado.orden"
+# Nivel del micrófono que escribe hyprwhspr cada 0,1 s mientras graba (0 a 1).
+NIVEL="${VOZ_HYPRWHSPR_NIVEL:-$RUN_BASE/hyprwhspr/audio_level}"
+CONTROL="${VOZ_HYPRWHSPR_CONTROL:-$RUN_BASE/hyprwhspr/recording_control}"
+HINT="string:x-canonical-private-synchronous:voz-dictado"
+MAX_S="${VOZ_INDICADOR_MAX_S:-120}"
+PRUEBA="${VOZ_INDICADOR_PRUEBA:-0}"
+
+case "$0" in
+    /*) SELF="$0" ;;
+    *) SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" ;;
+esac
+
+apagado() {
+    grep -qE '^[[:space:]]*DICTADO_INDICADOR[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$CONFIG" 2>/dev/null
+}
+
+# Misma búsqueda que voz_aviso.py: VOZ_TARJETA, PATH, ~/.local/bin/voz-tarjeta.
+tarjeta_bin() {
+    if [ -n "${VOZ_TARJETA:-}" ] && [ -f "$VOZ_TARJETA" ]; then
+        printf '%s\n' "$VOZ_TARJETA"
+        return 0
+    fi
+    local p
+    p=$(command -v voz-tarjeta 2>/dev/null || true)
+    if [ -n "$p" ]; then
+        printf '%s\n' "$p"
+        return 0
+    fi
+    if [ -f "$HOME/.local/bin/voz-tarjeta" ]; then
+        printf '%s\n' "$HOME/.local/bin/voz-tarjeta"
+        return 0
+    fi
+    return 1
+}
+
+mkdir -p "$RUN" 2>/dev/null || true
+
+ahora_ms() { date +%s%3N; }
+
+cfg_entero() {
+    local clave="$1" def="$2" v
+    v=$(sed -nE "s/^[[:space:]]*${clave}[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\\1/p" "$CONFIG" 2>/dev/null | tail -1)
+    echo "${v:-$def}"
+}
+
+mantener_ms() { cfg_entero DICTADO_MANTENER_MS 600; }
+max_segundos() { cfg_entero DICTADO_MAX_SEGUNDOS 300; }
+doble_ms() { cfg_entero DICTADO_DOBLE_MS 400; }
+
+cfg_apagado() {
+    local clave="$1"
+    grep -qE "^[[:space:]]*${clave}[[:space:]]*=[[:space:]]*0[[:space:]]*$" "$CONFIG" 2>/dev/null
+}
+
+manos_libres_on() {
+    cfg_apagado DICTADO_MANOS_LIBRES && return 1
+    [ "$(doble_ms)" -gt 0 ]
+}
+
+esc_cfg_on() { ! cfg_apagado DICTADO_ESC; }
+
+# El paquete del AUR deja el tray de hyprwhspr en /usr/lib/hyprwhspr; su instalador oficial (Ubuntu, Fedora,
+# openSUSE…) lo instala en ~/.local/share/hyprwhspr y se dispara con su launcher; si no, con su CLI.
+disparar() {
+    local launcher="${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/launcher"
+    if [ -x "$RECORD" ] || command -v "$RECORD" >/dev/null 2>&1; then
+        "$RECORD" record >/dev/null 2>&1 || true
+    elif [ -n "${VOZ_HYPRWHSPR_RECORD:-}" ]; then
+        return 0   # pruebas: el RECORD falso no está, no se toca el hyprwhspr real
+    elif [ -x "$launcher" ]; then
+        "$launcher" --managed-tray record >/dev/null 2>&1 || true
+    elif command -v hyprwhspr >/dev/null 2>&1; then
+        hyprwhspr record toggle >/dev/null 2>&1 || true
+    fi
+}
+
+# Descarta el audio (FIFO "cancel"); no transcribe ni pega. Distinto de disparar (stop).
+cancelar_hyprwhspr() {
+    if [ -n "${VOZ_HYPRWHSPR_CANCEL:-}" ]; then
+        "${VOZ_HYPRWHSPR_CANCEL}" >/dev/null 2>&1 || true
+        return 0
+    fi
+    printf 'cancel\n' > "$CONTROL" 2>/dev/null || true
+}
+
+avisar() {
+    local msg="$1" segs="${2:-4}" forzar="${3:-0}"
+    if [ "$forzar" != 1 ]; then
+        apagado && return 0
+    fi
+    local t
+    t=$(tarjeta_bin) || t=""
+    if [ -n "$t" ]; then
+        "$t" aviso "Dictado" "$msg" --id dictado --segundos "$segs" >/dev/null 2>&1 &
+        return 0
+    fi
+    local extra=() expire=0
+    if [ -s "$ID_FILE" ]; then
+        extra=(-r "$(cat "$ID_FILE" 2>/dev/null || true)")
+    fi
+    local id
+    id=$(notify-send -p "${extra[@]}" -t "$expire" -u normal -h "$HINT" -a Dictado "Dictado" "$msg" 2>/dev/null) || \
+        id=$(notify-send -p -t "$expire" -u normal -h "$HINT" -a Dictado "Dictado" "$msg" 2>/dev/null) || true
+    if [ -n "${id:-}" ]; then
+        printf '%s\n' "$id" > "$ID_FILE"
+    else
+        notify-send -t "$expire" -u normal -h "$HINT" -a Dictado "Dictado" "$msg" >/dev/null 2>&1 || true
+    fi
+}
+
+cerrar() {
+    apagado && { rm -f "$ID_FILE" "$DONE_FILE"; return 0; }
+    local t
+    t=$(tarjeta_bin) || t=""
+    if [ -n "$t" ]; then
+        "$t" cerrar dictado >/dev/null 2>&1 || true
+        rm -f "$ID_FILE" "$DONE_FILE"
+        return 0
+    fi
+    if [ -s "$ID_FILE" ]; then
+        local id
+        id=$(tr -d '[:space:]' 2>/dev/null < "$ID_FILE" || true)
+        if [ -n "$id" ]; then
+            if [ "$PRUEBA" != 1 ]; then
+                gdbus call --session --dest org.freedesktop.Notifications \
+                    --object-path /org/freedesktop/Notifications \
+                    --method org.freedesktop.Notifications.CloseNotification "$id" >/dev/null 2>&1 || true
+            fi
+            notify-send -r "$id" -t 1 -h "$HINT" -a Dictado "Dictado" " " >/dev/null 2>&1 || true
+        fi
+    fi
+    notify-send -t 1 -h "$HINT" -a Dictado "Dictado" " " >/dev/null 2>&1 || true
+    rm -f "$ID_FILE" "$DONE_FILE"
+}
+
+grabando() { rm -f "$DONE_FILE" "$LISTO_FILE"; avisar "Grabando…" "$MAX_S"; }
+procesando() { avisar "Procesando…" 20; }
+listo() { : > "$DONE_FILE"; : > "$LISTO_FILE"; esc_off; cerrar; }
+
+esta_grabando() {
+    [ "$(tr -d '[:space:]' 2>/dev/null < "$STATUS" || true)" = true ]
+}
+
+esc_on() {
+    esc_cfg_on || return 0
+    [ -f "$ESC_FILE" ] && return 0
+    : > "$ESC_FILE"
+    # bindn transitorio: Hyprland no se queda con Esc (la app también la recibe).
+    # Solo existe mientras dura esta sesión (se saca en esc_off).
+    # No se entra a un submap: uno vacío dejaría muerta la tecla Copilot.
+    command -v hyprctl >/dev/null 2>&1 || return 0   # fuera de Hyprland no hay nada que atar
+    local self_lua=${SELF//\\/\\\\}
+    self_lua=${self_lua//\"/\\\"}   # $SELF dentro del string Lua: escapa \ y "
+    hyprctl eval "hl.bind(\"Escape\", hl.dsp.exec_cmd(\"$self_lua cancelar\"), { non_consuming = true })" >/dev/null 2>&1 \
+        || hyprctl keyword bindn ", Escape, exec, $SELF cancelar" >/dev/null 2>&1 || true
+}
+
+# Con la burbuja escuchando (voz-escucha) Esc queda puesto: el que lo saca es ella al cerrarse.
+escucha_viva() {
+    local p
+    p=$(cat "$RUN/escucha.pid" 2>/dev/null) || return 1
+    [ -n "$p" ] && grep -qa voz-escucha "/proc/$p/cmdline" 2>/dev/null
+}
+
+esc_off() {
+    escucha_viva && return 0
+    [ -f "$ESC_FILE" ] || return 0
+    rm -f "$ESC_FILE"
+    command -v hyprctl >/dev/null 2>&1 || return 0
+    hyprctl eval 'hl.unbind("Escape")' >/dev/null 2>&1 || hyprctl keyword unbind ", Escape" >/dev/null 2>&1 || true
+}
+
+# Respaldo: copia del audio de cada grabación en RAM ($RUN/dictados, solo tuyo), las últimas 3 y de menos de 30 min.
+# "voz-recuperar" la vuelve a transcribir si el dictado se perdió. DICTADO_RESPALDO=0 lo apaga.
+RESPALDO_DIR="$RUN/dictados"
+respaldo_audio() {
+    grep -qE '^[[:space:]]*DICTADO_RESPALDO[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$CONFIG" 2>/dev/null && return 0
+    [ "$PRUEBA" = 1 ] && [ -z "${VOZ_PW_RECORD:-}" ] && return 0  # en pruebas no se graba el micrófono de verdad
+    mkdir -p "$RESPALDO_DIR" && chmod 700 "$RESPALDO_DIR" 2>/dev/null
+    find "$RESPALDO_DIR" -name '*.raw' -mmin +30 -delete 2>/dev/null
+    local f pid
+    f="$RESPALDO_DIR/$(date +%Y%m%d-%H%M%S-%N).raw"
+    ${VOZ_PW_RECORD:-pw-record} --rate 16000 --channels 1 --format s16 --raw "$f" >/dev/null 2>&1 &
+    pid=$!
+    while esta_grabando; do sleep 0.3; done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    ls -1t "$RESPALDO_DIR"/*.raw 2>/dev/null | tail -n +4 | xargs -r rm -f
+}
+
+orden_silencio_ms() {
+    local v
+    v=$(sed -nE 's/^[[:space:]]*DICTADO_ORDEN_SILENCIO_MS[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' "$CONFIG" 2>/dev/null | tail -1)
+    # Quien arranca la grabación puede pedir otro corte (el modo charla de Lexa deja pensar un poco más).
+    echo "${VOZ_ORDEN_SILENCIO_MS:-${v:-1500}}"
+}
+
+# Orden de F12: corta con DICTADO_ORDEN_SILENCIO_MS de silencio (1500; 0 = apagado) en vez del silence_timeout del
+# dictado. Mismo criterio que hyprwhspr: piso de ruido = mínimo de los primeros 0,6 s, silencio = menos del doble,
+# y recién cuenta después de oír voz.
+cortar_orden() {
+    local ms necesarias n=0 piso="" umbral="" armado=0 quietos=0 v
+    # Uno solo por grabación: si arranca otra, el de la anterior se retira.
+    echo "$BASHPID" > "$RUN/orden.cortador"
+    rm -f "$RUN/orden.voz"
+    ms=$(orden_silencio_ms)
+    [ "$ms" -gt 0 ] || return 0
+    necesarias=$(( (ms + 99) / 100 ))
+    while esta_grabando && [ -f "$ORDEN_FILE" ] && [ "$(cat "$RUN/orden.cortador" 2>/dev/null)" = "$BASHPID" ]; do
+        sleep 0.1
+        v=$(cat "$NIVEL" 2>/dev/null) || continue
+        [ -n "$v" ] || continue
+        n=$((n + 1))
+        if [ "$n" -le 6 ]; then
+            piso=$(awk -v a="${piso:-$v}" -v b="$v" 'BEGIN { print (b < a ? b : a) }')
+            continue
+        fi
+        [ -n "$umbral" ] || umbral=$(awk -v p="$piso" 'BEGIN { u = p * 2; print (u < 0.002 ? 0.002 : u) }')
+        if awk -v v="$v" -v u="$umbral" 'BEGIN { exit !(v >= u) }'; then
+            [ "$armado" = 1 ] || : > "$RUN/orden.voz"  # ya habló: lo mira el modo charla para no cortarle
+            armado=1
+            quietos=0
+        elif [ "$armado" = 1 ]; then
+            quietos=$((quietos + 1))
+            if [ "$quietos" -ge "$necesarias" ]; then
+                esta_grabando && [ -f "$ORDEN_FILE" ] && [ "$(cat "$RUN/orden.cortador" 2>/dev/null)" = "$BASHPID" ] && disparar
+                return 0
+            fi
+        fi
+    done
+}
+
+watcher() {
+    : > "$SESION_FILE"
+    esc_on
+    apagado || grabando
+    local n=0 paso=0.2
+    local maxs tope_n
+    maxs=$(max_segundos)
+    while esta_grabando; do
+        sleep "$paso"
+        n=$((n + 1))
+        if [ "$maxs" -gt 0 ]; then
+            tope_n=$((maxs * 5))
+            [ "$tope_n" -lt 1 ] && tope_n=1
+            if [ "$n" -ge "$tope_n" ]; then
+                if esta_grabando; then
+                    disparar
+                    avisar "Tope de ${maxs} s: se cortó el dictado" 6 1
+                fi
+                break
+            fi
+        fi
+    done
+    if [ -f "$DONE_FILE" ] || [ -f "$LISTO_FILE" ]; then
+        esc_off
+        apagado || cerrar
+        rm -f "$PID_FILE" "$SESION_FILE" "$MANOS_FILE"
+        return 0
+    fi
+    apagado || procesando
+    n=0
+    tope_n=$(awk -v m="$MAX_S" 'BEGIN { print int((m < 20 ? m : 20) / 0.2) }' 2>/dev/null || echo 100)
+    while [ ! -f "$DONE_FILE" ] && [ ! -f "$LISTO_FILE" ] && [ "$n" -lt "$tope_n" ]; do
+        sleep "$paso"
+        n=$((n + 1))
+    done
+    esc_off
+    apagado || cerrar
+    rm -f "$PID_FILE" "$SESION_FILE" "$MANOS_FILE"
+}
+
+fase="${1:-}"
+case "$fase" in
+    grabando) grabando; exit 0 ;;
+    procesando) procesando; exit 0 ;;
+    listo) listo; exit 0 ;;
+    soltar)
+        # Solo cuenta si esta misma apretada empezó la grabación. Manos libres: soltar no corta.
+        [ -f "$ABAJO_FILE" ] || exit 0
+        if [ -f "$MANOS_FILE" ]; then
+            rm -f "$ABAJO_FILE"
+            exit 0
+        fi
+        desde=$(cat "$ABAJO_FILE" 2>/dev/null || echo 0)
+        rm -f "$ABAJO_FILE"
+        tope=$(mantener_ms)
+        if [ "$tope" -gt 0 ] && [ $(( $(ahora_ms) - ${desde:-0} )) -ge "$tope" ] && esta_grabando; then
+            disparar
+        fi
+        exit 0 ;;
+    esc-on) esc_on; exit 0 ;;
+    esc-off)
+        # Solo si no hay dictado en curso: el dictado se queda con su Esc.
+        esta_grabando || [ -f "$SESION_FILE" ] || esc_off
+        exit 0 ;;
+    cancelar)
+        voz-cancelar-lexa >/dev/null 2>&1   # Esc corta también a Lexa (voz, charla, tarjetas)
+        # Esc: descarta. Sin sesión no hace nada (el bindn no debería estar).
+        if ! esta_grabando && [ ! -f "$SESION_FILE" ] && [ ! -f "$PID_FILE" ]; then
+            esc_off
+            exit 0
+        fi
+        : > "$CANCELAR_FILE"
+        if [ -f "$ORDEN_FILE" ]; then
+            echo descartar > "$ORDEN_FILE"
+        fi
+        if esta_grabando; then
+            cancelar_hyprwhspr
+        fi
+        avisar "Dictado cancelado" 4 1
+        : > "$DONE_FILE"
+        : > "$LISTO_FILE"
+        esc_off
+        cerrar
+        rm -f "$SESION_FILE" "$MANOS_FILE" "$ABAJO_FILE"
+        exit 0 ;;
+    descartar)
+        # Corta una grabación de orden sin mandarla ni pegarla (el modo charla, cuando nadie habló).
+        if esta_grabando && [ -f "$ORDEN_FILE" ]; then
+            echo descartar > "$ORDEN_FILE"
+            disparar
+        fi
+        exit 0 ;;
+    orden)
+        # F12 (Lexa): al empezar marca la grabación como orden; el segundo toque la corta igual que Copilot.
+        esta_grabando || : > "$ORDEN_FILE" ;;
+    "")
+        # Copilot: el dictado tiene prioridad, Lexa se calla y cierra la charla.
+        voz-cancelar-lexa >/dev/null 2>&1
+        # Copilot: una marca de orden vieja (F12 cancelado) no puede mandar este dictado a Lexa.
+        esta_grabando || rm -f "$ORDEN_FILE"
+        # Doble toque (solo Copilot, no F12): el segundo toque dentro de DICTADO_DOBLE_MS engancha
+        # manos libres (soltar ya no corta). Un toque más pega. El toque simple sigue siendo toggle.
+        if esta_grabando && [ ! -f "$ORDEN_FILE" ] && [ ! -f "$MANOS_FILE" ] && manos_libres_on; then
+            t0=$(cat "$INICIO_FILE" 2>/dev/null || echo 0)
+            if [ "${t0:-0}" -gt 0 ] && [ $(( $(ahora_ms) - t0 )) -le "$(doble_ms)" ]; then
+                : > "$MANOS_FILE"
+                rm -f "$ABAJO_FILE"
+                avisar "Manos libres" 4 1
+                exit 0
+            fi
+        fi
+        ;;
+    *) echo "uso: voz-indicador [grabando|procesando|listo|soltar|orden|cancelar]" >&2; exit 2 ;;
+esac
+
+# Toggle: dispara hyprwhspr y, si quedó grabando, arranca el watcher.
+# Una marca vieja (p. ej. de una grabación cortada al reiniciar hyprwhspr) haría que el
+# "soltar" de este toque corte la grabación recién empezada.
+rm -f "$ABAJO_FILE"
+antes=0
+esta_grabando && antes=1
+apretada=$(ahora_ms)
+if [ "$antes" = 0 ]; then
+    echo "$apretada" > "$INICIO_FILE"
+    rm -f "$MANOS_FILE" "$CANCELAR_FILE" "$LISTO_FILE"
+fi
+disparar
+[ "$PRUEBA" = 1 ] || sleep 0.15
+if [ "$antes" = 0 ] && esta_grabando; then
+    echo "$apretada" > "$ABAJO_FILE"
+else
+    rm -f "$ABAJO_FILE"
+    [ "$antes" = 1 ] && rm -f "$MANOS_FILE"
+fi
+if [ "$antes" = 0 ] && esta_grabando && [ -f "$ORDEN_FILE" ]; then
+    cortar_orden </dev/null >/dev/null 2>&1 &
+fi
+if [ "$antes" = 0 ] && esta_grabando; then
+    respaldo_audio </dev/null >/dev/null 2>&1 &
+fi
+if [ "$antes" = 0 ] && esta_grabando; then
+    if [ -f "$PID_FILE" ]; then
+        old=$(cat "$PID_FILE" 2>/dev/null || true)
+        [ -n "$old" ] && grep -qa voz-indicador "/proc/$old/cmdline" 2>/dev/null && kill "$old" 2>/dev/null || true
+    fi
+    watcher &
+    echo $! > "$PID_FILE"
+fi
+exit 0

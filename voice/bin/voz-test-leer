@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Pruebas de "leeme esto" (voz-leer) en modo simulado: sin portapapeles real, sin audio, sin micrófono, sin IA.
+# Textos inventados. No toca la bandera, el config ni el resto pendiente reales.
+# VOZ_BIN / VOZ_COMANDOS permiten probar copias (por defecto, lo instalado).
+BIN="${VOZ_BIN:-$(cd "$(dirname "$(realpath "$0")")" && pwd)}"  # por defecto, este repo
+# Sin esto voz-hablar se re-ejecuta con el Python de Piper al importarlo y las pruebas no ven nada.
+export LEXA_PIPER_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
+COMANDOS="${VOZ_COMANDOS:-$HOME/.config/voz/comandos.txt}"
+CORRECCIONES="$HOME/.config/voz/correcciones.txt"
+TMP=$(mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/voz-test-leer.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+OK=0; TOTAL=0
+
+# Programas de mentira: si algo intentara sonar, pegar o abrir una ventana, queda anotado en $TMP/llamadas.
+mkdir "$TMP/stub"
+for p in paplay canberra-gtk-play notify-send voz-hablar voz-tarjeta zenity wl-paste wl-copy wtype hyprctl; do
+    printf '#!/bin/sh\necho "%s" >> "%s/llamadas"\n' "$p" "$TMP" > "$TMP/stub/$p"
+    chmod +x "$TMP/stub/$p"
+done
+export PATH="$TMP/stub:$BIN:$PATH"
+export VOZ_HABLA_PRUEBA=1 VOZ_TARJETA_PRUEBA=1 VOZ_TARJETA="$TMP/stub/voz-tarjeta" VOZ_LEER_SIMULADO=1 VOZ_CONFIG="$TMP/config.txt" VOZ_MODO_CLASE="$TMP/modo-clase"
+export XDG_RUNTIME_DIR="$TMP"
+unset VOZ_IA VOZ_HABLAR_MAX VOZ_LEER_SELECCION VOZ_LEER_PORTAPAPELES VOZ_LEER_VENTANA VOZ_LEER_CTRLC
+RESTO="$TMP/voz-leer-resto"
+echo "VOZ_HABLA=1" > "$VOZ_CONFIG"
+
+prueba() {  # nombre, esperado, obtenido
+    TOTAL=$((TOTAL + 1))
+    if [ "$2" = "$3" ]; then OK=$((OK + 1)); echo "✅ $1"
+    else echo "❌ $1"; echo "     esperado:  '$2'"; echo "     obtenido:  '$3'"; fi
+}
+leer_todo() { VOZ_LEER_SELECCION="$2" VOZ_LEER_PORTAPAPELES="$3" voz-leer "$1"; }
+# leer: lo mismo sin la línea "[origen] ..." (el cartel que dice de dónde leyó se prueba aparte).
+leer() { leer_todo "$@" > "$TMP/salida"; local rc=$?; sed '/^\[origen\]/d' "$TMP/salida"; return $rc; }
+
+# --- 1) Frases -> comando, y que no se confirmen en voz alta ---
+frase() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from voz_clave import procesar, frase_hablada
+_, _, status, resueltos, _ = procesar(sys.argv[4], sys.argv[2], sys.argv[3], usar_ia=False)
+print((" ;; ".join(c for _, c in resueltos) if status == "MATCH" else "NOMATCH") + " | " + frase_hablada(resueltos))
+PY
+}
+for f in "Leeme esto, Lexa" "leé esto lexa" "Lexa, leeme lo seleccionado"; do
+    prueba "$f" "voz-leer seleccion | " "$(frase "$f")"
+done
+prueba "Leeme lo copiado, Lexa" "voz-leer copiado | " "$(frase "Leeme lo copiado, Lexa")"
+for f in "Seguí, Lexa" "seguí leyendo lexa"; do
+    prueba "$f" "voz-leer seguir | " "$(frase "$f")"
+done
+
+# --- 2) Texto corto: selección, portapapeles, nada ---
+prueba "lee la selección" "[leería] Texto seleccionado inventado." "$(leer seleccion "Texto seleccionado inventado." "Texto copiado inventado.")"
+prueba "selección vacía y nada marcado: NO lee el portapapeles viejo" "[aviso] No encontré texto marcado" "$(leer seleccion "" "Texto copiado inventado.")"
+prueba "leeme lo copiado: directo el portapapeles" "[leería] Texto copiado inventado." "$(leer copiado "Texto seleccionado inventado." "Texto copiado inventado.")"
+prueba "leeme lo copiado sin texto" "[leería] No hay nada para leer." "$(leer copiado "" "   ")"
+prueba "texto corto: no deja resto" "no" "$([ -e "$RESTO" ] && echo si || echo no)"
+prueba "seguí sin nada pendiente: no hace ni dice nada" "0:" "$(leer seguir "Texto seleccionado inventado." "x"; echo "$?:")"
+
+# --- 2b) El cartel dice de dónde leyó: primero la selección; el portapapeles solo si no hay nada seleccionado ---
+prueba "cartel: leyó la selección" "[origen] selección" "$(leer_todo seleccion "Frase seleccionada inventada." "Todo el texto copiado inventado." | head -n 1)"
+prueba "con selección NO lee el portapapeles" "[leería] Frase seleccionada inventada." "$(leer_todo seleccion "Frase seleccionada inventada." "Todo el texto copiado inventado." | tail -n 1)"
+prueba "cartel: selección copiada con Ctrl+C simulado" "[origen] selección (copiada)" "$(VOZ_LEER_CTRLC="Frase marcada inventada." leer_todo seleccion "" "Todo el texto copiado inventado." | head -n 1)"
+prueba "cartel: leeme lo copiado" "[origen] portapapeles" "$(leer_todo copiado "Frase seleccionada inventada." "Todo el texto copiado inventado." | head -n 1)"
+prueba "seguí y sin texto: sin cartel de origen" "0" "$( (leer_todo seguir "" ""; leer_todo seleccion "" "") | grep -c '^\[origen\]')"
+
+# --- 2c) Apps que no publican la selección (simulado): terminal, Chrome de trabajo, Ctrl+C simulado ---
+for v in kitty Alacritty foot org.kde.konsole org.wezfurlong.wezterm com.mitchellh.ghostty xfce4-terminal cursor; do
+    prueba "b) $v: no simula Ctrl+C, pide copiar a mano" "[aviso] En la terminal copiá con Ctrl+Shift+C y decí: leeme lo copiado" \
+        "$(VOZ_LEER_VENTANA=$v VOZ_LEER_CTRLC="NO DEBERIA LEERSE" leer seleccion "" "Texto copiado inventado.")"
+done
+prueba "c) Chrome: no lee páginas de trabajo" "[aviso] No leo páginas de trabajo" \
+    "$(VOZ_LEER_VENTANA=google-chrome VOZ_LEER_CTRLC="NO DEBERIA LEERSE" leer seleccion "" "Texto copiado inventado.")"
+prueba "d) otra app: lee lo marcado (Ctrl+C simulado), no el portapapeles viejo" "[leería] Frase marcada inventada." \
+    "$(VOZ_LEER_VENTANA=org.example.Editor VOZ_LEER_CTRLC="Frase marcada inventada." leer seleccion "" "Texto copiado inventado.")"
+prueba "e) otra app sin nada marcado: no lee el portapapeles viejo" "[aviso] No encontré texto marcado" \
+    "$(VOZ_LEER_VENTANA=org.example.Editor leer seleccion "" "Texto copiado inventado.")"
+prueba "sin ventana activa: no simula nada" "[aviso] No encontré texto marcado" \
+    "$(VOZ_LEER_VENTANA= VOZ_LEER_CTRLC="NO DEBERIA LEERSE" leer seleccion "" "")"
+prueba "con selección publicada no hace falta Ctrl+C (aunque sea terminal)" "[leería] Texto seleccionado inventado." \
+    "$(VOZ_LEER_VENTANA=kitty leer seleccion "Texto seleccionado inventado." "")"
+prueba "3) leeme lo copiado sigue leyendo el portapapeles (aunque sea Chrome o terminal)" "[leería] Texto copiado inventado." \
+    "$(VOZ_LEER_VENTANA=kitty leer copiado "" "Texto copiado inventado.")"
+
+# --- 2d) Lo mismo con el código real y un portapapeles de mentira (archivos en $TMP): guardar, vaciar, Ctrl+C, restaurar ---
+F="$TMP/falso"; mkdir "$F" "$F/bin"
+cat > "$F/bin/wl-paste" <<FIN
+#!/bin/sh
+a="$F/clip"; lista=0
+for x in "\$@"; do case "\$x" in --primary) a="$F/primaria";; --list-types) lista=1;; esac; done
+[ -s "\$a" ] || { echo "Nothing is copied" >&2; exit 1; }
+if [ \$lista = 1 ]; then echo "text/plain;charset=utf-8"; else cat "\$a"; fi
+FIN
+cat > "$F/bin/wl-copy" <<FIN
+#!/bin/sh
+echo "wl-copy \$*" >> "$F/pasos"
+case "\$1" in --clear) : > "$F/clip";; *) cat > "$F/clip";; esac
+FIN
+cat > "$F/bin/wtype" <<FIN
+#!/bin/sh
+echo "wtype \$*" >> "$F/pasos"
+[ -s "$F/marcado" ] && cat "$F/marcado" > "$F/clip"
+exit 0
+FIN
+cat > "$F/bin/hyprctl" <<FIN
+#!/bin/sh
+printf '{"class": "%s"}\\n' "\$(cat "$F/clase")"
+FIN
+chmod +x "$F/bin/"*
+real() { : > "$F/pasos"; PATH="$F/bin:$PATH" VOZ_LEER_SIMULADO=0 voz-leer seleccion | sed '/^\[origen\]/d'; }
+printf 'Portapapeles viejo inventado.' > "$F/clip"; printf 'Frase marcada inventada.' > "$F/marcado"; echo "org.example.Editor" > "$F/clase"
+prueba "real d) lee lo marcado" "[leería] Frase marcada inventada." "$(real)"
+prueba "real d) el portapapeles queda como estaba" "Portapapeles viejo inventado." "$(cat "$F/clip")"
+prueba "real d) pasos: vaciar, Ctrl+C, restaurar" "wl-copy --clear|wtype -M ctrl c -m ctrl|wl-copy --type text/plain;charset=utf-8" "$(real >/dev/null; paste -sd '|' "$F/pasos")"
+: > "$F/marcado"
+prueba "real e) nada marcado: no lee el portapapeles viejo" "[aviso] No encontré texto marcado" "$(real)"
+prueba "real e) el portapapeles queda como estaba" "Portapapeles viejo inventado." "$(cat "$F/clip")"
+printf 'Frase marcada inventada.' > "$F/marcado"; : > "$F/clip"
+prueba "real d) portapapeles vacío antes: queda vacío después" "[leería] Frase marcada inventada.|" "$(real)|$(cat "$F/clip")"
+printf 'Portapapeles viejo inventado.' > "$F/clip"; echo "kitty" > "$F/clase"
+prueba "real b) terminal: cartel y ni una tecla" "[aviso] En la terminal copiá con Ctrl+Shift+C y decí: leeme lo copiado|" "$(real)|$(cat "$F/pasos")"
+echo "google-chrome" > "$F/clase"
+prueba "real c) Chrome: cartel y ni una tecla" "[aviso] No leo páginas de trabajo|" "$(real)|$(cat "$F/pasos")"
+echo "librewolf" > "$F/clase"; printf 'Selección publicada inventada.' > "$F/primaria"
+prueba "real: con selección primaria no toca el portapapeles" "[leería] Selección publicada inventada.|" "$(real)|$(cat "$F/pasos")"
+
+# --- 3) Texto largo: tramos de ~1500, "Hay más. Decí seguí.", resto en RAM con chmod 600 ---
+LARGO=$(for i in $(seq 1 90); do printf 'La oración inventada número %s termina acá. ' "$i"; done)
+LARGO=${LARGO% }
+T1=$(leer seleccion "$LARGO" "")
+prueba "tramo 1 termina avisando que hay más" "termina acá. Hay más. Decí seguí." "${T1: -33}"
+prueba "tramo 1 no pasa de ~1500 caracteres" "si" "$([ ${#T1} -le 1540 ] && [ ${#T1} -ge 1200 ] && echo si || echo "no (${#T1})")"
+prueba "resto guardado con chmod 600" "600" "$(stat -c %a "$RESTO" 2>/dev/null)"
+RUN_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+prueba "resto bajo XDG_RUNTIME_DIR" "1" "$(case "$RESTO" in "$RUN_BASE"/*) echo 1;; *) echo 0;; esac)"
+T2=$(leer seguir "" "")
+prueba "seguí: tramo 2 avisa que hay más" "Hay más. Decí seguí." "${T2: -20}"
+T3=$(leer seguir "" "")
+prueba "seguí: último tramo sin aviso" "La oración inventada número 90 termina acá." "${T3: -43}"
+prueba "al terminar se borra el resto" "no" "$([ -e "$RESTO" ] && echo si || echo no)"
+JUNTO=$(printf '%s %s %s' "$T1" "$T2" "$T3" | sed 's/\[leería\] //g; s/ Hay más\. Decí seguí\.//g')
+prueba "los 3 tramos juntos = texto completo, sin perder ni repetir" "$LARGO" "$JUNTO"
+prueba "seguí después del final: nada" "" "$(leer seguir "" "")"
+
+# --- 4) El resto vence a los 10 minutos ---
+leer seleccion "$LARGO" "" >/dev/null
+touch -d '11 minutes ago' "$RESTO"
+prueba "resto vencido: seguí no dice nada" "" "$(leer seguir "" "")"
+prueba "resto vencido: se borra" "no" "$([ -e "$RESTO" ] && echo si || echo no)"
+leer seleccion "$LARGO" "" >/dev/null
+prueba "una lectura nueva corta descarta el resto viejo" "no" "$(leer copiado "" "Otro texto inventado." >/dev/null; [ -e "$RESTO" ] && echo si || echo no)"
+
+# --- 5) Modo clase y VOZ_HABLA=0: no habla, muestra el texto ---
+voz-modo-clase on; : > "$TMP/llamadas"
+prueba "modo clase: ventana, sin voz" "[ventana] Texto seleccionado inventado." "$(leer seleccion "Texto seleccionado inventado." "")"
+prueba "modo clase, sin texto: aviso visual" "[aviso] No hay nada para leer." "$(leer copiado "" "")"
+prueba "modo clase: texto largo entero en la ventana" "[ventana] $LARGO" "$(leer seleccion "$LARGO" "")"
+prueba "modo clase: no deja resto" "no" "$([ -e "$RESTO" ] && echo si || echo no)"
+voz-modo-clase off; : > "$TMP/llamadas"
+echo "VOZ_HABLA=0" > "$VOZ_CONFIG"
+prueba "VOZ_HABLA=0: ventana, sin voz" "[ventana] Texto copiado inventado." "$(leer copiado "" "Texto copiado inventado.")"
+
+# --- 6) voz: con lectura andando no se dice "Listo, ..." ---
+source <(sed -n '/^CONFIG=/,/^# --- 0)/p' "$BIN/voz")
+HABLAR_PID="$TMP/hablar.pid"
+printf 'VOZ_HABLA=1\nVOZ_CONFIRMA=1\n' > "$VOZ_CONFIG"
+RESULT=$'MATCH\tListo, abrí gmail.\nleeme esto\tvoz-leer seleccion\nabrir gmail\tsetsid -f inventado'
+prueba "VOZ_CONFIRMA=1 + leeme esto: no dice Listo" "" "$(confirmar "Listo, abrí gmail.")"
+RESULT=$'MATCH\tListo, abrí gmail.\nabrir gmail\tsetsid -f inventado'
+prueba "VOZ_CONFIRMA=1 sin lectura: dice Listo" "[hablaría] Listo, abrí gmail." "$(confirmar "Listo, abrí gmail.")"
+echo $$ > "$HABLAR_PID"
+prueba "VOZ_CONFIRMA=1 con una voz sonando: no dice Listo" "" "$(confirmar "Listo, abrí gmail.")"
+echo 999999999 > "$HABLAR_PID"
+prueba "hablar.pid viejo (nadie hablando): dice Listo" "[hablaría] Listo, abrí gmail." "$(confirmar "Listo, abrí gmail.")"
+
+# --- 7) voz-hablar: tope por defecto 400, configurable con VOZ_HABLAR_MAX ---
+tope() {
+    python3 - "$BIN/voz-hablar" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+sys.dont_write_bytecode = True
+m = (lambda n, r: (lambda L, U, l: (lambda mod: (sys.modules.__setitem__(n, mod), l.exec_module(mod), mod)[2])(U.module_from_spec(U.spec_from_loader(n, l))))(__import__("importlib.machinery").machinery, __import__("importlib.util").util, __import__("importlib.machinery").machinery.SourceFileLoader(n, r)))("voz_hablar", sys.argv[1])
+partes = m.recortar(m.oraciones(m.limpiar("Oración inventada de relleno. " * 100)))
+print(m.MAX_CHARS, len(" ".join(partes)) <= m.MAX_CHARS)
+PY
+}
+prueba "voz-hablar sin VOZ_HABLAR_MAX: 400" "400 True" "$(tope)"
+prueba "voz-hablar con VOZ_HABLAR_MAX=1500" "1500 True" "$(VOZ_HABLAR_MAX=1500 tope)"
+prueba "voz-hablar con VOZ_HABLAR_MAX mal escrito: 400" "400 True" "$(VOZ_HABLAR_MAX=mucho tope)"
+
+# --- 7b) voz-hablar: oraciones y voz por oración (es = Daniela, en = Jenny), sin audio ---
+voces() {  # texto → "idioma|oración" por renglón
+    python3 - "$BIN/voz-hablar" "$1" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+sys.dont_write_bytecode = True
+m = (lambda n, r: (lambda L, U, l: (lambda mod: (sys.modules.__setitem__(n, mod), l.exec_module(mod), mod)[2])(U.module_from_spec(U.spec_from_loader(n, l))))(__import__("importlib.machinery").machinery, __import__("importlib.util").util, __import__("importlib.machinery").machinery.SourceFileLoader(n, r)))("voz_hablar", sys.argv[1])
+m.MAX_CHARS = 4500
+partes = m.recortar(m.oraciones(m.limpiar(sys.argv[2])))
+for o, lang in zip(partes, m.idiomas(partes)):
+    print(f"{lang}|{o}")
+PY
+}
+solo_voces() { voces "$1" | cut -d'|' -f1 | paste -sd ' '; }
+BBC="Visit BBC News for the latest news, breaking news, video, audio and analysis. BBC News provides trusted World, U.S. and U.K. news as well as local and regional perspectives. Also entertainment"
+prueba "BBC: no corta en U.S. ni U.K. (3 oraciones)" "3" "$(voces "$BBC" | wc -l)"
+prueba "BBC: todo Jenny" "en en en" "$(solo_voces "$BBC")"
+prueba "BBC: la oración del medio queda entera" "en|BBC News provides trusted World, U.S. and U.K. news as well as local and regional perspectives." "$(voces "$BBC" | sed -n 2p)"
+prueba "español con palabras sueltas en inglés: todo Daniela" "es es es es" \
+    "$(solo_voces "Tengo que hacer un check del meeting de mañana. Después mando el resumen por Gmail. Check listo. El meeting es a las 3.5 de la tarde, más o menos.")"
+prueba "mezclado por oraciones: cada una con su voz" "es en en es" \
+    "$(solo_voces "Hola, te paso lo que dijo el profesor. The meeting is on Monday at 3 p.m. in the main building. Please read the first two chapters before the class. Después te cuento cómo me fue.")"
+prueba "pedazo corto toma la voz de la vecina (inglés)" "en en" "$(solo_voces "This is the last thing that we need to check. Done deal.")"
+prueba "pedazo corto toma la voz de la vecina (español)" "es es" "$(solo_voces "Ya terminé todo lo que me pediste para hoy. Meeting ok.")"
+prueba "pedazo corto al principio: toma la siguiente" "en en" "$(solo_voces "Breaking. The latest news from the world is here for you.")"
+prueba "abreviaturas: Dr., Sra., e.g., a.m. no cortan" "2" \
+    "$(voces "El Dr. Pérez y la Sra. Gómez llegan a las 9 a.m. con todo, e.g. los papeles. Después se van." | wc -l)"
+prueba "etc. seguido de mayúscula sí corta" "2" "$(voces "Traé pan, queso, etc. Después vemos qué falta." | wc -l)"
+prueba "todo ambiguo: español" "es" "$(solo_voces "Target Denver.")"
+prueba "palabra suelta en inglés sin vecina: inglés" "en" "$(solo_voces "Thanks.")"
+prueba "frases fijas de Lexa: Daniela" "es es" "$(solo_voces "Hay más. Decí seguí.")"
+prueba "texto en inglés + Hay más. Decí seguí.: el aviso lo dice Daniela" "en es es" \
+    "$(solo_voces "This is the last thing that we need to read for today. Hay más. Decí seguí.")"
+
+# --- 8) Nada real: ni audio, ni portapapeles, ni ventanas; y el texto no quedó en ningún log ---
+prueba "no se llamó a ningún programa real" "" "$(cat "$TMP/llamadas" 2>/dev/null)"
+prueba "el texto leído no está en logs ni en aprendidas.txt" "0" \
+    "$(cat "$HOME/.config/voz/log.txt" "$HOME/.config/voz/aprendidas.txt" /tmp/voz-debug.log 2>/dev/null | grep -c 'inventada número\|seleccionado inventado\|copiado inventado')"
+
+echo
+echo "leer $OK/$TOTAL OK"
+[ "$OK" = "$TOTAL" ]

@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+# Pruebas del núcleo de la burbuja-isla: geometría, resorte, escenas, estado y render a PNG. Sin GTK ni pantalla.
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+RUN = tempfile.mkdtemp(prefix="voz-test-isla-")
+os.environ["XDG_RUNTIME_DIR"] = RUN
+
+import cairo  # noqa: E402
+import voz_estado as ve  # noqa: E402
+import voz_isla as isla  # noqa: E402
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+def ctx_nuevo(w=900, h=970):
+    sf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    return sf, cairo.Context(sf)
+
+
+def cerca(a, b, tol=0.01):
+    return abs(a - b) <= tol
+
+
+# ---- geometría
+sf, cr = ctx_nuevo()
+prueba("ph=0: camino_panel no traza", isla.camino_panel(cr, ph=0) is False and not cr.has_current_point())
+prueba("ph<0: camino_panel no traza", isla.camino_panel(cr, ph=-5) is False)
+isla.camino_barra_y_panel(cr, ph=0)
+ex0 = cr.path_extents()
+prueba("K = 1920/1360 definido una sola vez", cerca(isla.K, 1920 / 1360, 1e-9))
+prueba("K aplicado: fila 723, Nudo 34, panel 791, alto máx 875, filete 23, r2 28, padding 34",
+       (isla.FILA_W, isla.NUDO, isla.PW, isla.PH_MAX, isla.FILETE, isla.R2, isla.PAD) == (723, 34, 791, 875, 23, 28, 34))
+prueba("K aplicado: escala tipográfica 17/20/23/28/40 y botón 31", (isla.T12, isla.T14, isla.T16, isla.T20, isla.T28) == (17, 20, 23, 28, 40) and isla.BOTON_H == 31)
+prueba("grilla de 8 -> 11", isla.Si(8) == 11)
+prueba("geometría de la barra: x 17..1903, y 14..83 (alto 69), r 25",
+       (isla.BARRA["x0"] + isla.ORIGEN_X, isla.BARRA["x1"] + isla.ORIGEN_X, isla.BARRA["y0"], isla.BARRA["yb"], isla.BARRA["r"]) == (17, 1903, 14, 83, 25))
+prueba("superficie 900x970 centrada en x=960 (origen 510)", (isla.SW, isla.SH) == (900, 970) and isla.ORIGEN_X + isla.SW / 2 == 960 and isla.CX == 450)
+prueba("la fila (723) cabe en la superficie (900) y está centrada", isla.FILA_W <= isla.SW and cerca(isla.FILA_X + isla.FILA_W / 2, isla.SW / 2))
+prueba("contorno máximo (panel 875 + filetes) cabe en 900x970", isla.BARRA["yb"] + isla.PH_MAX < isla.SH and isla.PW + 2 * isla.FILETE <= isla.SW)
+prueba("ph=0: barra sola termina en yb", cerca(ex0[3], 83))
+cr.new_path()
+isla.camino_barra_y_panel(cr, ph=200)
+prueba("con panel la forma baja a yb+ph", cerca(cr.path_extents()[3], 283))
+cr.new_path()
+isla.camino_panel(cr, ph=200)
+ex = cr.path_extents()
+prueba("panel: borde izq/der = cx±(pw/2+f)", cerca(ex[0], 450 - 395.5 - 23, 0.6) and cerca(ex[2], 450 + 395.5 + 23, 0.6))
+prueba("panel: arriba en yb y abajo en yb+ph", cerca(ex[1], 83, 0.5) and cerca(ex[3], 283))
+cr.new_path()
+isla.camino_panel(cr, ph=isla.PH_MAX)
+ex = cr.path_extents()
+prueba("contorno máximo cabe en 900x970", ex[0] >= 0 and ex[2] <= 900 and ex[1] >= 0 and ex[3] <= 970)
+# puntos clave: filete tangente (horizontal en la unión, vertical al llegar a la pared) y lado recto
+sf, cr = ctx_nuevo()
+isla.camino_panel(cr, ph=200)
+pts = [(ptype, p) for ptype, p in cr.copy_path()]
+prueba("arranca en (cx+pw/2+f, yb)", cerca(pts[0][1][0], 450 + 395.5 + 23, 0.6) and cerca(pts[0][1][1], 83))
+# la pared derecha: x = cx+pw/2 desde yb+f; centro del filete en (cx+pw/2+f, yb+f)
+sf, cr = ctx_nuevo()
+cr.new_path()
+isla.camino_panel(cr, ph=200)
+a = 450 + 395.5
+sf2, c2 = ctx_nuevo()
+c2.set_source_rgba(0, 0, 0, 1)
+c2.new_path()
+isla.camino_panel(c2, ph=200)
+c2.fill()
+sf2.flush()
+alfa = lambda x, y: sf2.get_data()[int(y) * sf2.get_stride() + int(x) * 4 + 3]
+prueba("pared derecha recta: opaco en x=a-2, y=yb+100", alfa(a - 2, 183) == 255 and alfa(a + 2, 183) == 0)
+prueba("filete cóncavo: material pegado a la pared (a+2,yb+1) y hueco dentro del círculo (a+15,yb+1)", alfa(a + 2, 84) == 255 and alfa(a + 21, 84) == 0)
+prueba("bajo el filete (a-1,yb+1) está lleno", alfa(a - 1, 84) == 255)
+# tangencia: el punto del arco a 45° respecto del centro del filete
+fx, fy = a + 23, 83 + 23
+px_, py_ = fx - 23 * math.cos(math.pi / 4), fy - 23 * math.sin(math.pi / 4)
+prueba("punto a 45° del filete está en el borde (±1px)", alfa(px_ - 1.2, py_ - 1.2) == 255 and alfa(px_ + 1.2, py_ + 1.2) == 0)
+cr.new_path()
+isla.camino_panel(cr, ph=10)
+prueba("ph chico: f=0.6*ph y r2=ph/2 (no desborda)", cerca(cr.path_extents()[0], 450 - 395.5 - 6, 0.6) and cr.path_extents()[3] <= 93.01)
+# esquinas inferiores
+prueba("esquina inferior redondeada (r2=28): (b+1, yb+ph-1) vacío", alfa(450 - 395 + 1, 282) == 0 and alfa(450, 282) == 255)
+
+# ---- resorte
+r = isla.Resorte(0.0)
+r.objetivo = 791.0
+maxv, n, dt = 0.0, 0, 1 / 60
+while n < 600:
+    r.paso(dt)
+    maxv = max(maxv, r.valor)
+    n += 1
+prueba(f"resorte converge a ±0.5 px ({r.valor:.3f})", abs(r.valor - 791) <= 0.5)
+prueba(f"resorte no pasa más de 8 % (pico {maxv:.1f})", maxv <= 791 * 1.08)
+prueba("resorte tiene rebote leve (>objetivo)", maxv > 791)
+r2 = isla.Resorte(875.0)
+r2.objetivo = 0.0
+for _ in range(300):
+    r2.paso(1 / 60)
+prueba("resorte cierra a 0 ±0.5", abs(r2.valor) <= 0.5)
+rr = isla.Resorte(0.0)
+rr.objetivo = 350.0
+for _ in range(10):
+    rr.paso(1 / 30)
+prueba("resorte estable con dt grande (sin NaN)", rr.valor == rr.valor and abs(rr.valor) < 1e4)
+
+# ---- escenas
+prueba("escenas escuchando y pensando registradas", {"escuchando", "pensando"} <= set(isla.ESCENAS))
+prueba("alto de escenas <= 875", all(0 < al <= 875 for al, _ in isla.ESCENAS.values()))
+prueba("alto de escenas = diseño x K (múltiplo de 8 x K)", all(al == isla.Si(al_d) for al, al_d in zip((a for a, _ in (isla.ESCENAS[n] for n in ("escuchando", "pensando", "aviso"))), (208, 248, 96))))
+for nombre, (al, fn) in isla.ESCENAS.items():
+    try:
+        sf, cr = ctx_nuevo(791, al)
+        fn(cr, {"parcial": "hola " * 80, "pasos": ["a", "b"], "paso": 1, "nivel_mic": 0.7}, 791, al, 1.0, 1.0)
+        fn(cr, {}, 791, al, 1.0, 0.0)
+        prueba(f"escena {nombre} dibuja (con datos y vacía)", True)
+    except Exception as ex_:  # noqa: BLE001
+        prueba(f"escena {nombre} dibuja ({ex_})", False)
+
+# ---- fila
+for est in ("oido", "pausada", "apagada", "escuchando", "pensando"):
+    try:
+        sf, cr = ctx_nuevo()
+        isla.dibujar_fila(cr, {"estado": est, "nivel_mic": 0.4}, 12.3)
+        isla.dibujar_fila(cr, {"estado": est, "datos": {"proximo_evento": "X"}}, 5.3)
+        prueba(f"fila {est} dibuja", True)
+    except Exception as ex_:  # noqa: BLE001
+        prueba(f"fila {est} dibuja ({ex_})", False)
+
+# ---- estado
+try:
+    os.unlink(ve.ruta_pildora())
+except OSError:
+    pass
+prueba("leer() sin archivo -> None", ve.leer() is None)
+ve.publicar(modo="charla", estado="escuchando", nivel_mic=0.4, parcial="hola")
+d = ve.leer()
+prueba("publicar/leer ida y vuelta", d and d["estado"] == "escuchando" and d["parcial"] == "hola" and "ts" in d)
+prueba("pildora.json modo 600", oct(os.stat(ve.ruta_pildora()).st_mode & 0o777) == "0o600")
+ve.publicar(estado="pensando", parcial=None)
+d = ve.leer()
+prueba("publicar mezcla y None borra", d["estado"] == "pensando" and "parcial" not in d and d["modo"] == "charla")
+prueba("publicar no deja .tmp", not [f for f in os.listdir(ve.directorio()) if f.endswith(".tmp")])
+# atómico: un lector en paralelo nunca ve JSON roto
+import warnings
+warnings.simplefilter('ignore')
+pid = os.fork()
+if pid == 0:
+    for i in range(300):
+        ve.publicar(estado="escuchando", nivel_mic=i / 300, parcial="x" * 2000)
+    os._exit(0)
+rotos = 0
+while True:
+    if ve.leer() is None:
+        rotos += 1
+    done, _ = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+prueba(f"lectura concurrente nunca ve JSON roto ({rotos})", rotos == 0)
+# efectivo: reciente
+ve.publicar(estado="hablando", ts=time.time())
+prueba("estado_efectivo usa pildora.json reciente", ve.estado_efectivo()["estado"] == "hablando")
+# viejo -> cae a esfera.estado
+ve.publicar(estado="hablando", ts=time.time() - 30)
+for viejo, esperado, modo in (("reposo", "oido", "charla"), ("escuchando", "escuchando", "charla"), ("pensando", "pensando", "charla"),
+                              ("hablando", "hablando", "charla"), ("dictando", "escuchando", "f12")):
+    with open(ve.ruta_viejo(), "w") as f:
+        f.write(viejo + "\n")
+    e = ve.estado_efectivo()
+    prueba(f"esfera.estado '{viejo}' -> {esperado}/{modo}", e["estado"] == esperado and e["modo"] == modo)
+os.unlink(ve.ruta_pildora())
+prueba("sin pildora.json cae a esfera.estado", ve.estado_efectivo()["origen"] == "esfera.estado")
+os.unlink(ve.ruta_viejo())
+prueba("sin nada -> oído abierto", ve.estado_efectivo()["estado"] == "oido")
+prueba("todos los estados nuevos válidos", set(ve.ESTADOS) >= {"apagada", "oido", "pausada", "escuchando", "pensando", "hablando", "listo"})
+# voz-esfera --estado sigue escribiendo el viejo
+sal = subprocess.run([sys.executable, os.path.join(BIN, "voz-esfera"), "--estado", "pensando"], capture_output=True, text=True,
+                     env=dict(os.environ, XDG_RUNTIME_DIR=RUN))
+prueba("voz-esfera --estado pensando sigue andando", sal.returncode == 0 and open(ve.ruta_viejo()).read().strip() == "pensando")
+prueba("...y estado_efectivo lo lee", ve.estado_efectivo()["estado"] == "pensando")
+
+# ---- render-png y píxeles del panel
+png = os.path.join(RUN, "e.png")
+sal = subprocess.run([sys.executable, os.path.join(BIN, "voz-esfera"), "--render-png", "escuchando", png, "--t", "2.0"],
+                     capture_output=True, text=True)
+prueba("--render-png escuchando genera archivo no vacío", sal.returncode == 0 and os.path.exists(png) and os.path.getsize(png) > 1000)
+sal = subprocess.run([sys.executable, os.path.join(BIN, "voz-esfera"), "--render-png", "escuchando", png, "--estado", "xx"], capture_output=True, text=True)
+prueba("--render-png con estado inválido falla claro", sal.returncode == 2 and "inválido" in sal.stderr)
+for est in ("pausada", "apagada", "oido"):
+    sal = subprocess.run([sys.executable, os.path.join(BIN, "voz-esfera"), "--render-png", "reposo", png, "--estado", est], capture_output=True, text=True)
+    prueba(f"--render-png reposo {est}", sal.returncode == 0 and os.path.getsize(png) > 1000)
+
+ctx = isla.Ctx()
+sf, cr = ctx_nuevo()
+est = {"estado": "escuchando", "nivel_mic": 0.6, "parcial": "abrí mi agenda de hoy " * 4, "palabras": 16}
+for k in range(150):
+    sf.flush()
+    cr.save()
+    cr.set_operator(cairo.OPERATOR_CLEAR)
+    cr.paint()
+    cr.restore()
+    isla.render_superficie(cr, est, k / 60, ctx, fila=False)
+sf.flush()
+dat, st = sf.get_data(), sf.get_stride()
+arriba = any(dat[y * st + x * 4 + 3] for y in range(0, 83) for x in range(900))
+abajo = sum(1 for y in range(83, 970) for x in range(900) if dat[y * st + x * 4 + 3])
+prueba("el panel no pinta por encima de yb (nada opaco en y<83)", not arriba)
+prueba(f"panel escuchando: píxeles opacos desde y>=83 ({abajo})", abajo > 5000)
+prueba("panel llegó al alto de la escena (ph≈294)", abs(ctx.ph.valor - isla.ESCENAS["escuchando"][0]) < 0.5)
+# cierre: vuelve a 0 y no deja nada
+est2 = {"estado": "oido"}
+for k in range(150, 400):
+    isla.render_superficie(cr, est2, k / 60, ctx, fila=False)
+prueba("al cerrar el panel vuelve a 0", ctx.ph.valor == 0.0 and ctx.escena is None)
+# con fila, la fila vive entre y=14 y y=83
+ctx = isla.Ctx()
+sf, cr = ctx_nuevo()
+isla.render_superficie(cr, {"estado": "oido"}, 1.0, ctx)
+sf.flush()
+dat, st = sf.get_data(), sf.get_stride()
+prueba("reposo: sin panel, nada por debajo de y=83", not any(dat[y * st + x * 4 + 3] for y in range(84, 970) for x in range(900)))
+prueba("reposo: hay Nudo/texto en la fila", any(dat[y * st + x * 4 + 3] for y in range(14, 83) for x in range(900)))
+xs = [x for y in range(14, 83) for x in range(900) if dat[y * st + x * 4 + 3]]
+ys = [y for y in range(14, 83) for x in range(900) if dat[y * st + x * 4 + 3]]
+prueba(f"la fila cabe en 723 y centrada: x {min(xs)}..{max(xs)+1} dentro de {isla.FILA_X}..{isla.FILA_X + 723}",
+       min(xs) >= isla.FILA_X - isla.S(8) and max(xs) + 1 <= isla.FILA_X + isla.FILA_W + 1)
+prueba(f"fila centrada en la barra (y {min(ys)}..{max(ys)+1}, centro {(min(ys)+max(ys)+1)/2} ≈ 48.5)", abs((min(ys) + max(ys) + 1) / 2 - 48.5) <= 1.5)
+# botón de 31 px de alto, centrado en 48.5
+sf, cr = ctx_nuevo()
+isla.dibujar_fila(cr, {"estado": "oido"}, 1.0)
+sf.flush()
+dat, st = sf.get_data(), sf.get_stride()
+bx, by, bw, bh = [int(v) for v in (isla.boton_x(cr), 14, 0, 0)]
+col = bx + 40
+ys = [y for y in range(0, 970) if dat[y * st + (col + 20) * 4 + 3] > 40]
+# sin cápsula de fondo desde 2026-11-13 (ce79217): junto al botón no queda un bloque de 36 px de diseño
+_alto = (max(ys) + 1 - min(ys)) if ys else 0
+prueba(f"sin cápsula de fondo: junto al botón {_alto} px (< 36 diseño)", _alto < isla.S(36) / 2)
+_gx = isla.geom_grupo(cr, {"hay_texto": False}, isla.FILA_X, isla.FILA_W, 0)["ox"]
+prueba("Nudo: lavanda (B>G, no gris) y de 34 px", isla.NUDO == 34 and any(dat[y * st + x * 4] > dat[y * st + x * 4 + 1] + 8 for y in range(30, 70) for x in range(int(_gx), int(_gx) + 34)))
+prueba("separador de 1 px de diseño (x K) entre Lexa Agent y el texto", abs(isla.S(1) - 1.41) < 0.01)
+prueba("partir_hora: 'X · 14:30' -> hora en mono aparte", isla.partir_hora("Reunión · 14:30") == ("14:30", "Reunión") and isla.partir_hora("Hola") == ("", "Hola"))
+# alto de línea: el renglón del aviso es el del diseño x K (14 x 1.4 x K = 27.7)
+lo = isla._layout_parrafo(isla._scratch(), "uno dos tres " * 40, 700, 0)
+n_ = lo.get_line_count()
+prueba(f"alto de línea del párrafo = 27.7 (14x1.4xK): {lo.get_size()[1] / isla.Pango.SCALE / n_:.2f}", abs(lo.get_size()[1] / isla.Pango.SCALE / n_ - 14 * 1.4 * isla.K) < 1.0)
+
+# ---- cinta (Opción A "Oído abierto"): alto 56, estado -> escena, tiempo, karaoke, tarjeta aparte
+prueba("cinta: escena registrada con alto 56 px reales (sin K)", isla.ESCENAS["cinta"][0] == 56 and isla.alto_escena("cinta") == 56)
+prueba("cinta: 520 de ancho, 10 px a la tarjeta; otras escenas siguen con PW", isla.CINTA_W == 520 and isla.CINTA_GAP == 10
+       and isla.ancho_escena("cinta") == 520 and isla.ancho_escena("escuchando") == isla.PW)
+prueba("cinta: oido/escuchando/pensando/hablando con charla on -> prendido",
+       all(isla.oido_prendido({"charla": "on", "estado": e}) for e in ("oido", "escuchando", "pensando", "hablando")))
+prueba("cinta: charla off/pausa/sin charla -> no prendido", not any(isla.oido_prendido({"charla": c, "estado": "oido"}) for c in ("off", "pausa", None))
+       and not isla.oido_prendido(None) and not isla.oido_prendido({}))
+prueba("cinta: escena_de con oído prendido -> cinta (también hablando)",
+       all(isla.escena_de({"charla": "on", "estado": e}) == "cinta" for e in ("oido", "escuchando", "pensando", "hablando")))
+prueba("cinta: el aviso manda sobre la tira", isla.escena_de({"charla": "on", "estado": "oido", "escena": "aviso"}) == "aviso")
+prueba("cinta: sin oído, escuchando/pensando siguen con su panel", isla.escena_de({"estado": "escuchando"}) == "escuchando"
+       and isla.escena_de({"charla": "off", "estado": "pensando"}) == "pensando")
+prueba("cinta: escena 'cinta' explícita (forzada) se respeta", isla.escena_de({"escena": "cinta", "estado": "oido"}) == "cinta")
+prueba("cinta: tiempo del oído h:mm:ss en mono", [isla.tiempo_oido(s) for s in (0, 59.9, 3725, 36000, None)] == ["0:00:00", "0:00:59", "1:02:05", "10:00:00", "0:00:00"])
+g_ = isla.cinta_geometria()
+prueba("cinta: Nudo centrado a 12+20 px, botón 28 redondo pegado a 14 px del borde, espacio central 64..394",
+       g_["nudo"] == (32.0, 28.0) and g_["boton"] == (478, 14.0, 28) and g_["slot"] == (64, 394) and g_["boton"][0] + g_["boton"][2] <= 520 - 14)
+prueba("cinta: palabras del subtítulo (dict, con o sin palabra activa)", isla._palabras_subtitulo({"subtitulo": {"texto": "Hola che", "palabra": 1}}) == (["Hola", "che"], 1)
+       and isla._palabras_subtitulo({"subtitulo": "Hola"}) == (["Hola"], None) and isla._palabras_subtitulo({}) == ([], None))
+for est_ in ("oido", "escuchando", "pensando", "hablando"):
+    try:
+        sf, cr = ctx_nuevo(520, 56)
+        isla.dibujar_cinta(cr, {"estado_visual": est_, "nivel_mic": 0.6, "oido_seg": 3725, "sub_seg": 1.0,
+                                "subtitulo": {"texto": "Hoy tenés tres cosas. A las diez entrás a trabajar."}}, 520, 56, 1.3, 1.0)
+        sf.flush()
+        dat_, st_ = sf.get_data(), sf.get_stride()
+        tinta_ = sum(1 for y in range(56) for x in range(520) if dat_[y * st_ + x * 4 + 3])
+        prueba(f"cinta {est_} dibuja dentro de 520x56 ({tinta_} px)", tinta_ > 200)
+    except Exception as ex_:  # noqa: BLE001
+        prueba(f"cinta {est_} dibuja ({ex_})", False)
+isla._DESLIZ["t"] = None
+frase = "Hoy tenés tres cosas. A las diez entrás a trabajar, en poco más de una hora."
+n_pal = len(frase.split())
+sf, cr = ctx_nuevo(520, 56)
+for k in range(200):
+    isla.dibujar_cinta(cr, {"estado_visual": "hablando", "subtitulo": {"texto": frase, "palabra": n_pal - 1}}, 520, 56, 5 + k / 60, 1.0)
+prueba(f"karaoke: la última palabra se desliza a la izquierda para verse ({isla._DESLIZ['x']:.0f} px)", isla._DESLIZ["x"] < -20)
+for k in range(200):
+    isla.dibujar_cinta(cr, {"estado_visual": "hablando", "subtitulo": {"texto": frase, "palabra": 0}}, 520, 56, 9 + k / 60, 1.0)
+prueba("karaoke: primera palabra -> queda a la izquierda (margen 6)", abs(isla._DESLIZ["x"] - 6) < 1)
+# tarjeta de tablas
+ag = {"tabla": {"titulo": "Agenda de hoy", "filas": [{"hora": "10:00", "titulo": "Trabajo", "en": "en 1 h 4 min"},
+                                                    ["17:00", "Gym, tirón", "en 8 h 4 min"], {"hora": "18:30", "titulo": "Certificados", "en": "en 9 h 34 min"}]}}
+prueba("tabla: título y filas (dict o lista) normalizadas", isla.tabla_de(ag) == ("Agenda de hoy", [("10:00", "Trabajo", "en 1 h 4 min"), ("17:00", "Gym, tirón", "en 8 h 4 min"), ("18:30", "Certificados", "en 9 h 34 min")]))
+prueba("tabla: sin tabla o sin filas no hay tarjeta", isla.tabla_de({}) is None and isla.alto_tarjeta({}) == 0 and isla.tabla_de({"tabla": {"filas": []}}) is None)
+prueba("tabla: alto de la tarjeta = 38 + 30 x filas + 10 (3 filas -> 138)", isla.alto_tarjeta(ag) == 138)
+sf, cr = ctx_nuevo(520, 200)
+prueba("tabla: la tarjeta se dibuja y devuelve su alto", isla.dibujar_tarjeta(cr, ag) == 138)
+# composición completa: la tira abre a 56x520 y la tarjeta queda 10 px debajo, sin agrandar la tira
+def cuadros_cinta(datos, n=150):
+    c_ = isla.Ctx()
+    s_, cr_ = ctx_nuevo()
+    for k in range(n):
+        cr_.save(); cr_.set_operator(cairo.OPERATOR_CLEAR); cr_.paint(); cr_.restore()
+        isla.render_superficie(cr_, dict(datos), k / 60, c_, fila=False)
+    s_.flush()
+    return c_, s_
+ctx_c, sf_c = cuadros_cinta({"estado": "oido", "charla": "on", "oido_seg": 75, "datos": ag})
+prueba(f"cinta: panel a 56 px de alto y 520 de ancho ({ctx_c.ph.valor:.1f} x {ctx_c.pw.valor:.1f})", abs(ctx_c.ph.valor - 56) < 0.5 and abs(ctx_c.pw.valor - 520) < 0.5)
+dat_c, st_c = sf_c.get_data(), sf_c.get_stride()
+def opaco(y0, y1, x0=200, x1=700):
+    return any(dat_c[y * st_c + x * 4 + 3] for y in range(y0, y1) for x in range(x0, x1))
+prueba("cinta: la tira ocupa y 83..139 (sin tocar la fila de arriba ni bajar de 139 solo)", opaco(90, 135) and not opaco(140, 148))
+prueba("cinta: la tarjeta de tabla va 10 px debajo (desde y=149) y no dentro de la tira", opaco(150, 280) and not opaco(140, 148))
+ctx_s, sf_s = cuadros_cinta({"estado": "oido", "charla": "on", "oido_seg": 75})
+dat_c, st_c = sf_s.get_data(), sf_s.get_stride()
+prueba("cinta sin tabla: nada debajo de la tira (y>=140)", not opaco(140, 300))
+prueba("cinta sin tabla: la tira sigue en 56 px", abs(ctx_s.ph.valor - 56) < 0.5)
+# la forma de la tira y su botón de apagado
+prueba("cinta: el botón de apagado cae dentro de la tira (rect de superficie)",
+       (lambda r_: 220 <= r_[0] and r_[0] + r_[2] <= 680 and 83 <= r_[1] and r_[1] + r_[3] <= 139)(
+           (isla.CX - isla.CINTA_W / 2 + 418 - 4, isla.BARRA["yb"] + 14 - 4, 36, 36)))
+
+
+# ---- botón Oído (reemplaza al botón Charla de la barra): "Activar oído" apagado, "Oído" + h:mm:ss prendido
+prueba("botón: siempre dice 'Oído' (el interruptor marca prendido/apagado)", (isla._nombre_boton("off"), isla._nombre_boton("on"), isla._nombre_boton("pausa")) == ("Oído", "Oído", "Oído"))
+_cr_b = isla._scratch()
+prueba("botón: ancho fijo en los tres modos y cabe en la barra", isla.ancho_boton(_cr_b, "on") == isla.ancho_boton(_cr_b, "off") and isla.ancho_boton_max(_cr_b) < 260)
+sf, cr = ctx_nuevo(200, 40)
+isla._OIDO_BOTON["desde"] = time.time() - 3725
+isla._boton(cr, 4, 4, isla.ancho_boton(cr, "on"), isla.BOTON_H, "on", 0.0)
+_d = sf.get_data(); _st = sf.get_stride()
+prueba("botón prendido dibuja (interruptor + texto)", sum(1 for y in range(40) for x in range(200) if _d[y * _st + x * 4 + 3]) > 150)
+
+# ---- fuera de Hyprland la fila lleva cápsula propia (no hay barra debajo)
+sf, cr = ctx_nuevo()
+isla.dibujar_fondo_fila(cr)
+_d = sf.get_data(); _st = sf.get_stride()
+_cy = (isla.BARRA["y0"] + isla.BARRA["yb"]) // 2
+prueba("fondo de la fila: opaco en el centro de la cápsula", _d[_cy * _st + 450 * 4 + 3] > 200)
+prueba("fondo de la fila: no se pasa del ancho de la fila", _d[_cy * _st + int(isla.FILA_X - 3) * 4 + 3] == 0)
+
+# ---- X11 (sin layer-shell): la ventana va centrada arriba del monitor
+import voz_x11  # noqa: E402
+prueba("X11: centrada arriba en 1600x900", voz_x11.posicion_centrada(0, 0, 1600, 900) == (350, 0))
+prueba("X11: segundo monitor a la derecha", voz_x11.posicion_centrada(1920, 0, 1920, 900) == (2430, 0))
+prueba("X11: strut reserva la franja de la fila", voz_x11.strut_arriba(350, (88, 811, 87)) == [0, 0, 87, 0, 0, 0, 0, 0, 438, 1160, 0, 0])
+prueba("X11: sin GdkX11 o sin superficie no rompe", voz_x11.xid_de(type("W", (), {"get_surface": lambda s: None})()) is None)
+
+# ---- Wayland sin layer-shell (Pop!_OS 24.04 COSMIC): por XWayland, debajo del panel de COSMIC
+import tempfile  # noqa: E402
+_cos = tempfile.mkdtemp()
+_pan = os.path.join(_cos, "cosmic", "com.system76.CosmicPanel.Panel", "v1")
+os.makedirs(_pan)
+open(os.path.join(_pan, "anchor"), "w").write("Top")
+open(os.path.join(_pan, "size"), "w").write("M")
+prueba("COSMIC: panel arriba talle M", voz_x11.alto_panel_cosmic({"XDG_CURRENT_DESKTOP": "COSMIC", "XDG_CONFIG_HOME": _cos}) == 48)
+open(os.path.join(_pan, "anchor"), "w").write("Bottom")
+prueba("COSMIC: panel abajo no corre la isla", voz_x11.alto_panel_cosmic({"XDG_CURRENT_DESKTOP": "COSMIC", "XDG_CONFIG_HOME": _cos}) == 0)
+prueba("otro escritorio: sin corrimiento", voz_x11.alto_panel_cosmic({"XDG_CURRENT_DESKTOP": "XFCE"}) == 0)
+_carg = importlib.machinery.SourceFileLoader("voz_isla_app", os.path.join(BIN, "voz-isla"))
+_spec = importlib.util.spec_from_loader("voz_isla_app", _carg)
+MOD = importlib.util.module_from_spec(_spec)
+_carg.exec_module(MOD)
+_ux = MOD.usar_xwayland
+_wl = {"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":1", "XDG_CURRENT_DESKTOP": "COSMIC", "GDK_BACKEND": "wayland,x11"}
+prueba("COSMIC sin layer-shell: va por XWayland", _ux(_wl) is True)
+prueba("GNOME: no (ventana sin bordes)", _ux(dict(_wl, XDG_CURRENT_DESKTOP="ubuntu:GNOME")) is False)
+prueba("Hyprland: no", _ux(dict(_wl, HYPRLAND_INSTANCE_SIGNATURE="x")) is False)
+prueba("sin XWayland: no", _ux({k: v for k, v in _wl.items() if k != "DISPLAY"}) is False)
+prueba("X11 puro: no", _ux({"DISPLAY": ":0", "XDG_CURRENT_DESKTOP": "X-Cinnamon"}) is False)
+_ug = MOD.usar_x11_gnome
+_gn = {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0", "XDG_CURRENT_DESKTOP": "GNOME"}
+prueba("GNOME Wayland: la isla va por XWayland como panel", _ug(_gn) is True)
+prueba("Ubuntu/Zorin GNOME también", _ug(dict(_gn, XDG_CURRENT_DESKTOP="ubuntu:GNOME")) and _ug(dict(_gn, XDG_CURRENT_DESKTOP="zorin:GNOME")))
+prueba("GNOME sin XWayland: no", _ug({k: v for k, v in _gn.items() if k != "DISPLAY"}) is False)
+prueba("GNOME con GDK_BACKEND elegido: no", _ug(dict(_gn, GDK_BACKEND="wayland")) is False)
+prueba("GNOME en X11 puro: no (ya va por X11)", _ug({"DISPLAY": ":0", "XDG_CURRENT_DESKTOP": "GNOME"}) is False)
+prueba("KDE / COSMIC: no", not _ug(dict(_gn, XDG_CURRENT_DESKTOP="KDE")) and not _ug(dict(_gn, XDG_CURRENT_DESKTOP="COSMIC")))
+prueba("franja debajo del panel de GNOME: 32 + 87", voz_x11.strut_arriba(350, (0, 900, 32 + 87))[2] == 119)
+
+print(f"isla {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+# Últimos dictados (historial.jsonl). Lista con zenity; al elegir, copia con wl-copy.
+#   voz-historial          muestra y copia
+#   voz-historial --pegar  copia y pega con wtype
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import voz_aviso
+import voz_portapapeles
+import voz_dictado
+
+PEGAR = "--pegar" in sys.argv
+PRUEBA = os.environ.get("VOZ_HISTORIAL_PRUEBA") == "1"
+
+
+def avisar(msg):
+    voz_aviso.aviso("Dictado", msg)
+
+
+def truncar(s, n=80):
+    s = " ".join((s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def elegir(entradas):
+    filas = []
+    for i, e in enumerate(entradas):
+        fecha = (e.get("fecha") or "")[:19].replace("T", " ")
+        app = truncar(e.get("app") or "", 24)
+        texto = truncar(e.get("texto") or "", 80)
+        filas.extend([str(i), fecha, app, texto])
+    cmd = [
+        "zenity", "--list", "--title=Historial de dictado",
+        "--column=id", "--column=Cuándo", "--column=App", "--column=Texto",
+        "--hide-column=1", "--print-column=1",
+        "--width=760", "--height=480",
+        *filas,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sel = (r.stdout or "").strip().split("|", 1)[0].strip()
+    if r.returncode != 0 or not sel.isdigit():
+        return None
+    i = int(sel)
+    if 0 <= i < len(entradas):
+        return entradas[i]
+    return None
+
+
+def copiar(texto):
+    return voz_portapapeles.escribir(texto.encode())
+
+
+def pegar(texto):
+    if not PRUEBA:
+        try:
+            subprocess.run(["sleep", "0.2"], timeout=1, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return voz_portapapeles.tipear(texto)
+
+
+def main():
+    entradas = voz_dictado.leer_historial()
+    if not entradas:
+        avisar("No hay dictados en el historial")
+        sys.exit(0)
+    e = elegir(entradas)
+    if e is None:
+        sys.exit(0)
+    texto = e.get("texto") or ""
+    if copiar(texto):
+        avisar("Dictado copiado")
+    if PEGAR:
+        pegar(texto)
+
+
+if __name__ == "__main__":
+    main()

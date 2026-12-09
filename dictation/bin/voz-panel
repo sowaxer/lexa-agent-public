@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# Panel de Lexa: una página local con las estadísticas (voz-estadisticas), los últimos dictados y la ayuda de teclas.
+# No sale nada a internet: el HTML no carga nada de afuera y queda en ${XDG_RUNTIME_DIR}/voz/panel.html (600).
+#   voz-panel             arma la página y la abre en el navegador (xdg-open)
+#   voz-panel --archivo   solo la arma e imprime la ruta (tests)
+import datetime
+import html
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+
+BIN = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN))
+import voz_dictado
+
+_cargador = importlib.machinery.SourceFileLoader("voz_estadisticas", str(BIN / "voz-estadisticas"))
+est = importlib.util.module_from_spec(importlib.util.spec_from_loader("voz_estadisticas", _cargador))
+_cargador.exec_module(est)
+
+TECLAS = [
+    ("Copilot (tocar)", "Empieza a dictar; otro toque, para y pega"),
+    ("Copilot (mantener)", "Dicta mientras la tenés apretada; al soltar, pega"),
+    ("F12", "Lexa: una orden (abrí, buscá, poné, volumen…)"),
+    ("F12 → «hablar con Lexa»", "Modo charla; sale con «chau Lexa» o 20 s de silencio"),
+    ("Super+Shift+H", "Historial de dictado (copia el que elijas)"),
+    ("Super+Shift+C", "Modo comando sobre el texto seleccionado"),
+    ("«borrá eso» / «scratch that»", "Edita lo último que se pegó"),
+]
+
+CSS = """
+:root { --fondo:#f7f7f5; --tarjeta:#fff; --texto:#1d1d1f; --suave:#6b6b70; --linea:#e4e4e0; --acento:#3b6fd8; }
+@media (prefers-color-scheme: dark) {
+  :root { --fondo:#141416; --tarjeta:#1e1e21; --texto:#ececef; --suave:#9a9aa2; --linea:#2c2c30; --acento:#7aa2ff; }
+}
+* { box-sizing: border-box; }
+body { margin:0; background:var(--fondo); color:var(--texto); font:15px/1.5 system-ui, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 32px 16px 48px; }
+h1 { font-size: 26px; margin: 0 0 4px; }
+h2 { font-size: 15px; margin: 0 0 12px; color: var(--suave); font-weight: 600; }
+.sub { color: var(--suave); margin: 0 0 24px; }
+.grilla { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tarjeta { background:var(--tarjeta); border:1px solid var(--linea); border-radius:12px; padding:16px; }
+.numero { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.etiqueta { color: var(--suave); font-size: 13px; }
+.dos { display:grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+@media (max-width: 700px) { .dos { grid-template-columns: 1fr; } }
+svg text { fill: var(--suave); font-size: 11px; }
+.barra { fill: var(--acento); }
+table { width:100%; border-collapse: collapse; }
+td { padding: 6px 0; border-top: 1px solid var(--linea); vertical-align: top; }
+td:first-child { color: var(--suave); white-space: nowrap; padding-right: 12px; width: 1%; }
+.app { color: var(--suave); font-size: 12px; }
+"""
+
+
+def miles(n):
+    return f"{n:,}".replace(",", ".")
+
+
+def grafico(por_dia):
+    ancho, alto, base = 640, 160, 136
+    tope = max([n for _, n in por_dia] + [1])
+    paso = ancho / len(por_dia)
+    partes = [f'<svg viewBox="0 0 {ancho} {alto}" width="100%" role="img" aria-label="Palabras por día, últimos 14 días">']
+    for i, (dia, n) in enumerate(por_dia):
+        h = round((base - 16) * n / tope)
+        x = i * paso + paso * 0.15
+        partes.append(f'<rect class="barra" x="{x:.1f}" y="{base - h}" width="{paso * 0.7:.1f}" height="{h}" rx="3">'
+                      f'<title>{dia}: {miles(n)} palabras</title></rect>')
+        partes.append(f'<text x="{x + paso * 0.35:.1f}" y="{alto - 8}" text-anchor="middle">{dia[8:]}</text>')
+        if n:
+            partes.append(f'<text x="{x + paso * 0.35:.1f}" y="{base - h - 4}" text-anchor="middle">{miles(n)}</text>')
+    partes.append("</svg>")
+    return "".join(partes)
+
+
+def tarjeta(numero, etiqueta):
+    return f'<div class="tarjeta"><div class="numero">{numero}</div><div class="etiqueta">{etiqueta}</div></div>'
+
+
+def armar(e, dictados):
+    filas_apps = "".join(f"<tr><td>{html.escape(a)}</td><td>{miles(n)} palabras</td></tr>" for a, n in e["apps"]) \
+        or "<tr><td>—</td><td>Todavía no hay dictados</td></tr>"
+    filas_dict = "".join(
+        f'<tr><td>{html.escape(str(d.get("fecha", ""))[11:16])}</td><td>{html.escape(str(d.get("texto", "")))}'
+        f'<div class="app">{html.escape(str(d.get("app", "")))}</div></td></tr>' for d in dictados) \
+        or "<tr><td>—</td><td>Todavía no hay dictados</td></tr>"
+    filas_teclas = "".join(f"<tr><td>{html.escape(t)}</td><td>{html.escape(q)}</td></tr>" for t, q in TECLAS)
+    usd = "—" if e["claude_usd_hoy"] is None else f"{e['claude_usd_hoy']:.4f}".replace(".", ",")
+    ahora = datetime.datetime.now().strftime("%d/%m %H:%M")
+    return f"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Panel de Lexa</title><style>{CSS}</style></head>
+<body><main>
+<h1>Lexa</h1>
+<p class="sub">Dictado y asistente de voz · todo local salvo la limpieza con Claude · actualizado {ahora}</p>
+<div class="grilla">
+{tarjeta(miles(e["palabras_hoy"]), "palabras hoy")}
+{tarjeta(miles(e["palabras_semana"]), "palabras en 7 días")}
+{tarjeta(f'~{miles(e["minutos_ahorrados"])} min', "ahorrados vs. tipear")}
+{tarjeta(miles(e["racha_dias"]), "días seguidos dictando")}
+{tarjeta(miles(e["ordenes_total"]), f'órdenes a Lexa ({miles(e["ordenes_hoy"])} hoy)')}
+{tarjeta(f"{usd} USD", f'Claude hoy · {e["sin_ia_pct"]} % de dictados sin IA')}
+</div>
+<div class="tarjeta" style="margin-bottom:16px"><h2>Palabras por día (últimos 14)</h2>{grafico(e["por_dia"])}</div>
+<div class="dos">
+<div class="tarjeta"><h2>Últimos dictados</h2><table>{filas_dict}</table></div>
+<div>
+<div class="tarjeta" style="margin-bottom:12px"><h2>Dónde dictás más</h2><table>{filas_apps}</table></div>
+<div class="tarjeta"><h2>Teclas y frases</h2><table>{filas_teclas}</table></div>
+</div></div>
+<p class="sub">Total: {miles(e["palabras_total"])} palabras en {miles(e["dictados_total"])} dictados.</p>
+</main></body></html>
+"""
+
+
+def main():
+    e = est.calcular()
+    pagina = armar(e, voz_dictado.leer_historial(n=8))
+    carpeta = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run")) / "voz"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    os.chmod(carpeta, 0o700)
+    ruta = carpeta / "panel.html"
+    fd = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(pagina)
+    if "--archivo" in sys.argv[1:]:
+        print(ruta)
+        return
+    subprocess.Popen(["xdg-open", str(ruta)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+if __name__ == "__main__":
+    main()

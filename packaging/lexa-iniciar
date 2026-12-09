@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# lexa-iniciar: lo que abre el ícono "Lexa" del menú cuando Lexa viene de un paquete (.deb/.rpm).
+#  - Si la persona todavía no tiene Lexa: la instala (instalar-lexa, con el tar local, sin internet para Lexa).
+#  - Si ya la tiene: abre Lexa (el aviso de la app ofrece la versión nueva del paquete, si la hay).
+# LEXA_PAQUETE_DIR cambia /usr/share/lexa (pruebas).
+set -u
+PAQ="${LEXA_PAQUETE_DIR:-/usr/share/lexa}"
+BIN="$HOME/.local/bin"
+
+if [ ! -x "$BIN/flow-lexa" ]; then
+  LEXA_FUENTE_TAR="file://$PAQ/lexa.tar.gz" exec bash "$PAQ/instalar-lexa"
+fi
+
+# Ya instalada: se abre Lexa. Si el paquete trae una versión más nueva, la app muestra su aviso
+# «Hay una versión nueva» (fuente local, sin internet) y se actualiza con su diálogo de progreso.
+exec "$BIN/flow-lexa" "$@"

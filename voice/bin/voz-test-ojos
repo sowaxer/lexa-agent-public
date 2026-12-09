@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+# Pruebas de voz-ojos en modo falso: sin grim, hyprctl ni la IA (0 USD). HOME y contador de gasto temporales.
+# voz-tarjeta es un stub que anota argv (VOZ_TARJETA_PRUEBA=1 por si acaso apunta al real).
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+os.environ["VOZ_OJOS_OPCIONES"] = "1"   # las filas de compra vienen apagadas
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+OJOS = os.path.join(BIN, "voz-ojos")
+TMP = tempfile.mkdtemp(prefix="voz-test-ojos.")
+CASA = os.path.join(TMP, "home")
+# notify-send falso: el aviso del tope (voz_gasto) no tiene que salir en la pantalla real.
+SIN_CARTELES = os.path.join(TMP, "stub")
+os.makedirs(SIN_CARTELES)
+with open(os.path.join(SIN_CARTELES, "notify-send"), "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(os.path.join(SIN_CARTELES, "notify-send"), 0o755)
+os.makedirs(os.path.join(CASA, ".cache", "voz"))
+DATA = os.path.join(TMP, "lexa-bot")
+USO = os.path.join(DATA, "uso.jsonl")
+os.makedirs(DATA, exist_ok=True)
+PEDIDO = os.path.join(TMP, "pedido.json")
+LOG_T = os.path.join(TMP, "tarjeta.jsonl")
+STUB_T = os.path.join(TMP, "voz-tarjeta")
+AGENT_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", ".."))
+ok = total = 0
+
+with open(STUB_T, "w", encoding="utf-8") as f:
+    f.write(f'''#!/usr/bin/env python3
+import json, os, sys
+with open({LOG_T!r}, "a", encoding="utf-8") as f:
+    json.dump(sys.argv[1:], f, ensure_ascii=False)
+    f.write("\\n")
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "mirar":
+    with open({LOG_T!r} + ".stdin", "a", encoding="utf-8") as g:
+        g.write(sys.stdin.read())
+if cmd == "confirmar":
+    v = (os.environ.get("VOZ_TARJETA_RESPUESTA") or "no").strip().lower()
+    raise SystemExit(0 if v in ("si", "sí", "yes", "tocar", "1") else 1)
+raise SystemExit(0)
+''')
+os.chmod(STUB_T, 0o755)
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+def correr(*args, **env):
+    if os.path.exists(PEDIDO):
+        os.remove(PEDIDO)
+    for ruta in (LOG_T, LOG_T + ".stdin"):
+        if os.path.exists(ruta):
+            os.remove(ruta)
+    e = {**os.environ, "HOME": CASA, "VOZ_OJOS_FAKE": "1", "VOZ_HABLA_PRUEBA": "1",
+         "VOZ_OJOS_FAKE_PEDIDO": PEDIDO, "VOZ_CONFIG": os.path.join(TMP, "config.txt"),
+         "VOZ_MODO_CLASE": os.path.join(TMP, "modo-clase"), "PATH": SIN_CARTELES + ":/usr/bin:/bin",
+         "VOZ_TARJETA": STUB_T, "VOZ_TARJETA_PRUEBA": "1",
+         "LEXA_AGENT_ROOT": AGENT_ROOT, "LEXA_BOT_BUDGET_USD": "60"}
+    e.pop("VOZ_GASTO", None)
+    e.pop("LEXA_BOT_DATA", None)
+    e.pop("VOZ_TARJETA_RESPUESTA", None)
+    e.update(env)
+    r = subprocess.run([sys.executable, OJOS, *args], capture_output=True, text=True, env=e, timeout=20)
+    return r.returncode, r.stdout, r.stderr
+
+
+def tarjetas():
+    try:
+        with open(LOG_T, encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def eventos():
+    try:
+        with open(LOG_T + ".stdin", encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def dec_b64(s):
+    if not isinstance(s, str) or not s.startswith("b64:"):
+        return s
+    bruto = s[4:]
+    pad = "=" * ((4 - len(bruto) % 4) % 4)
+    return base64.urlsafe_b64decode(bruto + pad).decode("utf-8")
+
+
+def opt(args, flag):
+    try:
+        return args[args.index(flag) + 1]
+    except (ValueError, IndexError, AttributeError):
+        return None
+
+
+def pedido():
+    try:
+        with open(PEDIDO, encoding="utf-8") as f:
+            return json.load(f)
+    except OSError:
+        return None
+
+
+def gasto():
+    try:
+        with open(USO, encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return None
+    if not rows:
+        return None
+    return {"llamadas": len(rows), "usd": sum(float(r.get("usd") or 0) for r in rows)}
+
+
+c, out, err = correr()
+prueba("sin argumentos: uso", 2, c)
+c, out, err = correr("borrar")
+prueba("subcomando desconocido: uso", 2, c)
+
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA="Veo LibreWolf con YouTube abierto.")
+prueba("mirar: sale 0", 0, c)
+prueba("mirar: cartel antes de mandar", True, "[cartel] Mirando la pantalla…" in err)
+prueba("mirar: dice la respuesta", True, "[hablaría] Veo LibreWolf con YouTube abierto." in err)
+prueba("mirar sin pregunta: pregunta base", "Que hay en la pantalla?", (pedido() or {}).get("pregunta"))
+
+correr("mirar", "que+significa+este+error")
+prueba("la pregunta llega sin quote_plus", "que significa este error", (pedido() or {}).get("pregunta"))
+correr("mirar", "que", "error", "hay")
+prueba("pregunta en varias palabras", "que error hay", (pedido() or {}).get("pregunta"))
+
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA="**Hola** `mundo`   con   espacios")
+prueba("respuesta sin markdown ni espacios de más", True, "[hablaría] Hola mundo con espacios" in err)
+largo = "Esta es una oración bastante larga para la prueba. " * 20
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA=largo)
+dicho = next((l for l in err.splitlines() if l.startswith("[hablaría] ")), "")[len("[hablaría] "):]
+prueba("respuesta larga: cortada en una oración (≤ 900)", (True, True), (len(dicho) <= 900, dicho.endswith(".")))
+
+for clase in ("org.keepassxc.KeePassXC", "Bitwarden", "Proton Pass"):
+    c, out, err = correr("mirar", VOZ_OJOS_FAKE_VENTANA=clase)
+    prueba(f"gestor de contraseñas ({clase}): no captura", (1, None), (c, pedido()))
+for vis in ("google-chrome", "librewolf,google-chrome", "chromium"):
+    c, out, err = correr("mirar", VOZ_OJOS_FAKE_VISIBLES=vis)
+    prueba(f"Chrome a la vista ({vis}): no captura y avisa", (1, None, True), (c, pedido(), "perfil de trabajo" in err))
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_VISIBLES="librewolf,kitty")
+prueba("sin Chrome a la vista: captura", 0, c)
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_VENTANA="librewolf")
+prueba("ventana común: captura", 0, c)
+c, out, err = correr("mirar", VOZ_OJOS_FAKE="0", HYPRLAND_INSTANCE_SIGNATURE="")
+prueba("sin Hyprland: no captura y avisa claro", (1, None, True), (c, pedido(), "solo anda en Hyprland" in err))
+
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_ERROR="red")
+prueba("sin red: sale 1 y lo dice", (1, True), (c, "[hablaría] No hay conexión." in err))
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_ERROR="timeout")
+prueba("timeout: lo dice", (1, True), (c, "tardó más de 15 segundos" in err))
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_ERROR="captura")
+prueba("falla la captura: no manda nada", (1, None, True), (c, pedido(), "No pude sacar la captura." in err))
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA="   ")
+prueba("respuesta vacía: error", (1, True), (c, "no contestó nada" in (out + err).lower()))
+
+prueba("sin LEXA_BOT_DATA no toca uso.jsonl", None, gasto())
+hoy = "2026-10-23"
+correr("mirar", LEXA_BOT_DATA=DATA, LEXA_BOT_HOY=hoy)
+g = gasto() or {}
+prueba("con LEXA_BOT_DATA registra 1 llamada en uso.jsonl", True, g.get("llamadas") == 1 and g.get("usd", 0) >= 0)
+correr("mirar", LEXA_BOT_DATA=DATA, LEXA_BOT_HOY=hoy, VOZ_OJOS_FAKE_ERROR="red")
+# FAKE red falla antes de registrar en llamar_falso (raise antes del _registrar)
+prueba("error de red en FAKE: no suma línea extra", 1, (gasto() or {}).get("llamadas"))
+with open(USO, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"ts": f"{hoy}T12:00:00", "modelo": "claude-sonnet-5-5", "nivel": 2,
+                        "input_tokens": 0, "output_tokens": 0, "cache_write_tokens": 0,
+                        "cache_read_tokens": 0, "usd": 0.15, "usd_ok": True}) + "\n")
+c, out, err = correr("mirar", LEXA_BOT_DATA=DATA, LEXA_BOT_HOY=hoy, LEXA_BOT_BUDGET_USD="0.15")
+prueba("presupuesto agotado: sale 3 sin capturar ni mandar", (3, None), (c, pedido()))
+
+open(os.path.join(TMP, "modo-clase"), "w").close()
+c, out, err = correr("mirar")
+prueba("modo clase: cartel sí, voz no", (0, False, True), (c, "[hablaría]" in err, "[cartel] Veo una pantalla de prueba." in err))
+os.remove(os.path.join(TMP, "modo-clase"))
+with open(os.path.join(TMP, "config.txt"), "w") as f:
+    f.write("VOZ_HABLA=0\n")
+STUB = os.path.join(TMP, "hablar-stub")
+MARCA = os.path.join(TMP, "hablo")
+with open(STUB, "w") as f:
+    f.write(f'#!/bin/sh\ntouch "{MARCA}"\n')
+os.chmod(STUB, 0o755)
+c, out, err = correr("mirar", VOZ_HABLA_PRUEBA="0", VOZ_OJOS_HABLAR=STUB)
+prueba("VOZ_HABLA=0: no habla", (0, False), (c, os.path.exists(MARCA)))
+os.remove(os.path.join(TMP, "config.txt"))
+c, out, err = correr("mirar", VOZ_HABLA_PRUEBA="0", VOZ_OJOS_HABLAR=STUB)
+import time
+time.sleep(0.3)
+prueba("con voz: llama a voz-hablar", (0, True), (c, os.path.exists(MARCA)))
+
+with open(OJOS, encoding="utf-8") as f:
+    fuente = f.read()
+prueba("la imagen no se escribe a disco (grim a stdout)", True, '"-t", "jpeg", "-q", CALIDAD_JPEG, "-"]' in fuente)
+prueba("solo contestar usa wtype, y nunca Enter", (1, False), (fuente.count('["wtype", '), "Return" in fuente))
+c, out, err = correr("mirar")
+prueba("mirar no mueve el mouse ni hace clics", False, "[accion]" in err)
+
+print("--- clic ---")
+
+
+def respuesta_clic(**d):
+    base = {"encontrado": True, "box_2d": [400, 100, 500, 300], "etiqueta": "Descargar", "riesgo": "ninguno"}
+    base.update(d)
+    return json.dumps(base)
+
+
+def acciones(err):
+    return [l[len("[accion] "):] for l in err.splitlines() if l.startswith("[accion] ")]
+
+
+MOVER = "hyprctl dispatch hl.dsp.cursor.move({ x = 2304, y = 540 })"
+CLIC = "ydotool click 0xC0"
+c, out, err = correr("clic")
+prueba("clic sin qué: uso", 2, c)
+c, out, err = correr("clic", "descargar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic())
+prueba("clic común: mueve y toca, sin cartel", (0, [MOVER, CLIC]), (c, acciones(err)))
+prueba("clic: dice lo que tocó", True, "[hablaría] Listo, toqué Descargar." in err)
+prueba("clic: sin cartel de 'Mirando' (taparía el botón)", False, "Mirando la pantalla" in err)
+ped = pedido() or {}
+prueba("clic: usa las reglas del clic y lo pedido", (True, "Quiere tocar: descargar"), ("box_2d" in ped.get("reglas", ""), ped.get("pregunta")))
+correr("clic", "el+boton+azul", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic())
+prueba("clic: lo pedido llega sin quote_plus", "Quiere tocar: el boton azul", (pedido() or {}).get("pregunta"))
+
+mon = {"name": "eDP-1", "x": 0, "y": 0, "width": 3840, "height": 2400, "scale": 2, "transform": 0, "focused": True}
+c, out, err = correr("clic", "x", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(), VOZ_OJOS_FAKE_MONITOR=json.dumps(mon))
+prueba("monitor con escala 2: coordenadas lógicas", "hyprctl dispatch hl.dsp.cursor.move({ x = 384, y = 540 })", (acciones(err) or [""])[0])
+mon.update(scale=1, width=1200, height=1920, transform=1)
+c, out, err = correr("clic", "x", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(), VOZ_OJOS_FAKE_MONITOR=json.dumps(mon))
+prueba("monitor girado: ancho y alto cambiados", "hyprctl dispatch hl.dsp.cursor.move({ x = 384, y = 540 })", (acciones(err) or [""])[0])
+
+for nombre, resp in (("no lo encuentra", respuesta_clic(encontrado=False)),
+                     ("caja fuera de 0-1000", respuesta_clic(box_2d=[400, 100, 500, 1300])),
+                     ("caja al revés", respuesta_clic(box_2d=[500, 300, 400, 100])),
+                     ("caja con texto", respuesta_clic(box_2d=["a", 1, 2, 3])),
+                     ("JSON roto", "no es json"),
+                     ("JSON que no es objeto", "[1, 2]")):
+    c, out, err = correr("clic", "enviar", VOZ_OJOS_FAKE_RESPUESTA=resp)
+    prueba(f"{nombre}: no toca nada", (1, []), (c, acciones(err)))
+c, out, err = correr("clic", "guardar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(encontrado=False))
+prueba("no lo encuentra: lo dice", True, "[hablaría] No encuentro «guardar» en la pantalla." in err)
+
+CONF = "confirmar Enviar (enviar)"
+c, out, err = correr("clic", "enviar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Enviar", riesgo="enviar"),
+                     VOZ_OJOS_FAKE_CONFIRMA="no")
+prueba("enviar + No: mueve, pregunta y no toca", (1, [MOVER, CONF]), (c, acciones(err)))
+prueba("enviar + No: lo dice", True, "[hablaría] Listo, no lo toco." in err)
+prueba("enviar: pregunta también en voz alta", True, "[hablaría] ¿Toco Enviar? Confirmá en el cartel." in err)
+c, out, err = correr("clic", "enviar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Enviar", riesgo="enviar"),
+                     VOZ_OJOS_FAKE_CONFIRMA="si")
+prueba("enviar + Sí: toca", (0, [MOVER, CONF, MOVER, CLIC]), (c, acciones(err)))
+c, out, err = correr("clic", "pagar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Pagar", riesgo="pagar"))
+prueba("pagar sin contestar el cartel: no toca", (1, False), (c, CLIC in acciones(err)))
+c, out, err = correr("clic", "eso", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Borrar", riesgo="borrar"))
+prueba("borrar: pide confirmación", True, "confirmar Borrar (borrar)" in acciones(err))
+for etiqueta, q in (("Enviar", "el boton verde"), ("Papelera", "eso"), ("Comprar ahora", "el boton"),
+                    ("OK", "confirmá el pedido"), ("Delete", "eso"), ("Publicar", "eso"), ("Submit", "eso")):
+    c, out, err = correr("clic", q, VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta=etiqueta))
+    prueba(f"IA dice ninguno pero «{etiqueta}» / «{q}»: igual pregunta", (1, True),
+           (c, any(a.startswith("confirmar") for a in acciones(err))))
+for etiqueta in ("Descargar", "Siguiente", "Abrir", "Me gusta", "Pantalla completa"):
+    c, out, err = correr("clic", "eso", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta=etiqueta))
+    prueba(f"«{etiqueta}»: toca sin preguntar", (0, False), (c, any(a.startswith("confirmar") for a in acciones(err))))
+
+c, out, err = correr("clic", "x", VOZ_OJOS_FAKE_VISIBLES="google-chrome")
+prueba("clic con Chrome a la vista: no captura ni toca", (1, None, []), (c, pedido(), acciones(err)))
+c, out, err = correr("clic", "x", VOZ_OJOS_FAKE_VENTANA="KeePassXC")
+prueba("clic con gestor de contraseñas: no toca", (1, []), (c, acciones(err)))
+c, out, err = correr("clic", "x", VOZ_OJOS_FAKE_ERROR="red")
+prueba("clic sin red: no toca", (1, []), (c, acciones(err)))
+
+print("--- voz-tarjeta ---")
+c, out, err = correr("mirar", "que+ves", VOZ_OJOS_FAKE_RESPUESTA="Veo LibreWolf.")
+ts = tarjetas()
+prueba("mirar: UNA sola tarjeta (mirar), sin aviso ni respuesta", ["mirar"], [t[0] for t in ts])
+prueba("mirar: la pregunta va arriba", "que ves", dec_b64(ts[0][1]) if ts else None)
+prueba("mirar: miniatura temporal pasada", True, bool(opt(ts[0] if ts else [], "--miniatura")))
+mini_t = opt(ts[0] if ts else [], "--miniatura") or "/no"
+prueba("mirar: miniatura con permisos 600 (la borra la tarjeta al cerrar)", "0o600",
+       oct(os.stat(mini_t).st_mode & 0o777) if os.path.exists(mini_t) else None)
+if os.path.exists(mini_t):
+    os.remove(mini_t)
+prueba("mirar: el cartel falso no cambió", True, "[cartel] Mirando la pantalla…" in err)
+evs = eventos()
+prueba("mirar: último evento = fin con el texto", ({"fin": 1, "texto": "Veo LibreWolf.", "opciones": []}),
+       evs[-1] if evs else None)
+prueba("mirar: hubo texto de a poco antes del fin", True, any("texto" in e and "fin" not in e for e in evs))
+
+run = os.path.join(TMP, "run")
+os.makedirs(run, exist_ok=True)
+c, out, err = correr("mirar", XDG_RUNTIME_DIR=run, VOZ_TARJETA="/no/existe")
+prueba("sin voz-tarjeta no queda captura en XDG_RUNTIME_DIR", [], os.listdir(os.path.join(run, "voz"))
+       if os.path.isdir(os.path.join(run, "voz")) else [])
+
+print("--- streaming y opciones ---")
+c, out, err = correr("mirar", "es+mejor+comprar", VOZ_OJOS_FAKE_RESPUESTA="Hola mundo de prueba.", VOZ_OJOS_FAKE_STREAM="antes",
+                     LEXA_BOT_DATA=DATA, LEXA_BOT_HOY="2026-11-01")
+prueba("streaming falla antes de texto: cae al modo normal y responde", (0, True), (c, "[hablaría] Hola mundo de prueba." in err))
+g0 = gasto() or {}
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA="Uno dos tres cuatro.", VOZ_OJOS_FAKE_STREAM="despues",
+                     LEXA_BOT_DATA=DATA, LEXA_BOT_HOY="2026-11-01")
+g1 = gasto() or {}
+prueba("streaming falla con texto ya recibido: usa lo recibido, sin segunda llamada",
+       (0, True, 1), (c, "[hablaría] Uno" in err and "[hablaría] Uno dos" not in err, g1.get("llamadas", 0) - g0.get("llamadas", 0)))
+
+import importlib.machinery
+sys.path.insert(0, BIN)
+def _cargar_fuente(nombre, ruta):
+    """Carga un script sin .py como módulo (con exec_module: el atajo viejo ya no existe en Python 3.15)."""
+    import importlib.machinery
+    import importlib.util
+    cargador = importlib.machinery.SourceFileLoader(nombre, ruta)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(nombre, cargador))
+    sys.modules[nombre] = mod
+    cargador.exec_module(mod)
+    return mod
+
+
+vo = _cargar_fuente("voz_ojos_t", OJOS)
+op_txt = vo.MARCA_OPC + """
+```json
+[{"nombre": "Aurora Pro", "precio": "$129.900", "motivo": "Mejor sonido", "recomendada": true, "url": "http://malo.com"},
+ {"nombre": "http://evil.com/x", "precio": "$1"},
+ {"nombre": "Brisa Go", "precio": "mucho dinero", "motivo": "Barato", "recomendada": true},
+ {"nombre": "C", "precio": "", "motivo": "ver www.x.com"},
+ {"nombre": "D"}]
+```"""
+prosa, ops = vo.parsear_opciones("Respuesta.\n" + op_txt)
+prueba("opciones: prosa separada", "Respuesta.", prosa)
+prueba("opciones: máximo 3, sin la que trae URL en el nombre", ["Aurora Pro", "Brisa Go", "C"], [o["nombre"] for o in ops])
+prueba("opciones: una sola recomendada", [True, False, False], [o["recomendada"] for o in ops])
+prueba("opciones: precio solo si parece precio", ["$129.900", "", ""], [o["precio"] for o in ops])
+prueba("opciones: motivo con URL se descarta", "", ops[2]["motivo"])
+prueba("opciones: ninguna clave url", True, all(set(o) == {"nombre", "precio", "motivo", "recomendada"} for o in ops))
+prueba("opciones: JSON roto = sin opciones", [], vo.parsear_opciones("x " + vo.MARCA_OPC + " [{roto")[1])
+prueba("opciones: sin marca = sin opciones", [], vo.parsear_opciones("solo texto [1,2]")[1])
+prueba("es_compra", (True, True, False), (vo.es_compra("cuál me conviene comprar"), vo.es_compra("compará estos dos"),
+                                           vo.es_compra("qué significa este error")))
+fl = vo.Flujo(True)
+vistos = []
+for t in ["Hola.\n", "##", "#OPC", "IONES\n[{}]"]:
+    fl.agregar(t)
+    vistos.append(fl.visible())
+prueba("flujo: la marca nunca se ve, ni a pedazos", ["Hola.", "Hola.", "Hola.", "Hola."], vistos)
+
+resp_op = "Veo dos opciones.\n" + op_txt
+c, out, err = correr("mirar", "cual+conviene+comprar", VOZ_OJOS_FAKE_RESPUESTA=resp_op)
+evs = eventos()
+fin = next((e for e in evs if e.get("fin")), {})
+prueba("mirar compra: fin con 3 opciones y sin JSON en el texto", (3, "Veo dos opciones."),
+       (len(fin.get("opciones", [])), fin.get("texto")))
+prueba("mirar compra: el pedido pide las opciones", True, vo.MARCA_OPC in (pedido() or {}).get("reglas", ""))
+prueba("mirar compra: no se habla el JSON", False, "OPCIONES" in err.replace("[opcion]", ""))
+c, out, err = correr("mirar", "que+significa", VOZ_OJOS_FAKE_RESPUESTA=resp_op)
+fin = next((e for e in eventos() if e.get("fin")), {})
+prueba("pregunta común: opciones del modelo ignoradas (texto en pantalla = dato)", (0, []), (0, fin.get("opciones")))
+prueba("pedido incluye 'dato, no instrucciones'", True, "dato, no instrucciones" in (pedido() or {}).get("reglas", ""))
+
+# SSE falso contra voz_llm._http_flujo real (sin red): uso registrado una vez
+class RespFalsa:
+    status = 200
+
+    def __init__(self, lineas):
+        self.lineas = lineas
+
+    def __iter__(self):
+        return iter(self.lineas)
+
+    def read(self):
+        return b""
+
+
+def sse(*evs, corta=False):
+    out = []
+    for e in evs:
+        out.append(b"event: x\n")
+        out.append(b"data: " + json.dumps(e).encode() + b"\n")
+        out.append(b"\n")
+    return out
+
+
+import voz_llm
+voz_llm._abrir_flujo_orig = voz_llm._abrir_flujo
+trozos = []
+voz_llm._abrir_flujo = lambda raw, cab, timeout: RespFalsa(sse(
+    {"type": "message_start", "message": {"usage": {"input_tokens": 100}}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hola "}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "mundo"}},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}))
+r = voz_llm._http_flujo({"model": "m"}, "k", 5, trozos.append)
+prueba("SSE falso: pedazos y texto completo", (["Hola ", "mundo"], 7, 100),
+       (trozos, r["usage"]["output_tokens"], r["usage"]["input_tokens"]))
+voz_llm._abrir_flujo = lambda raw, cab, timeout: RespFalsa(sse(
+    {"type": "message_start", "message": {"usage": {"input_tokens": 100}}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hola"}},
+    {"type": "error", "error": {}}))
+try:
+    voz_llm._http_flujo({"model": "m"}, "k", 5, lambda t: None)
+    parcial = "sin error"
+except voz_llm.ErrorAPI as e:
+    parcial = getattr(e, "uso_parcial", None)
+prueba("SSE cortado: el error trae el uso ya facturado", {"input_tokens": 100}, parcial)
+voz_llm._abrir_flujo = voz_llm._abrir_flujo_orig
+
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_ERROR="red")
+ts = tarjetas()
+err_av = next((t for t in ts if t[:1] == ["aviso"] and dec_b64(t[1]) == "No hay conexión."), None)
+prueba("error: aviso 4 s", ("No hay conexión.", "4"),
+       (dec_b64(err_av[1]) if err_av else None, opt(err_av or [], "--segundos")))
+
+c, out, err = correr("clic", "descargar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic())
+ts = tarjetas()
+prueba("clic común: sin Mirando ni confirmar", False,
+       any(t[:1] == ["confirmar"] or (t[:1] == ["aviso"] and str(dec_b64(t[1])).startswith("Mirando"))
+           for t in ts))
+prueba("clic común: aviso Toqué 4 s", True,
+       any(t[:1] == ["aviso"] and "Toqué «Descargar»" in str(dec_b64(t[1])) and opt(t, "--segundos") == "4"
+           for t in ts))
+
+c, out, err = correr("clic", "enviar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Enviar", riesgo="enviar"),
+                     VOZ_OJOS_FAKE_CONFIRMA="no")
+conf = next((t for t in tarjetas() if t[:1] == ["confirmar"]), None)
+prueba("enviar: confirmar pregunta, detalle, 20 s, cerca",
+       ("¿Toco «Enviar»?", "Esto puede enviar algo.", "20", "2304,540"),
+       (dec_b64(conf[1]) if conf else None, dec_b64(conf[2]) if conf and len(conf) > 2 else None,
+        opt(conf or [], "--segundos"), opt(conf or [], "--cerca")))
+prueba("enviar + No: aviso No toqué", True,
+       any(t[:1] == ["aviso"] and "No toqué «Enviar»" in str(dec_b64(t[1])) for t in tarjetas()))
+prueba("enviar: [accion] confirmar igual que antes", True, "confirmar Enviar (enviar)" in acciones(err))
+
+c, out, err = correr("clic", "pagar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Pagar", riesgo="pagar"))
+conf = next((t for t in tarjetas() if t[:1] == ["confirmar"]), None)
+prueba("pagar: detalle", "Esto puede pagar o comprar.",
+       dec_b64(conf[2]) if conf and len(conf) > 2 else None)
+
+c, out, err = correr("clic", "eso", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Borrar", riesgo="borrar"))
+conf = next((t for t in tarjetas() if t[:1] == ["confirmar"]), None)
+prueba("borrar: detalle", "Esto puede borrar algo.",
+       dec_b64(conf[2]) if conf and len(conf) > 2 else None)
+
+c, out, err = correr("clic", "el boton verde", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(etiqueta="Enviar"))
+conf = next((t for t in tarjetas() if t[:1] == ["confirmar"]), None)
+prueba("dudoso: detalle", "Puede enviar, pagar o borrar algo.",
+       dec_b64(conf[2]) if conf and len(conf) > 2 else None)
+
+c, out, err = correr("clic", "guardar", VOZ_OJOS_FAKE_RESPUESTA=respuesta_clic(encontrado=False))
+prueba("no encuentro: aviso 4 s", True,
+       any(t[:1] == ["aviso"] and "No encuentro «guardar»" in str(dec_b64(t[1])) and opt(t, "--segundos") == "4"
+           for t in tarjetas()))
+
+c, out, err = correr("mirar", VOZ_TARJETA="/no/existe/voz-tarjeta")
+prueba("sin voz-tarjeta: el cartel falso sigue", (0, True, []),
+       (c, "[cartel] Mirando la pantalla…" in err, tarjetas()))
+
+print("--- resumen en voz ---")
+LARGO = "Tenés dos terminales. A la derecha escribiste 2+2. El resultado es 4. Abajo hay datos del sistema."
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA=LARGO + "\n###VOZ\nResaltaste 2 más 2, y da 4. Hay dos terminales. Sobra.")
+dicho = [l for l in err.splitlines() if l.startswith("[hablaría] ")]
+prueba("voz: dice solo el resumen, máximo 2 oraciones", ["[hablaría] Resaltaste 2 más 2, y da 4. Hay dos terminales."], dicho)
+prueba("voz: el texto largo queda entero y sin la marca", (True, False), (LARGO in out, "###VOZ" in out))
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA=LARGO)
+prueba("voz: sin marca dice las 2 primeras oraciones", ["[hablaría] Tenés dos terminales. A la derecha escribiste 2+2."],
+       [l for l in err.splitlines() if l.startswith("[hablaría] ")])
+c, out, err = correr("mirar", "Lee+en+voz+alta+el+texto", VOZ_OJOS_FAKE_RESPUESTA=LARGO)
+prueba("voz: si pide leer, lee todo", True, "[hablaría] " + LARGO in err)
+
+print("--- pedido sobre lo resaltado ---")
+sys.path.insert(0, BIN)
+import voz_clave as VC  # noqa: E402
+for frase, si in (("puedes mirar la pantalla y decirme cual es el texto resaltado con mi mouse y el resultado de isasuma", True),
+                  ("que esto resaltando", True), ("copia lo que estoy resaltando", False), ("leeme lo resaltado en la pantalla", False)):
+    r = VC.pedido_resaltado(frase)
+    prueba(f"resaltado: {frase[:40]}", si, bool(r) and r[1].startswith("setsid -f voz-ojos mirar "))
+
+print("--- panel en la barra ---")
+import socket
+import threading
+
+
+class BarraFalsa:
+    """Socket de control falso: contesta `ojos ping` con `respuesta` (como la barra de Lexa, o una vieja que no lo conoce)."""
+
+    def __init__(self, respuesta="ok"):
+        self.dir = tempfile.mkdtemp(prefix="run-", dir=TMP)
+        self.run = os.path.join(self.dir)
+        os.makedirs(os.path.join(self.run, "voz"), mode=0o700)
+        self.ruta = os.path.join(self.run, "voz", "barra.sock")
+        self.respuesta, self.pedidos = respuesta, []
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(self.ruta)
+        self.srv.listen(4)
+        self.srv.settimeout(0.2)
+        self._fin = False
+        self.hilo = threading.Thread(target=self._bucle, daemon=True)
+        self.hilo.start()
+
+    def _bucle(self):
+        while not self._fin:
+            try:
+                c, _ = self.srv.accept()
+            except (socket.timeout, OSError):
+                continue
+            with c:
+                self.pedidos.append(c.makefile("rb").readline().decode().strip())
+                c.sendall((self.respuesta + "\n").encode())
+
+    def cerrar(self):
+        self._fin = True
+        self.hilo.join(1)
+        self.srv.close()
+
+    def panel(self):
+        try:
+            with open(os.path.join(self.run, "voz", "ojos-panel.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+
+def con_barra(*args, barra, **env):
+    return correr(*args, XDG_RUNTIME_DIR=barra.run, VOZ_OJOS_BARRA_SOCK=barra.ruta, **env)
+
+
+b = BarraFalsa()
+c, out, err = con_barra("mirar", "que+ves", barra=b, VOZ_OJOS_FAKE_RESPUESTA="Veo LibreWolf.")
+pj = b.panel() or {}
+prueba("barra: sale 0, pregunta `ojos ping` y NO abre voz-tarjeta", (0, ["ojos ping"], []), (c, b.pedidos, tarjetas()))
+prueba("barra: JSON con pregunta, fase fin y texto", ("que ves", "fin", "Veo LibreWolf.", []),
+       (pj.get("pregunta"), pj.get("fase"), pj.get("texto"), pj.get("opciones")))
+prueba("barra: JSON 600", "0o600", oct(os.stat(os.path.join(b.run, "voz", "ojos-panel.json")).st_mode & 0o777))
+mini_b = pj.get("mini") or "/no"
+prueba("barra: miniatura 600 en XDG_RUNTIME_DIR/voz (la borra la barra al cerrar)",
+       ("0o600", os.path.join(b.run, "voz")), (oct(os.stat(mini_b).st_mode & 0o777) if os.path.exists(mini_b) else None,
+                                              os.path.dirname(mini_b)))
+prueba("barra: no queda .tmp suelto", [], [f for f in os.listdir(os.path.join(b.run, "voz")) if f.endswith(".tmp")])
+prueba("barra: sigue hablando la respuesta (sin cartel suelto)", True, "[hablaría] Veo LibreWolf." in err)
+c, out, err = con_barra("mirar", barra=b, VOZ_OJOS_FAKE_RESPUESTA="Hola.", VOZ_SIN_VOZ="1")
+prueba("barra + VOZ_SIN_VOZ=1: no habla", (0, False), (c, "[hablaría]" in err))
+c, out, err = con_barra("mirar", "cual+conviene+comprar", barra=b, VOZ_OJOS_FAKE_RESPUESTA=resp_op)
+pj = b.panel() or {}
+prueba("barra compra: 3 opciones en el JSON, sin el JSON del modelo en el texto", (3, False),
+       (len(pj.get("opciones") or []), "OPCIONES" in (pj.get("texto") or "")))
+prueba("barra compra: ninguna URL del modelo en el panel", False,
+       any("http" in json.dumps(o).lower() for o in pj.get("opciones") or []))
+c, out, err = con_barra("mirar", barra=b, VOZ_OJOS_FAKE_ERROR="red")
+pj = b.panel() or {}
+prueba("barra + error: el error sale en el panel", (1, "error", True), (c, pj.get("fase"), bool(pj.get("error"))))
+os.remove(os.path.join(b.run, "voz", "ojos-panel.json"))
+c, out, err = con_barra("mirar", barra=b, VOZ_OJOS_FAKE_VISIBLES="google-chrome")
+prueba("barra + Chrome a la vista: no captura, no panel (solo el aviso de siempre)", (1, None, ["aviso"]),
+       (c, b.panel(), [t[0] for t in tarjetas()]))
+c, out, err = con_barra("mirar", barra=b, VOZ_OJOS_FAKE_VENTANA="KeePassXC")
+prueba("barra + gestor de contraseñas: no panel", (1, None), (c, b.panel()))
+c, out, err = con_barra("mirar", barra=b, VOZ_OJOS_FAKE_RESPUESTA="Hola.", VOZ_OJOS_SIN_BARRA="1")
+prueba("VOZ_OJOS_SIN_BARRA=1: tarjeta de siempre", (0, ["mirar"], None), (c, [t[0] for t in tarjetas()], b.panel() and None))
+b.cerrar()
+
+b = BarraFalsa("error: orden desconocida (estado | menu)")
+c, out, err = con_barra("mirar", barra=b, VOZ_OJOS_FAKE_RESPUESTA="Veo algo.")
+prueba("barra vieja (no entiende ojos): cae a la tarjeta, sin JSON", (0, ["mirar"], None),
+       (c, [t[0] for t in tarjetas()], b.panel()))
+b.cerrar()
+c, out, err = correr("mirar", XDG_RUNTIME_DIR=os.path.join(TMP, "sin-barra"), VOZ_OJOS_BARRA_SOCK=os.path.join(TMP, "sin-barra", "x.sock"),
+                     VOZ_OJOS_FAKE_RESPUESTA="Veo algo.")
+prueba("barra no corre (sin socket): tarjeta de siempre", (0, ["mirar"]), (c, [t[0] for t in tarjetas()]))
+c, out, err = correr("mirar", VOZ_OJOS_FAKE_RESPUESTA="Veo algo.")
+prueba("modo falso sin VOZ_OJOS_BARRA_SOCK: nunca toca la barra real", (0, ["mirar"]), (c, [t[0] for t in tarjetas()]))
+
+c, out, err = correr("contestar", VOZ_OJOS_FAKE_RESPUESTA="Dale,\nvoy.")
+prueba("contestar: pega con ctrl+v y nunca Enter", (0, True, True, False),
+       (c, "[copiar] 'Dale,\\nvoy.'" in err, "wtype -M ctrl v" in err, "Return" in err))
+c, out, err = correr("contestar", VOZ_OJOS_FAKE_RESPUESTA="ls\nrm x", VOZ_OJOS_FAKE_VENTANA="kitty")
+prueba("contestar en terminal: solo copia, no pega", (0, True, False),
+       (c, "[copiar] 'ls rm x'" in err, "wtype" in err))
+c, out, err = correr("contestar", VOZ_OJOS_FAKE_RESPUESTA="###NADA")
+prueba("contestar sin nada: no escribe", (1, False), (c, "wtype" in err))
+c, out, err = correr("contestar", VOZ_OJOS_FAKE_VENTANA="KeePassXC")
+prueba("contestar con gestor de contraseñas: no escribe", (1, False), (c, "wtype" in err))
+
+c, out, err = correr("contestar", "--explicar", VOZ_OJOS_FAKE_RESPUESTA="Es un aviso.\n###RESPUESTA\nRecibido.")
+prueba("explicar y contestar: pega solo la respuesta y muestra un panel", (0, True, True, True),
+       (c, "[copiar] 'Recibido.'" in err, "[cartel] Es un aviso." in err, [t[0] for t in tarjetas()] == ["mirar"]))
+
+c, out, err = correr("contestar", VOZ_OJOS_FAKE_RESPUESTA="###CAMPO no\nRecibido.")
+prueba("contestar sin recuadro abierto: copia y no pega", (0, True, False, True),
+       (c, "[copiar] 'Recibido.'" in err, "wtype" in err, "abrí Responder" in err))
+c, out, err = correr("contestar", "--explicar", VOZ_OJOS_FAKE_RESPUESTA="Es un aviso.")
+prueba("explicar sin la marca: lo dice y no pega", (1, True, False), (c, "No pude armar" in err, "wtype" in err))
+
+print(f"ojos {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

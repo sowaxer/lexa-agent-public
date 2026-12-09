@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Pruebas del modo clase y de VOZ_CONFIRMA: sin audio, sin micrófono, sin IA. No toca la bandera ni el config reales.
+# VOZ_BIN / VOZ_COMANDOS permiten probar copias (por defecto, este repo y sus comandos de ejemplo).
+BIN="${VOZ_BIN:-$(cd "$(dirname "$(realpath "$0")")" && pwd)}"  # por defecto, este repo
+COMANDOS="${VOZ_COMANDOS:-$BIN/../config/comandos.txt.ejemplo}"
+CORRECCIONES="${VOZ_CORRECCIONES:-$BIN/../../dictation/config/correcciones.txt.ejemplo}"
+TMP=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/voz-test-clase.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+OK=0; TOTAL=0
+
+# Programas de mentira: nada suena ni se muestra, solo queda anotado en $TMP/llamadas.
+mkdir "$TMP/stub"
+for p in paplay canberra-gtk-play notify-send voz-hablar voz-tarjeta; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/llamadas"\n' "$p" "$TMP" > "$TMP/stub/$p"
+    chmod +x "$TMP/stub/$p"
+done
+export PATH="$TMP/stub:$BIN:$PATH"
+export VOZ_HABLA_PRUEBA=1 VOZ_TARJETA_PRUEBA=1 VOZ_TARJETA="$TMP/stub/voz-tarjeta" VOZ_CONFIG="$TMP/config.txt" VOZ_MODO_CLASE="$TMP/modo-clase"
+unset VOZ_IA
+
+prueba() {  # nombre, esperado, obtenido
+    TOTAL=$((TOTAL + 1))
+    if [ "$2" = "$3" ]; then OK=$((OK + 1)); echo "✅ $1"
+    else echo "❌ $1"; echo "     esperado:  '$2'"; echo "     obtenido:  '$3'"; fi
+}
+llamadas() { cat "$TMP/llamadas" 2>/dev/null; : > "$TMP/llamadas"; }
+
+# --- 1) Frases -> comando, y que no se confirmen en voz alta ---
+frase() {
+    python3 - "$BIN" "$COMANDOS" "$CORRECCIONES" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from voz_clave import procesar, frase_hablada
+_, _, status, resueltos, _ = procesar(sys.argv[4], sys.argv[2], sys.argv[3], usar_ia=False)
+print((" ;; ".join(c for _, c in resueltos) if status == "MATCH" else "NOMATCH") + " | " + frase_hablada(resueltos))
+PY
+}
+for f in "modo clase, Lexa" "Lexa, activá el modo clase" "no molestar lexa"; do
+    prueba "$f" "voz-modo-clase on | " "$(frase "$f")"
+done
+for f in "salí del modo clase, Lexa" "ya salí de clase lexa" "Lexa, desactivá el modo clase"; do
+    prueba "$f" "voz-modo-clase off | " "$(frase "$f")"
+done
+prueba "abrí spotify lexa (frase_hablada igual que antes)" \
+    'setsid -f voz-spotify https://open.spotify.com | Listo, abrí spotify.' "$(frase "abrí spotify lexa")"
+
+# --- 2) voz: confirmar()/hablar()/beep() con VOZ_CONFIRMA y la bandera ---
+source <(sed -n '/^CONFIG=/,/^# --- 0)/p' "$BIN/voz")
+unset VOZ_SIN_VOZ  # voz la exporta al correr de verdad; acá se prueba la voz
+echo "VOZ_HABLA=1" > "$VOZ_CONFIG"
+prueba "sin VOZ_CONFIRMA: no dice Listo" "" "$(confirmar "Listo, abrí spotify.")"
+printf 'VOZ_HABLA=1\nVOZ_CONFIRMA=0\n' > "$VOZ_CONFIG"
+prueba "VOZ_CONFIRMA=0: no dice Listo" "" "$(confirmar "Listo, abrí spotify.")"
+prueba "VOZ_CONFIRMA=0: dice No entendí" "[hablaría] No entendí." "$(hablar "No entendí.")"
+prueba "VOZ_CONFIRMA=0: dice No te escuché" "[hablaría] No te escuché." "$(hablar "No te escuché.")"
+printf 'VOZ_HABLA=1\nVOZ_CONFIRMA=1\n' > "$VOZ_CONFIG"
+prueba "VOZ_CONFIRMA=1: dice Listo" "[hablaría] Listo, abrí spotify." "$(confirmar "Listo, abrí spotify.")"
+prueba "VOZ_CONFIRMA=1: búsqueda sola no dice nada" "" "$(confirmar "")"
+
+# --- 3) voz-modo-clase on/off: bandera + aviso visual, nunca voz ---
+voz-modo-clase on
+prueba "on: pone la bandera" "on" "$(voz-modo-clase estado)"
+b64() { printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='; }
+prueba "on: solo corta la voz y avisa en pantalla" \
+    "voz-hablar --parar|voz-tarjeta aviso b64:$(b64 Lexa) b64:$(b64 "Modo clase: activado (sin voz)") --segundos 4 --id lexa" "$(llamadas | paste -sd '|')"
+prueba "modo clase + VOZ_CONFIRMA=1: no dice Listo" "" "$(confirmar "Listo, abrí spotify.")"
+prueba "modo clase: no dice No entendí" "" "$(hablar "No entendí.")"
+prueba "modo clase: no dice No te escuché" "" "$(hablar "No te escuché.")"
+beep
+prueba "modo clase: sin beep" "" "$(llamadas)"
+
+# --- 4) voz-buscar: no lee el resultado en modo clase ---
+buscar_habla() {
+    python3 - "$BIN/voz-buscar" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+m = (lambda n, r: (lambda L, U, l: (lambda mod: (sys.modules.__setitem__(n, mod), l.exec_module(mod), mod)[2])(U.module_from_spec(U.spec_from_loader(n, l))))(__import__("importlib.machinery").machinery, __import__("importlib.util").util, __import__("importlib.machinery").machinery.SourceFileLoader(n, r)))("voz_buscar", sys.argv[1])
+m.grabando = lambda: False
+m.hablar("El resultado inventado.")
+PY
+}
+prueba "modo clase: voz-buscar no lee el resultado" "" "$(buscar_habla)"
+
+voz-modo-clase off
+prueba "off: saca la bandera" "off" "$(voz-modo-clase estado)"
+prueba "off: solo avisa en pantalla" "voz-tarjeta aviso b64:$(b64 Lexa) b64:$(b64 "Modo clase: desactivado") --segundos 4 --id lexa" "$(llamadas | paste -sd '|')"
+prueba "sin modo clase: voz-buscar lee el resultado" "[hablaría] El resultado inventado." "$(buscar_habla)"
+prueba "sin modo clase: vuelve a decir No entendí" "[hablaría] No entendí." "$(hablar "No entendí.")"
+
+echo
+echo "clase/confirma $OK/$TOTAL OK"
+[ "$OK" = "$TOTAL" ]

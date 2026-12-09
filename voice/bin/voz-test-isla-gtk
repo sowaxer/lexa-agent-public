@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+# Pruebas de voz-isla (ventana) sin pantalla: solo la lógica pura. Lo de GTK no se importa ni se prueba acá.
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+RUN = tempfile.mkdtemp(prefix="voz-test-isla-gtk-")
+os.environ["XDG_RUNTIME_DIR"] = RUN
+
+import py_compile  # noqa: E402
+
+import voz_estado as ve  # noqa: E402
+import voz_isla as isla  # noqa: E402
+
+RUTA = os.path.join(BIN, "voz-isla")
+l = importlib.machinery.SourceFileLoader("voz_isla_ventana", RUTA)
+sp = importlib.util.spec_from_loader(l.name, l)
+v = importlib.util.module_from_spec(sp)
+l.exec_module(v)
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+prueba("voz-isla compila", bool(py_compile.compile(RUTA, cfile=os.path.join(RUN, "x.pyc"), doraise=True)))
+prueba("importar voz-isla no carga GTK", "gi.repository.Gtk" not in sys.modules and "Gtk4LayerShell" not in str(sys.modules.keys()))
+
+# ---- decidir_escena
+prueba("escuchando -> escena escuchando, alto 294", v.decidir_escena({"estado": "escuchando"}) == ("escuchando", 294))
+prueba("pensando -> escena pensando, alto 350", v.decidir_escena({"estado": "pensando"}) == ("pensando", 350))
+for e in ("apagada", "oido", "pausada", "listo", "hablando"):
+    prueba(f"{e} -> solo fila (None, 0)", v.decidir_escena({"estado": e}) == (None, 0))
+prueba("estado vacío/None -> solo fila", v.decidir_escena({}) == (None, 0) and v.decidir_escena(None) == (None, 0))
+prueba("campo escena del JSON no abre panel (tanda 3)", v.decidir_escena({"estado": "hablando", "escena": "agenda"}) == (None, 0))
+prueba("forzada existente gana", v.decidir_escena({"estado": "oido"}, "pensando") == ("pensando", 350))
+prueba("forzada inexistente se ignora", v.decidir_escena({"estado": "oido"}, "nada") == (None, 0))
+r = v.estado_para_render({"estado": "oido"}, "escuchando")
+prueba("estado_para_render: forzada escuchando abre la escena en voz_isla", isla.escena_de(r) == "escuchando")
+r = v.estado_para_render({"estado": "hablando", "escena": "agenda"})
+prueba("estado_para_render: hablando queda sin panel", isla.escena_de(r) is None)
+prueba("estado_para_render no muta la entrada", v.estado_para_render(e0 := {"estado": "oido"}, "pensando") and e0 == {"estado": "oido"})
+
+# ---- región de entrada
+bx, by, bw, bh = v.geometria_boton()
+prueba("botón dentro de la fila (y 14..83) y de la superficie", by >= 14 and by + bh <= 83 and bx + bw <= 900)
+prueba("botón alto 31 (±1) centrado en y=48.5 (BOTON_H = 31, pedido de diseño)", 30 <= bh <= 32 and abs(by + bh / 2 - 48.5) <= 1.0)
+prueba("botón pegado al borde derecho de la fila (723)", bx + bw >= isla.FILA_X + isla.FILA_W and bx + bw <= isla.FILA_X + isla.FILA_W + 1)
+prueba("la fila de 723 cabe en la superficie de 900", isla.FILA_X >= 0 and isla.FILA_X + isla.FILA_W <= 900 and (v.SW, v.SH) == (900, 970) == (isla.SW, isla.SH))
+R = v.calcular_region_entrada(0)
+prueba("panel cerrado: solo el botón", R == [v.geometria_boton()])
+R = v.calcular_region_entrada(294, isla.PW)
+prueba("panel abierto: botón + panel", len(R) == 2)
+x, y, w, h = R[1]
+prueba("panel: arranca en yb=83 y alto = ph (nunca por encima de yb)", y == 83 and y + h == 83 + 294 and all(r_[1] >= 14 for r_ in R))
+prueba("panel: envolvente con filetes centrada (cx±(395.5+23))", x <= 450 - 395.5 - 23 and x + w >= 450 + 395.5 + 23 and abs((x + x + w) / 2 - 450) <= 1)
+prueba("panel máximo (875) cabe en 900x970", all(a >= 0 and a + c <= 900 and b >= 0 and b + d <= 970 for a, b, c, d in v.calcular_region_entrada(875)))
+prueba("ph pequeño (<=0.5) no crea rectángulo", len(v.calcular_region_entrada(0.4)) == 1)
+prueba("ph None no rompe", len(v.calcular_region_entrada(None)) == 1)
+R = v.calcular_region_entrada(294)
+prueba("clic en botón entra", v.en_rects(R, bx + 5, by + 5))
+prueba("clic en fila fuera del botón pasa de largo", not v.en_rects(v.calcular_region_entrada(0), 100, 48))
+prueba("clic en el panel entra, fuera del panel no", v.en_rects(R, 450, 200) and not v.en_rects(R, 20, 200) and not v.en_rects(R, 450, 600))
+prueba("la región se achica cuando el panel baja (ph=0 -> sin panel)", len(v.calcular_region_entrada(0)) < len(R))
+
+# ---- botón charla
+casos = [
+    ({"estado": "oido"}, "off", "apagada"), ({"estado": "listo"}, "off", "apagada"),
+    ({"estado": "oido"}, "on", "oido"), ({"estado": "apagada"}, "on", "oido"),
+    ({"estado": "oido"}, "pausa", "pausada"), ({"estado": "escuchando"}, "pausa", "pausada"),
+    ({"estado": "escuchando"}, "on", "escuchando"), ({"estado": "hablando"}, "on", "hablando"),
+    ({"estado": "pensando"}, "off", "pensando"), ({"estado": "pausada"}, "on", "oido"),
+]
+for est, ch, esp in casos:
+    prueba(f"estado_boton({est['estado']}, charla={ch}) = {esp}", v.estado_boton(est, ch) == esp)
+prueba("clic con charla apagada la enciende", v.accion_boton("off") == "encender")
+prueba("clic con charla encendida la apaga (no cierra la burbuja)", v.accion_boton("on") == "apagar")
+prueba("clic con charla pausada la reanuda", v.accion_boton("pausa") == "seguir")
+
+# ---- modo charla: residente, encendido por defecto, alternar no cierra
+lanz, cort = [], []
+C = v.Charla(lanzar=lambda: lanz.append(1) or "oido", cortar=lambda o: cort.append(o))
+prueba("charla: nace apagada hasta que abrir() la enciende", C.modo() == "off" and not lanz)
+C.encender()
+prueba("charla encendida: lanza voz-escucha una sola vez y modo 'on'", C.modo() == "on" and lanz == [1] and C.encender() and lanz == [1])
+prueba("alternar apaga: corta voz-escucha, modo 'off'", C.alternar() is False and C.modo() == "off" and cort == ["oido"])
+prueba("alternar enciende otra vez: vuelve a lanzar", C.alternar() is True and C.modo() == "on" and lanz == [1, 1])
+ve.pausar()
+prueba("pausada (charla.pausa): modo 'pausa'", C.modo() == "pausa")
+prueba("clic en pausada = Seguir: borra charla.pausa y NO apaga", C.clic() == "seguir" and not ve.esta_pausada() and C.modo() == "on")
+prueba("clic en encendida = apagar (corta oído)", C.clic() == "apagar" and C.modo() == "off" and len(cort) == 2)
+prueba("clic en apagada = encender", C.clic() == "encender" and C.modo() == "on")
+ve.pausar()
+prueba("pausa sin charla encendida no muestra Seguir (modo off)", C.apagar() is False and C.modo() == "off")
+ve.seguir()
+src = open(RUTA).read()
+prueba("abrir() enciende la charla por defecto", "charla = Charla()\n        charla.encender()" in src)
+prueba("--alternar con burbuja viva pide alternar, no cierra", "pedir_alternar() else 1) if ya_hay_isla() else abrir()" in src)
+prueba("el atajo/shim sigue yendo a voz-isla --alternar", 'exec voz-isla "$@"' in open(os.path.join(BIN, "voz-esfera-shim")).read())
+prueba("pedido de alternar: cambia el contenido en cada --alternar", (lambda a: (v.pedir_alternar(), v.leer_pedido_alternar() != a)[1])(v.leer_pedido_alternar()))
+_fv = os.path.join(RUN, "voz-isla-viva")
+with open(_fv, "w") as f_:
+    f_.write("#!/bin/sh\nsleep 20\n")
+os.chmod(_fv, 0o755)
+_viva = subprocess.Popen([_fv])
+time.sleep(0.3)
+with open(v.path_pid(), "w") as f_:
+    f_.write(f"{_viva.pid}\n")
+_antes = v.leer_pedido_alternar()
+r_ = subprocess.run([sys.executable, RUTA, "--alternar"], capture_output=True, text=True, env=dict(os.environ, XDG_RUNTIME_DIR=RUN), timeout=20)
+prueba("--alternar con burbuja viva: sale 0, deja un pedido nuevo y NO la mata ni borra su pid",
+       r_.returncode == 0 and v.leer_pedido_alternar() not in (None, _antes) and _viva.poll() is None and v.leer_pid(v.path_pid()) == _viva.pid)
+_viva.terminate()
+_viva.wait()
+v._unlink(v.path_pid())
+
+# pausar/seguir en voz_estado + charla_real
+prueba("sin charla.pausa: no pausada", not ve.esta_pausada())
+prueba("pausar crea charla.pausa (modo 600)", ve.pausar() and ve.esta_pausada() and oct(os.stat(ve.ruta_pausa()).st_mode & 0o777) == "0o600")
+prueba("pausar es idempotente", ve.pausar() and ve.esta_pausada())
+prueba("seguir() borra charla.pausa", ve.seguir() and not ve.esta_pausada())
+prueba("seguir sin archivo devuelve False", ve.seguir() is False)
+prueba("charla_real: sin pid -> off", v.charla_real() == "off")
+with open(os.path.join(ve.directorio(), "modo-charla.pid"), "w") as f:
+    f.write("999999\n")
+prueba("charla_real: pid muerto -> off", v.charla_real() == "off")
+with open(os.path.join(ve.directorio(), "modo-charla.pid"), "w") as f:
+    f.write(f"{os.getpid()}\n")
+prueba("charla_real: pid vivo que no es voz-modo-charla -> off", v.charla_real() == "off")
+p = subprocess.Popen(["bash", "-c", "exec -a voz-modo-charla sleep 30"])
+time.sleep(0.2)
+with open(os.path.join(ve.directorio(), "modo-charla.pid"), "w") as f:
+    f.write(f"{p.pid}\n")
+prueba("charla_real: voz-modo-charla vivo -> on", v.charla_real() == "on")
+ve.pausar()
+prueba("charla_real: con charla.pausa -> pausa", v.charla_real() == "pausa")
+ve.seguir()
+p.kill()
+p.wait()
+
+# ---- animación
+ctx = isla.Ctx()
+prueba("reposo quieto (fuera de ventana de rotación) -> 15 cuadros", not v.necesita_60({"estado": "oido"}, ctx, 2.0))
+prueba("rotación del texto -> 60", v.necesita_60({"estado": "oido"}, ctx, isla.ROTA_CADA + 0.1))
+for e in ("escuchando", "pensando", "hablando"):
+    prueba(f"{e} -> 60", v.necesita_60({"estado": e}, ctx, 2.0))
+prueba("escena forzada -> 60", v.necesita_60({"estado": "oido"}, ctx, 2.0, True))
+ctx.ph.objetivo = 200
+prueba("panel moviéndose -> 60", v.necesita_60({"estado": "oido"}, ctx, 2.0))
+
+# ---- nivel, parcial, forzada
+ve.publicar(estado="escuchando", parcial="hola desde json")
+est = v.completar_estado(ve.estado_efectivo())
+prueba("completar: parcial del pildora.json manda", est.get("parcial") == "hola desde json")
+ve.publicar(parcial=None)
+with open(os.path.join(ve.directorio(), "parcial.txt"), "w") as f:
+    f.write("texto de parcial.txt\n")
+prueba("completar: sin parcial en json, lee parcial.txt", v.completar_estado(ve.estado_efectivo()).get("parcial") == "texto de parcial.txt")
+prueba("completar: no escuchando no agrega parcial", "parcial" not in v.completar_estado({"estado": "oido"}))
+nv = os.path.join(RUN, "nivel")
+open(nv, "w").write("0.25")
+prueba("nivel_mic = raíz del archivo (0.25 -> 0.5)", abs(v.leer_nivel_mic(nv) - 0.5) < 1e-9)
+open(nv, "w").write("9")
+prueba("nivel_mic topa en 1", v.leer_nivel_mic(nv) == 1.0)
+open(nv, "w").write("basura")
+prueba("nivel_mic roto -> 0", v.leer_nivel_mic(nv) == 0.0 and v.leer_nivel_mic(os.path.join(RUN, "nada")) == 0.0)
+os.makedirs(os.path.join(RUN, "hyprwhspr"), exist_ok=True)
+open(os.path.join(RUN, "hyprwhspr", "audio_level"), "w").write("0.04")
+prueba("nivel_mic usa por defecto hyprwhspr/audio_level", abs(v.leer_nivel_mic() - 0.2) < 1e-9)
+prueba("sin escena forzada -> None", v.leer_forzada() is None)
+open(os.path.join(ve.directorio(), v.ESCENA_FORZADA_ARCHIVO), "w").write(f"pensando {time.time() + 5}\n")
+prueba("escena forzada vigente", v.leer_forzada() == "pensando")
+prueba("escena forzada vencida", v.leer_forzada(time.time() + 10) is None)
+
+# ---- CLI
+P = v.parsear_cli
+prueba("CLI: sin args -> abrir", P([]) == {"accion": "abrir"})
+for a in ("cerrar", "alternar", "prueba"):
+    prueba(f"CLI: --{a}", P([f"--{a}"]) == {"accion": a})
+prueba("CLI: --cerrar con sobrantes -> uso", P(["--cerrar", "x"])["accion"] == "uso")
+prueba("CLI: --estado hablando", P(["--estado", "Hablando"]) == {"accion": "estado", "estado": "hablando"})
+prueba("CLI: --estado inválido -> uso con error", P(["--estado", "xx"])["accion"] == "uso" and "inválido" in P(["--estado", "xx"])["error"])
+prueba("CLI: --estado sin valor -> uso", P(["--estado"])["accion"] == "uso")
+prueba("CLI: --escena pensando (5 s por defecto)", P(["--escena", "pensando"]) == {"accion": "escena", "escena": "pensando", "seg": 5.0})
+prueba("CLI: --escena X --seg 2.5", P(["--escena", "escuchando", "--seg", "2.5"])["seg"] == 2.5)
+for malo in (["--escena"], ["--escena", "a", "--seg"], ["--escena", "a", "--seg", "x"], ["--escena", "a", "--seg", "0"], ["--escena", "a", "--seg", "-3"], ["--escena", "a", "b", "c"]):
+    prueba(f"CLI: {' '.join(malo)} -> uso", P(malo)["accion"] == "uso")
+prueba("CLI: argumento desconocido -> uso", P(["--foo"])["accion"] == "uso")
+prueba("CLI: --help -> uso", P(["--help"])["accion"] == "uso")
+
+# ---- ejecutables (subprocesos, sin ventana)
+env = dict(os.environ, XDG_RUNTIME_DIR=RUN)
+r = subprocess.run([sys.executable, RUTA, "--prueba"], capture_output=True, text=True, env=env)
+j = json.loads(r.stdout)
+prueba("--prueba: JSON con namespace lexa-esfera, 900x970, overlay/top", r.returncode == 0 and j["namespace"] == "lexa-esfera" and j["superficie"] == [900, 970] and j["capa"] == "overlay" and j["ancla"] == "top")
+prueba("--prueba: K y geometría de la barra", abs(j["k"] - 1920 / 1360) < 1e-9 and (j["barra"]["x0"] + 510, j["barra"]["x1"] + 510, j["barra"]["y0"], j["barra"]["yb"], j["barra"]["r"]) == (17, 1903, 14, 83, 25))
+prueba("--prueba: escenas y fps", j["escenas"] == ["aviso", "cinta", "escuchando", "pensando"] and j["fps"] == {"activo": 60, "reposo": 15})
+r = subprocess.run([sys.executable, RUTA, "--estado", "pensando"], capture_output=True, text=True, env=env)
+prueba("--estado pensando: publica en pildora.json y esfera.estado", r.returncode == 0 and ve.leer()["estado"] == "pensando" and open(ve.ruta_viejo()).read().strip() == "pensando")
+r = subprocess.run([sys.executable, RUTA, "--estado", "oido"], capture_output=True, text=True, env=env)
+prueba("--estado oido: esfera.estado queda en reposo", r.returncode == 0 and open(ve.ruta_viejo()).read().strip() == "reposo")
+r = subprocess.run([sys.executable, RUTA, "--estado", "zzz"], capture_output=True, text=True, env=env)
+prueba("--estado zzz: código 2 y mensaje", r.returncode == 2 and "inválido" in r.stderr)
+os.remove(os.path.join(ve.directorio(), v.ESCENA_FORZADA_ARCHIVO))
+r = subprocess.run([sys.executable, RUTA, "--escena", "inexistente"], capture_output=True, text=True, env=env)
+prueba("--escena inexistente: se ignora (0) sin crear archivo", r.returncode == 0 and v.leer_forzada() is None)
+r = subprocess.run([sys.executable, RUTA, "--escena", "escuchando", "--seg", "30"], capture_output=True, text=True, env=env)
+prueba("--escena escuchando --seg 30: queda vigente", r.returncode == 0 and v.leer_forzada() == "escuchando")
+r = subprocess.run([sys.executable, RUTA, "--cerrar"], capture_output=True, text=True, env=env)
+prueba("--cerrar sin ventana: 0", r.returncode == 0)
+r = subprocess.run([sys.executable, RUTA, "--nada"], capture_output=True, text=True, env=env)
+prueba("argumento raro: código 2", r.returncode == 2)
+# sin display: falla clara y sin colgarse
+env2 = {k: val for k, val in env.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "LD_PRELOAD")}
+try:
+    r = subprocess.run([sys.executable, RUTA], capture_output=True, text=True, env=env2, timeout=20)
+    prueba("sin pantalla: sale con código != 0, sin colgarse", r.returncode != 0)
+    prueba("sin pantalla: mensaje claro en stderr", "voz-isla:" in r.stderr)
+    prueba("sin pantalla: no deja isla.pid", not os.path.exists(v.path_pid()))
+except subprocess.TimeoutExpired:
+    prueba("sin pantalla: sale sin colgarse", False)
+
+
+# ======================================================================== tanda 3: paridad con voz-esfera
+import stat  # noqa: E402
+
+
+def entorno(extra=None):
+    e = dict(os.environ, XDG_RUNTIME_DIR=RUN)
+    e.update(extra or {})
+    return e
+
+
+# ---- (a) oído: proceso falso que registra invocaciones
+LOG = os.path.join(RUN, "oido.log")
+FALSO = os.path.join(RUN, "voz-escucha-falso")
+with open(FALSO, "w") as f:
+    f.write(f"#!/bin/sh\necho \"args=$# VOZ_ESFERA_PID=$VOZ_ESFERA_PID PRELOAD=${{LD_PRELOAD:-}} PPID=$PPID\" >> {LOG}\nexec sleep 30\n")
+os.chmod(FALSO, os.stat(FALSO).st_mode | stat.S_IXUSR)
+os.environ["LD_PRELOAD"] = "/x/libfalsa.so"
+hijo = v.lanzar_oido(FALSO)
+time.sleep(0.5)
+reg = open(LOG).read() if os.path.exists(LOG) else ""
+prueba("oído: lanza el proceso (vivo)", hijo is not None and hijo.poll() is None)
+prueba("oído: VOZ_ESFERA_PID = pid de la burbuja", f"VOZ_ESFERA_PID={os.getpid()}" in reg and f"PPID={os.getpid()}" in reg)
+prueba("oído: sin argumentos y sin LD_PRELOAD en el hijo", "args=0" in reg and "PRELOAD= " in reg)
+v.cortar_oido(hijo)
+try:
+    hijo.wait(timeout=5)
+    cortado = True
+except subprocess.TimeoutExpired:
+    cortado = False
+prueba("oído: cortar_oido lo termina", cortado)
+v.cortar_oido(None)
+prueba("oído: cortar_oido(None) no falla", True)
+prueba("oído: ejecutable inexistente -> None (la burbuja igual se ve)", v.lanzar_oido(os.path.join(RUN, "no-existe")) is None)
+os.environ.pop("LD_PRELOAD")
+prueba("oído: ruta por defecto es voz-escucha junto a voz-isla", v.ruta_escucha() == os.path.join(BIN, "voz-escucha") and os.path.exists(v.ruta_escucha()))
+
+# ---- (c) compatibilidad de pid
+for r_ in (v.path_pid(), v.path_pid_compat()):
+    v._unlink(r_)
+v.guardar_pid()
+prueba("pid: escribe isla.pid y esfera.pid con mi pid",
+       v.leer_pid(v.path_pid()) == os.getpid() and v.leer_pid(v.path_pid_compat()) == os.getpid()
+       and os.path.basename(v.path_pid_compat()) == "esfera.pid")
+prueba("pid: permisos 600", all(stat.S_IMODE(os.stat(r_).st_mode) == 0o600 for r_ in (v.path_pid(), v.path_pid_compat())))
+v.borrar_pid_si_mio()
+prueba("pid: borrar_pid_si_mio borra los dos", not os.path.exists(v.path_pid()) and not os.path.exists(v.path_pid_compat()))
+ajeno = subprocess.Popen(["sleep", "30"])
+with open(v.path_pid_compat(), "w") as f:
+    f.write(f"{ajeno.pid}\n")
+v.guardar_pid()
+ajeno.terminate()
+ajeno.wait()
+v.borrar_pid_si_mio()
+v.guardar_pid()
+with open(v.path_pid_compat(), "w") as f:
+    f.write("1\n")
+v.borrar_pid_si_mio()
+prueba("pid: no borra esfera.pid si es de otro", v.leer_pid(v.path_pid_compat()) == 1 and not os.path.exists(v.path_pid()))
+v._unlink(v.path_pid_compat())
+# cmdline: acepta voz-esfera o voz-isla
+falso_isla = os.path.join(RUN, "voz-isla-x")
+falso_esfera = os.path.join(RUN, "voz-esfera")
+falso_otro = os.path.join(RUN, "otra-cosa")
+procs = {}
+for n_, ruta_ in (("isla", falso_isla), ("esfera", falso_esfera), ("otro", falso_otro)):
+    with open(ruta_, "w") as f:
+        f.write("#!/bin/sh\nsleep 20\n")
+    os.chmod(ruta_, 0o755)
+    procs[n_] = subprocess.Popen([ruta_])
+time.sleep(0.3)
+prueba("cmdline: acepta voz-isla", v.es_voz_isla(procs["isla"].pid))
+prueba("cmdline: acepta voz-esfera", v.es_voz_isla(procs["esfera"].pid))
+prueba("cmdline: rechaza otro nombre y pid inexistente", not v.es_voz_isla(procs["otro"].pid) and not v.es_voz_isla(99999999))
+with open(v.path_pid_compat(), "w") as f:
+    f.write(f"{procs['esfera'].pid}\n")
+prueba("ya_hay_isla: la vieja viva en esfera.pid cuenta", v.ya_hay_isla() is True)
+v.cerrar_isla()
+procs["esfera"].wait(timeout=5)
+prueba("cerrar_isla: termina a la vieja y borra el pid", not os.path.exists(v.path_pid_compat()) and procs["esfera"].poll() is not None)
+with open(v.path_pid(), "w") as f:
+    f.write(f"{procs['otro'].pid}\n")
+prueba("ya_hay_isla: pid de otro proceso es huérfano y se limpia", v.ya_hay_isla() is False and not os.path.exists(v.path_pid()))
+for pr in procs.values():
+    pr.terminate()
+    pr.wait()
+# cortar_isla_suelta: solo mata si es una burbuja
+susp = subprocess.Popen([falso_isla])
+time.sleep(0.2)
+with open(v.path_pid_aviso(), "w") as f:
+    f.write(f"{susp.pid}\n")
+v.cortar_isla_suelta()
+try:
+    susp.wait(timeout=5)
+    ok_s = True
+except subprocess.TimeoutExpired:
+    ok_s = False
+    susp.kill()
+prueba("cortar_isla_suelta: corta la burbuja suelta", ok_s)
+v._unlink(v.path_pid_aviso())
+r = subprocess.run([sys.executable, RUTA, "--estado", "pensando"], capture_output=True, text=True, env=entorno())
+prueba("esfera.estado se mantiene (--estado)", open(ve.ruta_viejo()).read().strip() == "pensando" and v.path_estado() == ve.ruta_viejo())
+for viejo, nuevo_ in (("reposo", "oido"), ("dictando", "escuchando")):
+    r = subprocess.run([sys.executable, RUTA, "--estado", viejo], capture_output=True, text=True, env=entorno())
+    prueba(f"--estado {viejo} (palabra vieja): imprime {viejo}, esfera.estado igual, pildora {nuevo_}",
+           r.returncode == 0 and r.stdout.strip() == viejo and open(ve.ruta_viejo()).read().strip() == viejo
+           and ve.leer()["estado"] == nuevo_)
+
+# ---- (b) contrato de avisos
+c = v.parsear_cli(["--aviso"])
+prueba("CLI --aviso", c == {"accion": "aviso"})
+prueba("CLI --aviso con sobrantes -> uso", v.parsear_cli(["--aviso", "x"])["accion"] == "uso")
+prueba("CLI --cerrar-aviso ID", v.parsear_cli(["--cerrar-aviso", "k1"]) == {"accion": "cerrar_aviso", "id": "k1"})
+prueba("CLI --cerrar-aviso sin id -> 'aviso'", v.parsear_cli(["--cerrar-aviso"])["id"] == "aviso")
+prueba("CLI --render-png pasa los argumentos", v.parsear_cli(["--render-png", "aviso", "x.png"]) == {"accion": "render", "args": ["aviso", "x.png"]})
+prueba("rutas: esfera.aviso, esfera-aviso.pid", os.path.basename(v.path_aviso()) == "esfera.aviso" and os.path.basename(v.path_pid_aviso()) == "esfera-aviso.pid"
+       and os.path.dirname(v.path_aviso()) == os.path.join(RUN, "voz"))
+
+AV = v.Avisos()
+v._unlink(v.path_aviso())
+prueba("avisos: sin archivo no hay aviso", AV.revisar() is None and AV.datos() is None and not AV.ocupado())
+v.escribir_aviso({"titulo": "Hecho", "texto": "Listo", "id": "a1", "segundos": 3})
+prueba("avisos: escribir_aviso deja JSON atómico (sin .tmp)", json.load(open(v.path_aviso()))["id"] == "a1" and not os.path.exists(v.path_aviso() + ".tmp"))
+AV.revisar(ahora=100.0)
+prueba("avisos: lee el archivo y muestra", AV.datos() == {"titulo": "Hecho", "texto": "Listo", "botones": []} and AV.actual["id"] == "a1")
+prueba("avisos: dura 'segundos'", AV.hasta == 103.0 and AV.paso(102.9) and not AV.paso(103.0) and AV.datos() is None)
+v.escribir_aviso({"titulo": "x", "texto": "y"})
+AV.revisar(ahora=200.0)
+prueba("avisos: sin segundos dura 4 s", AV.hasta == 204.0)
+AV.revisar(ahora=201.0)
+prueba("avisos: archivo sin cambios no se relee", AV.hasta == 204.0)
+AV.cerrar_si_sin_botones()
+prueba("avisos: tocar el texto cierra uno sin botones", not AV.paso(200.1))
+# pregunta con botones
+resp = os.path.join(RUN, "voz", "esfera.resp.77")
+v.escribir_aviso({"titulo": "¿Seguro?", "texto": "d", "id": "p1", "botones": ["No", "Sí"], "resp": resp})
+AV.mtime = None
+AV.revisar(ahora=300.0)
+prueba("avisos: pregunta sin tope queda hasta que contesten", AV.hasta == float("inf") and AV.datos()["botones"] == ["No", "Sí"])
+prueba("avisos: marca .visto al recibir la pregunta", open(resp + ".visto").read() == "1")
+AV.cerrar_si_sin_botones()
+prueba("avisos: tocar el texto NO cierra una pregunta", AV.paso(400.0) and AV.actual["id"] == "p1")
+# misma pregunta repetida: no se duplica; otra: a la cola
+AV.recibir({"titulo": "¿Seguro?", "id": "p1", "botones": ["No", "Sí"], "resp": resp}, 301.0)
+prueba("avisos: pedido repetido (mismo resp) se ignora", not AV.cola)
+resp2 = resp + "b"
+AV.recibir({"titulo": "Otra", "id": "p2", "botones": ["No", "Sí"], "resp": resp2}, 302.0)
+AV.recibir({"titulo": "Info", "texto": "z", "id": "i1"}, 303.0)
+prueba("avisos: con pregunta abierta, lo nuevo va a la cola (2)", len(AV.cola) == 2 and AV.actual["id"] == "p1")
+prueba("avisos: clic en botón 2 -> 'si' en el archivo resp", AV.clic_boton(1) and open(resp).read() == "si")
+prueba("avisos: tras responder no se vuelve a escribir (resp limpio)", AV.actual["resp"] is None and AV.actual["botones"] == [])
+AV.paso(304.0)
+prueba("avisos: sigue la cola con la siguiente pregunta", AV.actual["id"] == "p2" and len(AV.cola) == 1)
+prueba("avisos: clic en botón 1 -> 'no'", AV.clic_boton(0) and open(resp2).read() == "no")
+AV.paso(305.0)
+prueba("avisos: luego el aviso informativo", AV.actual["id"] == "i1" and AV.datos()["botones"] == [])
+prueba("avisos: clic_boton sin botones no hace nada", AV.clic_boton(0) is False)
+# un solo botón -> 'si'
+resp3 = resp + "c"
+AV2 = v.Avisos()
+AV2.recibir({"titulo": "Uno", "id": "u", "botones": ["Ok"], "resp": resp3}, 0.0)
+AV2.clic_boton(0)
+prueba("avisos: un botón responde 'si'", open(resp3).read() == "si")
+# cerrar por id
+resp4 = resp + "d"
+AV3 = v.Avisos()
+AV3.recibir({"titulo": "Q", "id": "q9", "botones": ["No", "Sí"], "resp": resp4}, 0.0)
+AV3.recibir({"cerrar": "otro"}, 1.0)
+prueba("avisos: cerrar con otro id se ignora", AV3.actual is not None and not os.path.exists(resp4) and AV3.hasta == float("inf"))
+AV3.recibir({"cerrar": "q9"}, 1.0)
+prueba("avisos: cerrar por id responde 'no' y cierra", open(resp4).read() == "no" and not AV3.paso(1.0))
+AV3.recibir({"titulo": "Info", "id": "z"}, 10.0)
+AV3.recibir({"cerrar": "z"}, 11.0)
+prueba("avisos: cerrar por id un informativo lo cierra", not AV3.paso(11.0))
+# pregunta vencida con segundos: cuenta como 'no'
+resp5 = resp + "e"
+AV4 = v.Avisos()
+AV4.recibir({"titulo": "Q", "id": "q", "botones": ["No", "Sí"], "resp": resp5, "segundos": 5}, 0.0)
+prueba("avisos: pregunta con segundos vence como 'no'", AV4.paso(4.9) and not os.path.exists(resp5) and not AV4.paso(5.0) and open(resp5).read() == "no")
+# archivo roto / cerrar vía CLI
+with open(v.path_aviso(), "w") as f:
+    f.write("{no es json")
+AV5 = v.Avisos()
+AV5.revisar(ahora=0.0)
+prueba("avisos: JSON roto se ignora", AV5.actual is None)
+r = subprocess.run([sys.executable, RUTA, "--cerrar-aviso", "k7"], capture_output=True, text=True, env=entorno())
+prueba("--cerrar-aviso K7 escribe {'cerrar': 'k7'}", r.returncode == 0 and json.load(open(v.path_aviso())) == {"cerrar": "k7"})
+v._unlink(v.path_aviso())
+# --aviso sin pantalla: falla clara, limpia el pid de aviso
+env_sp = {k: val for k, val in entorno().items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "LD_PRELOAD")}
+try:
+    r = subprocess.run([sys.executable, RUTA, "--aviso"], capture_output=True, text=True, env=env_sp, timeout=20)
+    prueba("--aviso sin pantalla: no se cuelga, error claro y sin esfera-aviso.pid", r.returncode != 0 and "voz-isla:" in r.stderr and not os.path.exists(v.path_pid_aviso()))
+except subprocess.TimeoutExpired:
+    prueba("--aviso sin pantalla: no se cuelga", False)
+# --aviso con una burbuja viva: no hace nada
+viva = subprocess.Popen([falso_isla])
+time.sleep(0.2)
+with open(v.path_pid(), "w") as f:
+    f.write(f"{viva.pid}\n")
+r = subprocess.run([sys.executable, RUTA, "--aviso"], capture_output=True, text=True, env=env_sp, timeout=20)
+prueba("--aviso con burbuja prendida: sale 0 sin abrir otra", r.returncode == 0 and "voz-isla:" not in r.stderr)
+viva.terminate()
+viva.wait()
+v._unlink(v.path_pid())
+# click en botones: geometría
+dat = {"titulo": "T", "texto": "x", "botones": ["No", "Sí"]}
+g = isla.aviso_geometria(dat)
+bx, by, bw, bh = g["botones"][1]
+ox, oy = isla.CX - isla.PW / 2, isla.BARRA["yb"]
+prueba("clic: punto en el 2º botón -> índice 1; en el 1º -> 0; afuera -> None",
+       v.boton_aviso_en(dat, bx + ox + 3, by + oy + 3) == 1 and v.boton_aviso_en(dat, g["botones"][0][0] + ox + 3, by + oy + 3) == 0
+       and v.boton_aviso_en(dat, ox + 3, oy + 3) is None)
+prueba("región de entrada sin botón charla (aviso suelto)", v.calcular_region_entrada(100, 791, boton=False)[0][1] == isla.BARRA["yb"]
+       and len(v.calcular_region_entrada(0, 791, boton=False)) == 0)
+prueba("decidir_escena con aviso gana y mide", v.decidir_escena({"estado": "escuchando"}, None, {"titulo": "a", "texto": "b"})[0] == "aviso")
+prueba("estado_para_render con aviso: escena aviso + datos", isla.escena_de(v.estado_para_render({"estado": "escuchando"}, None, {"titulo": "a"})) == "aviso")
+
+# ---- (d) la escena aviso mide su alto
+corto = isla.aviso_geometria({"titulo": "Listo", "texto": "Ya lo hice."})
+largo = isla.aviso_geometria({"titulo": "Resumen", "texto": ("Una frase bastante larga que ocupa varios renglones del panel. " * 12 + "\n\n") * 6})
+con_b = isla.aviso_geometria({"titulo": "¿Seguro?", "texto": "Borro el archivo.", "botones": ["No", "Sí"]})
+prueba("aviso corto: alto chico (<280)", 130 <= corto["alto"] < 280)
+prueba("aviso largo: alto <= 875 (máx de panel) y mayor que el corto", corto["alto"] < largo["alto"] <= isla.PH_MAX)
+prueba("aviso largo: máx 12 renglones y termina en …", sum(n for _, _, n in largo["parrafos"]) <= 12 and largo["parrafos"][-1][1].endswith("…"))
+prueba("aviso con botones: más alto que sin ellos y 2 botones dentro del panel",
+       con_b["alto"] > isla.aviso_geometria({"titulo": "¿Seguro?", "texto": "Borro el archivo."})["alto"]
+       and len(con_b["botones"]) == 2 and all(y_ + h_ <= con_b["alto"] for _, y_, _, h_ in con_b["botones"]))
+prueba("aviso: botones 56 de alto (40xK) y dentro del ancho 791", all(h_ == 56 and x_ >= 0 and x_ + w_ <= 791 for x_, _, w_, h_ in con_b["botones"]))
+prueba("aviso: más de 2 botones se recorta a 2", len(isla.aviso_geometria({"titulo": "a", "botones": ["1", "2", "3"]})["botones"]) == 2)
+prueba("aviso: saltos de párrafo (línea en blanco) = 2 párrafos separados 11 px (8xK)",
+       len(isla.aviso_geometria({"texto": "uno\n\ndos"})["parrafos"]) == 2 and len(isla.aviso_geometria({"texto": "uno\ndos"})["parrafos"]) == 1)
+gp = isla.aviso_geometria({"texto": "uno\n\ndos"})["parrafos"]
+prueba("aviso: separación entre párrafos = alto del primero + 8", gp[1][0] - gp[0][0] == isla._alto_parrafo(isla._scratch(), "uno", 723, 1) + 11)
+prueba("aviso: vacío no falla y alto mínimo", isla.aviso_geometria({})["alto"] == isla.AV_ALTO_MIN)
+prueba("alto_escena('aviso') acota a 875", isla.alto_escena("aviso", {"texto": "palabra " * 3000}) <= 875)
+prueba("ESCENAS['aviso'] registrada", "aviso" in isla.ESCENAS)
+ctx_ = isla.Ctx()
+sf_ = isla.cairo.ImageSurface(isla.cairo.FORMAT_ARGB32, isla.SW, isla.SH)
+cr_ = isla.cairo.Context(sf_)
+for k_ in range(240):
+    isla.render_superficie(cr_, {"estado": "oido", "escena": "aviso", "datos": {"titulo": "Largo", "texto": "x " * 400, "botones": ["a", "b"]}}, k_ / 60, ctx_)
+prueba("render del aviso largo: el panel llega al alto medido (≤875)", abs(ctx_.ph.valor - isla.alto_escena("aviso", ctx_.datos_ult)) < 1.0 and ctx_.ph.valor <= 875.5)
+for k_ in range(240, 480):
+    isla.render_superficie(cr_, {"estado": "oido"}, k_ / 60, ctx_)
+prueba("al cerrar el aviso el panel vuelve a 0", ctx_.ph.valor == 0.0 and ctx_.escena is None)
+
+# ---- render PNG por CLI
+png = os.path.join(RUN, "av.png")
+r = subprocess.run([sys.executable, RUTA, "--render-png", "aviso", png, "--titulo", "Hecho", "--texto", "Listo."], capture_output=True, text=True, env=entorno())
+prueba("--render-png aviso: escribe un PNG", r.returncode == 0 and os.path.getsize(png) > 1000)
+r = subprocess.run([sys.executable, RUTA, "--render-png", "escuchando", png, "--estado", "xx"], capture_output=True, text=True, env=entorno())
+prueba("--render-png estado inválido: código 2", r.returncode == 2)
+r = subprocess.run([sys.executable, RUTA, "--prueba"], capture_output=True, text=True, env=entorno())
+jj = json.loads(r.stdout)
+prueba("--prueba incluye pid_compat y aviso", jj["pid_compat_path"].endswith("esfera.pid") and jj["aviso_path"].endswith("esfera.aviso"))
+# shim
+SHIM = os.path.join(BIN, "voz-esfera-shim")
+txt = open(SHIM).read()
+prueba("shim: sh, ejecutable, --prueba -> voz-esfera-vieja, resto -> voz-isla",
+       txt.startswith("#!/bin/sh") and os.access(SHIM, os.X_OK) and 'exec voz-esfera-vieja "$@"' in txt and 'exec voz-isla "$@"' in txt)
+bindir = os.path.join(RUN, "binfalso")
+os.makedirs(bindir)
+for n_ in ("voz-esfera-vieja", "voz-isla"):
+    with open(os.path.join(bindir, n_), "w") as f:
+        f.write(f"#!/bin/sh\necho {n_} \"$@\"\n")
+    os.chmod(os.path.join(bindir, n_), 0o755)
+envs = dict(os.environ, PATH=bindir + ":" + os.environ["PATH"])
+a_ = subprocess.run(["sh", SHIM, "--prueba"], capture_output=True, text=True, env=envs).stdout.strip()
+b_ = subprocess.run(["sh", SHIM, "--aviso"], capture_output=True, text=True, env=envs).stdout.strip()
+c_ = subprocess.run(["sh", SHIM], capture_output=True, text=True, env=envs).stdout.strip()
+prueba("shim ejecutado: --prueba->vieja, --aviso->isla, sin args->isla", (a_, b_, c_) == ("voz-esfera-vieja --prueba", "voz-isla --aviso", "voz-isla"))
+
+# ---- cinta: decidir_escena / estado_para_render (la charla "on" es el oído prendido) y clic de apagado
+CINTA_ESTADOS = ("oido", "escuchando", "pensando", "hablando")
+prueba("cinta: decidir con oído prendido -> ('cinta', 56), también en hablando",
+       all(v.decidir_escena({"estado": e, "charla": "on"}) == ("cinta", 56) for e in CINTA_ESTADOS))
+prueba("cinta: charla off/pausa -> sin panel (solo la fila)", v.decidir_escena({"estado": "oido", "charla": "off"}) == (None, 0)
+       and v.decidir_escena({"estado": "oido", "charla": "pausa"}) == (None, 0))
+prueba("cinta: sin charla, escuchando sigue con su panel (294)", v.decidir_escena({"estado": "escuchando"}) == ("escuchando", 294))
+prueba("cinta: el aviso manda sobre la tira", v.decidir_escena({"estado": "oido", "charla": "on"}, aviso={"titulo": "A", "texto": "B"})[0] == "aviso")
+prueba("cinta: --escena escuchando (forzada) gana sobre la tira", v.decidir_escena({"estado": "oido", "charla": "on"}, "escuchando") == ("escuchando", 294))
+prueba("cinta: --escena cinta abre la tira aunque no haya oído", v.decidir_escena({"estado": "oido"}, "cinta") == ("cinta", 56))
+d_ = v.estado_para_render({"estado": "escuchando", "nivel_mic": 0.4}, charla="on")
+prueba("cinta: estado_para_render charla on -> escena cinta con estado visual escuchando", d_["escena"] == "cinta" and d_["estado"] == "escuchando" and isla.escena_de(d_) == "cinta")
+d_ = v.estado_para_render({"estado": "apagada"}, charla="on")
+prueba("cinta: charla on con estado 'apagada' se ve como oído (tira)", d_["estado"] == "oido" and isla.escena_de(d_) == "cinta")
+prueba("cinta: hablando con oído -> tira", isla.escena_de(v.estado_para_render({"estado": "hablando", "subtitulo": {"texto": "hola"}}, charla="on")) == "cinta")
+prueba("cinta: charla off -> sin tira", isla.escena_de(v.estado_para_render({"estado": "oido"}, charla="off")) is None)
+prueba("cinta: charla pausa -> sin tira (Seguir)", isla.escena_de(v.estado_para_render({"estado": "oido"}, charla="pausa")) is None)
+prueba("cinta: el aviso sigue mandando con la charla encendida", isla.escena_de(v.estado_para_render({"estado": "oido"}, charla="on", aviso={"titulo": "A", "texto": "B"})) == "aviso")
+e1_ = {"estado": "oido"}
+v.estado_para_render(e1_, charla="on")
+prueba("cinta: estado_para_render no muta la entrada con charla", e1_ == {"estado": "oido"})
+prueba("cinta: clic en el botón de apagado de la tira entra; en el Nudo no", v.en_rects([v.geometria_apagar_cinta()], 682, 111)
+       and not v.en_rects([v.geometria_apagar_cinta()], 260, 111))
+prueba("cinta: el botón de apagado queda dentro de la tira (y 83..139)", (lambda r_: 83 <= r_[1] and r_[1] + r_[3] <= 139 and r_[0] >= 220 and r_[0] + r_[2] <= 710)(v.geometria_apagar_cinta()))
+prueba("cinta: el tiempo del oído se muestra en h:mm:ss", isla.tiempo_oido(3725) == "1:02:05")
+salida_ = os.path.join(RUN, "cinta.png")
+r = subprocess.run([sys.executable, RUTA, "--render-png", "cinta", salida_], capture_output=True, text=True, env=env)
+prueba("cinta: --render-png cinta genera PNG", r.returncode == 0 and os.path.getsize(salida_) > 5000)
+salida_h = os.path.join(RUN, "cinta-h.png")
+r = subprocess.run([sys.executable, RUTA, "--render-png", "cinta", salida_h, "--estado", "hablando", "--t", "3"], capture_output=True, text=True, env=env)
+prueba("cinta: --render-png cinta --estado hablando genera PNG", r.returncode == 0 and os.path.getsize(salida_h) > 5000)
+
+print(f"isla-gtk {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

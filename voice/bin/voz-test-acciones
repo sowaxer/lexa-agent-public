@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# Pruebas de las acciones integradas, sin audio, sin IA y sin abrir nada de verdad:
+#   - "abrí X": busca en .desktop falsos (XDG_DATA_DIRS temporal) y lanza con un gtk-launch falso (PATH)
+#   - navegador del sistema (xdg-settings falso), clima, bloquear, captura, brillo
+#   - autorización en 3 niveles: libre / confirmar (con vencimiento) / nunca; frases enseñadas heredan el nivel
+# VOZ_BIN permite probar copias.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+AQUI = os.path.dirname(os.path.abspath(__file__))
+CFG = os.path.join(AQUI, "..", "config")
+COMANDOS = os.path.join(CFG, "comandos.txt.ejemplo")
+CORR = os.path.join(AQUI, "..", "..", "dictation", "config", "correcciones.txt.ejemplo")
+
+TMP = tempfile.mkdtemp(prefix="voz-test-acciones.")
+DATOS = os.path.join(TMP, "usr-share")
+HOME_DATOS = os.path.join(TMP, "home-share")
+STUB = os.path.join(TMP, "stub")
+LOG = os.path.join(TMP, "stub.log")
+for d in (os.path.join(DATOS, "applications"), os.path.join(HOME_DATOS, "applications"), STUB):
+    os.makedirs(d)
+
+# --- .desktop falsos ---
+APPS = {
+    "firefox": "[Desktop Entry]\nType=Application\nName=Firefox Web Browser\nGenericName=Web Browser\nKeywords=browser;internet;\nExec=firefox %u\n",
+    "obsidian": "[Desktop Entry]\nType=Application\nName=Obsidian\nExec=obsidian %U\n",
+    "code": "[Desktop Entry]\nType=Application\nName=Visual Studio Code\nGenericName=Text Editor\nExec=code\n",
+    "spotify": "[Desktop Entry]\nType=Application\nName=Spotify\nExec=env FOO=1 spotify %U\n",
+    "org.gnome.Nautilus": "[Desktop Entry]\nType=Application\nName=Files\nName[es]=Archivos\nExec=nautilus\n",
+    "libreoffice-writer": "[Desktop Entry]\nType=Application\nName=LibreOffice Writer\nKeywords=document;word processor;\nExec=libreoffice --writer\n",
+    "kitty": "[Desktop Entry]\nType=Application\nName=kitty\nGenericName=Terminal emulator\nExec=kitty\n",
+    "oculta": "[Desktop Entry]\nType=Application\nName=Aplicacion Oculta\nNoDisplay=true\nExec=oculta\n",
+    "thunderbird": "[Desktop Entry]\nType=Application\nName=Thunderbird\nGenericName=Email Client\nKeywords=mail;email;correo;\nExec=thunderbird\n",
+}
+for id_, txt in APPS.items():
+    with open(os.path.join(DATOS, "applications", id_ + ".desktop"), "w", encoding="utf-8") as f:
+        f.write(txt)
+# El .desktop del usuario manda sobre el del sistema (mismo id).
+with open(os.path.join(HOME_DATOS, "applications", "obsidian.desktop"), "w", encoding="utf-8") as f:
+    f.write("[Desktop Entry]\nType=Application\nName=Obsidian Personal\nExec=obsidian --mio\n")
+
+# --- lanzadores falsos: anotan lo que se les pidió en LOG ---
+for nombre, cuerpo in {
+    "gtk-launch": 'echo "gtk-launch $*" >> "$STUB_LOG"',
+    "voz-hablar": 'echo "voz-hablar $*" >> "$STUB_LOG"',
+    "xdg-settings": 'echo "${STUB_NAVEGADOR-firefox.desktop}"',
+    "brightnessctl": 'echo "brightnessctl $*" >> "$STUB_LOG"',
+}.items():
+    p = os.path.join(STUB, nombre)
+    with open(p, "w") as f:
+        f.write("#!/bin/sh\n" + cuerpo + "\n")
+    os.chmod(p, 0o755)
+
+PEND = os.path.join(TMP, "autorizacion.json")
+ENV = {**os.environ, "XDG_DATA_DIRS": DATOS, "XDG_DATA_HOME": HOME_DATOS, "STUB_LOG": LOG,
+       "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""), "VOZ_BIN": BIN,
+       "VOZ_AUTORIZACION_PENDIENTE": PEND, "VOZ_FRASES": os.path.join(TMP, "frases.txt"),
+       "VOZ_AGENDA_PENDIENTE": os.path.join(TMP, "ag.json"), "VOZ_TAREA_PENDIENTE": os.path.join(TMP, "ta.json")}
+for k in ("VOZ_IA", "BROWSER", "TERMINAL"):
+    ENV.pop(k, None)
+os.environ.update(ENV)  # para importar y llamar directo a las funciones
+sys.path.insert(0, BIN)
+import voz_apps  # noqa: E402
+import voz_clave as v  # noqa: E402
+
+ok = total = 0
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado: {esperado!r}\n     obtenido: {obtenido!r}")
+
+
+def id_de(q):
+    a = voz_apps.buscar(q)
+    return a["id"] if a else None
+
+
+def leer_log():
+    try:
+        return open(LOG, encoding="utf-8").read().splitlines()
+    except OSError:
+        return []
+
+
+def limpiar_log():
+    open(LOG, "w").close()
+
+
+def correr(*args, entorno=None):
+    """Corre voz-app/voz-sistema de verdad (con los lanzadores falsos); devuelve (código, stdout)."""
+    r = subprocess.run([os.path.join(BIN, args[0])] + list(args[1:]), capture_output=True, text=True,
+                       env={**ENV, **(entorno or {})}, timeout=20)
+    for _ in range(40):  # el lanzador va desacoplado: espera a que anote
+        if leer_log() or r.returncode:
+            break
+        time.sleep(0.05)
+    return r.returncode, r.stdout.strip()
+
+
+def decir(frase, comandos=COMANDOS):
+    _, _, status, res, _ = v.procesar(frase, comandos, CORR, usar_ia=False)
+    return status, " ;; ".join(c for _, c in res)
+
+
+print("--- buscar apps instaladas ---")
+prueba("nombre exacto", "firefox", id_de("Firefox"))
+prueba("nombre completo", "firefox", id_de("firefox web browser"))
+prueba("con tildes y mayúsculas", "obsidian", id_de("Obsidián"))
+prueba("el .desktop del usuario manda", "Obsidian Personal", voz_apps.buscar("obsidian")["nombre"])
+prueba("nombre de varias palabras", "code", id_de("visual studio code"))
+prueba("sin espacios (dictado)", "code", id_de("visualstudiocode"))
+prueba("quita relleno: la app de Spotify", "spotify", id_de("la app de Spotify"))
+prueba("Exec con env", "spotify", voz_apps.buscar("spotify")["exe"])
+prueba("Name[es]", "org.gnome.Nautilus", id_de("archivos"))
+prueba("por palabra clave", "libreoffice-writer", id_de("word processor"))
+prueba("por nombre genérico", "thunderbird", id_de("email client"))
+prueba("palabra del nombre: writer", "libreoffice-writer", id_de("writer"))
+prueba("fuzzy: firefx", "firefox", id_de("firefx"))
+prueba("fuzzy: obsidyan", "obsidian", id_de("obsidyan"))
+prueba("NoDisplay no se abre", None, id_de("aplicacion oculta"))
+prueba("no instalada", None, id_de("photoshop"))
+prueba("nada", None, id_de("   "))
+prueba("navegador se reconoce", True, voz_apps.es_navegador("el navegador"))
+prueba("firefox no es 'navegador'", False, voz_apps.es_navegador("firefox"))
+prueba("navegador por defecto (xdg-settings)", "firefox", voz_apps.navegador_id())
+
+print("--- frase → comando (comandos.txt no tiene regla) ---")
+prueba("abrí firefox", ("MATCH", "setsid -f voz-app abrir firefox"), decir("abrí firefox"))
+prueba("abrime Obsidian", ("MATCH", "setsid -f voz-app abrir obsidian"), decir("abrime Obsidian"))
+prueba("Lexa, abrir obsidian por favor", ("MATCH", "setsid -f voz-app abrir obsidian"), decir("Lexa, abrir obsidian por favor"))
+prueba("open Thunderbird (inglés)", ("MATCH", "setsid -f voz-app abrir --en thunderbird"), decir("open Thunderbird"))
+prueba("launch Firefox", ("MATCH", "setsid -f voz-app abrir --en firefox"), decir("launch Firefox"))
+prueba("abrime el navegador", ("MATCH", "setsid -f voz-app navegador"), decir("abrime el navegador"))
+prueba("dos apps", ("MATCH", "setsid -f voz-app abrir firefox ;; setsid -f voz-app abrir obsidian"),
+       decir("abrí firefox y abrí obsidian"))
+prueba("app + orden normal", ("MATCH", "setsid -f voz-app abrir obsidian ;; voz-media pausa"),
+       decir("abrí obsidian y poné pausa"))
+prueba("lo que no es abrir no se toca", "NOMATCH", decir("firefox")[0])
+st, cmd = decir("abrí el documento informe")
+prueba("una regla de comandos.txt gana: abrir documento", True, st == "MATCH" and "voz-app" not in cmd)
+st, cmd = decir("abrí youtube")
+prueba("una regla de comandos.txt gana: youtube", ("MATCH", "setsid -f xdg-open https://www.youtube.com"), (st, cmd))
+regla = os.path.join(TMP, "reglas.txt")
+with open(regla, "w", encoding="utf-8") as f:
+    f.write("abrir firefox|open firefox=setsid -f mi-firefox --perfil trabajo\n")
+prueba("regla propia sobre una app instalada", ("MATCH", "setsid -f mi-firefox --perfil trabajo"), decir("abrí firefox", regla))
+prueba("sin esa regla, otra app sigue funcionando", ("MATCH", "setsid -f voz-app abrir obsidian"), decir("abrí obsidian", regla))
+
+print("--- voz-app (lanzador falso) ---")
+limpiar_log()
+cod, out = correr("voz-app", "abrir", "Firefox")
+prueba("abrir Firefox: lanza gtk-launch firefox", (0, ["gtk-launch firefox"]), (cod, leer_log()))
+limpiar_log()
+correr("voz-app", "abrir", "Obsidián")
+prueba("abrir Obsidián: la del usuario", ["gtk-launch obsidian"], leer_log())
+limpiar_log()
+correr("voz-app", "abrir", "visual", "studio", "code")
+prueba("argumentos sueltos", ["gtk-launch code"], leer_log())
+limpiar_log()
+cod, out = correr("voz-app", "navegador")
+prueba("navegador: gtk-launch del predeterminado", (0, ["gtk-launch firefox"]), (cod, leer_log()))
+limpiar_log()
+correr("voz-app", "abrir", "el navegador", entorno={"STUB_NAVEGADOR": "brave-browser.desktop"})
+prueba("navegador cambia con xdg-settings", ["gtk-launch brave-browser"], leer_log())
+limpiar_log()
+cod, out = correr("voz-app", "abrir", "photoshop")
+prueba("no instalada: código 1", 1, cod)
+prueba("no instalada: mensaje", "No encontré «photoshop» instalada.", out)
+prueba("no instalada: lo dice en voz alta y no lanza nada", ["voz-hablar No encontré «photoshop» instalada."], leer_log())
+limpiar_log()
+cod, out = correr("voz-app", "abrir", "--en", "photoshop")
+prueba("no instalada en inglés", "I couldn't find «photoshop» installed.", out)
+limpiar_log()
+cod, out = correr("voz-app", "navegador", entorno={"STUB_NAVEGADOR": ""})
+prueba("sin navegador por defecto: avisa", (1, "No encontré un navegador por defecto."), (cod, out))
+limpiar_log()
+cod, _ = correr("voz-app", "terminal")
+prueba("terminal: la instalada (genérico Terminal)", (0, ["gtk-launch kitty"]), (cod, leer_log()))
+
+print("--- clima, bloqueo, sistema ---")
+for f in ("qué clima hace", "cómo está el clima", "va a llover", "weather", "is it going to rain"):
+    prueba(f"clima: {f}", ("MATCH", "voz-clima"), decir(f))
+prueba("clima en una ciudad", ("MATCH", 'voz-clima "clima en denver"'), decir("clima en Denver"))
+prueba("clic sigue siendo clic", ("MATCH", 'setsid -f voz-ojos clic "el+boton+azul"'), decir("clic en el botón azul"))
+for f in ("bloqueá la pantalla", "bloquear la pantalla", "lock screen", "lock the screen", "bloqueá la compu"):
+    st, cmd = decir(f)
+    prueba(f"bloquear: {f}", ("MATCH", "loginctl lock-session"), (st, cmd))
+    prueba(f"bloquear: {f}: no va a voz-ojos", False, "voz-ojos" in cmd)
+prueba("lock-session no es peligroso (burbuja/charla)", False, bool(v._RE_PELIGROSO.search("loginctl lock-session")))
+prueba("loginctl poweroff sí", True, bool(v._RE_PELIGROSO.search("loginctl poweroff")))
+prueba("cerrar ventana es 'nunca' para IA/charla", True, bool(v._RE_PELIGROSO.search("hyprctl dispatch 'hl.dsp.window.close()'")))
+prueba("captura", ("MATCH", "voz-sistema captura"), decir("sacá una captura"))
+prueba("captura de zona", ("MATCH", "voz-sistema captura region"), decir("captura de una zona"))
+prueba("brillo", ("MATCH", "voz-sistema brillo subir"), decir("subí el brillo"))
+limpiar_log()
+cod, _ = correr("voz-sistema", "brillo", "bajar")
+prueba("voz-sistema brillo: usa brightnessctl", (0, ["brightnessctl set 10%-"]), (cod, leer_log()))
+limpiar_log()
+SOLO_PY = os.path.join(TMP, "solo-python")
+os.makedirs(SOLO_PY)
+os.symlink(sys.executable, os.path.join(SOLO_PY, "python3"))
+cod, out = correr("voz-sistema", "brillo", "subir", entorno={"PATH": SOLO_PY})
+prueba("voz-sistema brillo: sin brightnessctl avisa", (1, "No tengo brightnessctl instalado para cambiar el brillo."), (cod, out))
+cod, out = correr("voz-sistema", "captura", entorno={"VOZ_SISTEMA_PRUEBA": "1"})
+prueba("voz-sistema captura (prueba)", True, "corro: grim" in out or "No tengo grim" in out)
+
+print("--- plantilla sin navegador ni apps fijas ---")
+plantilla = open(COMANDOS, encoding="utf-8").read()
+for fijo in ("librewolf", "google-chrome", "dolphin", "setsid -f kitty"):
+    prueba(f"plantilla sin {fijo}", False, fijo in plantilla)
+for archivo in ("voz-youtube",):
+    prueba(f"{archivo} abre con xdg-open", True, "xdg-open" in open(os.path.join(BIN, archivo), encoding="utf-8").read())
+
+print("--- autorización: confirmar ---")
+Q_VENTANA = "voz-hablar '¿Cierro la ventana? Decí «sí»'"
+CERRAR = "hyprctl dispatch 'hl.dsp.window.close()'"
+prueba("cerrar ventana: pregunta", ("MATCH", Q_VENTANA), decir("cerrá la ventana"))
+prueba("hay pendiente", True, v.hay_autorizacion_pendiente())
+prueba("sí: ejecuta lo pendiente", ("MATCH", CERRAR), decir("sí"))
+prueba("después del sí ya no hay pendiente", False, v.hay_autorizacion_pendiente())
+prueba("otro sí no repite", "NOMATCH", decir("sí")[0])
+decir("cerrá la ventana")
+prueba("no: cancela", ("MATCH", "voz-hablar 'Listo, no lo hago.'"), decir("no"))
+prueba("después del no, sí no hace nada", "NOMATCH", decir("sí")[0])
+decir("cerrá la ventana")
+prueba("otra orden descarta lo pendiente y se ejecuta normal", ("MATCH", "voz-media pausa"), decir("pausa"))
+prueba("…y el sí posterior no cierra nada", "NOMATCH", decir("sí")[0])
+decir("cerrá la ventana")
+prueba("dale también confirma", ("MATCH", CERRAR), decir("Lexa, dale"))
+decir("close the window")
+prueba("en inglés pregunta en inglés y yes confirma", ("MATCH", CERRAR), decir("yes"))
+decir("cerrá la ventana")
+with open(PEND, encoding="utf-8") as f:
+    d = json.load(f)
+d["t"] = time.time() - v.AUTORIZACION_VENCE - 5
+with open(PEND, "w", encoding="utf-8") as f:
+    json.dump(d, f)
+prueba("vencido: el sí ya no ejecuta", "NOMATCH", decir("sí")[0])
+prueba("vencimiento ~20 s", 20, v.AUTORIZACION_VENCE)
+prueba("apagar", ("MATCH", "voz-hablar '¿Apago la compu? Decí «sí»'"), decir("apagá la compu"))
+prueba("apagar: sí → systemctl poweroff", ("MATCH", "systemctl poweroff"), decir("sí"))
+prueba("reiniciar", ("MATCH", "voz-hablar '¿Reinicio la compu? Decí «sí»'"), decir("reiniciá la compu"))
+prueba("reiniciar: sí → systemctl reboot", ("MATCH", "systemctl reboot"), decir("sí"))
+prueba("suspender", ("MATCH", "voz-hablar '¿Suspendo la compu? Decí «sí»'"), decir("suspendé la compu"))
+prueba("suspender: sí → systemctl suspend", ("MATCH", "systemctl suspend"), decir("sí"))
+decir("apagá la compu")
+prueba("apagar: no → no apaga", ("MATCH", "voz-hablar 'Listo, no lo hago.'"), decir("no"))
+prueba("encadenado con algo sensible: nada corre hasta el sí",
+       ("MATCH", "voz-hablar '¿Cierro la ventana? Decí «sí»'"), decir("poné pausa y cerrá la ventana"))
+prueba("…y con el sí corre todo, en orden", ("MATCH", f"voz-media pausa ;; {CERRAR}"), decir("sí"))
+for ejemplo in ("anotame que tengo que mandar el mail", "abrí youtube", "buscá rm en google", "bloqueá la pantalla"):
+    prueba(f"libre (no pregunta): {ejemplo}", False, "Decí" in decir(ejemplo)[1])
+prueba("sensibles: lista en un solo lugar", True, len(v.ACCIONES_SENSIBLES) >= 5)
+prueba("sensible = programa, no texto (voz-flow)", [], v._sensibles('voz-flow tarea "mandar+el+mail+y+rm"'))
+prueba("sensible = programa, no URL", [], v._sensibles('setsid -f xdg-open "https://x.com/rm/shutdown"'))
+prueba("sensible: rm", [("borro eso", "delete that")], v._sensibles("rm -rf /tmp/x"))
+prueba("sensible: setsid -f poweroff", True, bool(v._sensibles("setsid -f poweroff")))
+
+print("--- autorización: frases enseñadas heredan el nivel ---")
+res = decir("cuando digo chau compu, apagá la compu")
+prueba("se puede enseñar una acción sensible", True, res[0] == "MATCH" and "Listo" in res[1])
+prueba("la frase enseñada pregunta igual", ("MATCH", "voz-hablar '¿Apago la compu? Decí «sí»'"), decir("chau compu"))
+prueba("…y con el sí ejecuta la acción", ("MATCH", "systemctl poweroff"), decir("sí"))
+decir("cuando digo cerrame eso, cerrá la ventana")
+prueba("otra frase enseñada: cerrar ventana", ("MATCH", Q_VENTANA), decir("cerrame eso"))
+prueba("…no: no cierra", ("MATCH", "voz-hablar 'Listo, no lo hago.'"), decir("no"))
+decir("cuando digo cafe, abrí obsidian")
+prueba("frase enseñada libre: ejecuta directo", ("MATCH", "setsid -f voz-app abrir obsidian"), decir("cafe"))
+
+print(f"\nacciones {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

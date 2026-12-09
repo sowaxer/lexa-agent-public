@@ -1,0 +1,54 @@
+{
+ "reglas": [
+  {
+   "nombre": "buscar: dentro del panel, abajo (629,158) es vidrio",
+   "xy": [
+    629,
+    158
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "buscar: bajo el panel (386,368) no es vidrio",
+   "xy": [
+    386,
+    368
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "buscar: campo de búsqueda con texto claro (Spotlight, sin título)",
+   "caja": [
+    641,
+    70,
+    1278,
+    152
+   ],
+   "brillo_min": 140,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "buscar: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    46,
+    220
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  }
+ ]
+}

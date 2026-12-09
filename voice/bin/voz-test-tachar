@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Pruebas de voz_tachar: tacha claves reales y deja intacto el texto normal."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from voz_tachar import tachar
+
+MARCA = "[clave tachada]"
+CLAVES = [
+    "sk-ant-api03-" + "a1B2" * 8,
+    "sk-or-v1-" + "c3D4" * 8,
+    "gsk_" + "e5F6" * 8,
+    "xai-" + "g7H8" * 8,
+    "AIza" + "i9J0" * 9,
+    "GOCSPX-" + "k1L2" * 6,
+    "ya29." + "m3N4" * 8,
+    "ghp_" + "o5P6" * 9,
+    "github_pat_" + "q7R8" * 8,
+    "AKIA" + "ABCD2345EFGH6789",
+    "xoxb-" + "1234-5678-abcdEFGH",
+    "Bearer " + "s9T0" * 8,
+    "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+    "password=" + "miclave123",
+    "contraseña: " + "miclave123",
+]
+NORMALES = [
+    "abrí YouTube y poné música",
+    "la clave: paciencia",
+    "skill de diseño, sk-corto y AKIA nada más",
+    "Bearer de malas noticias",
+    "mandale un mail a juan@ejemplo.com mañana a las 10:30",
+    "el risk-management-framework-del-equipo está listo",
+    "",
+]
+
+fallas = 0
+for clave in CLAVES:
+    salida = tachar(f"mi clave es {clave} y listo")
+    if clave in salida or salida != f"mi clave es {MARCA} y listo":
+        fallas += 1
+        print("FALLA, no tachó:", clave[:8], "->", salida[:60])
+for texto in NORMALES:
+    if tachar(texto) != texto:
+        fallas += 1
+        print("FALLA, tachó texto normal:", texto, "->", tachar(texto))
+if tachar(None) is not None:
+    fallas += 1
+    print("FALLA, None cambió")
+
+total = len(CLAVES) + len(NORMALES) + 1
+print(f"{total - fallas}/{total} ok")
+sys.exit(1 if fallas else 0)

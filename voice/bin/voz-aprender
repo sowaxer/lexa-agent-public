@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+# Diccionario que aprende: propone líneas para correcciones.txt a partir de los errores reales. Local, sin IA.
+# De dónde saca los errores:
+#   - ~/.cache/voz/aprender.log: frases que el match local no entendió y resolvió IA (frase entera → comando fijo).
+#   - ~/.config/voz/log.txt:
+#       1) "repetiste la orden": un NOMATCH y, hasta 30 s después, un OK parecido que cambia de 1 a 3 palabras.
+#       2) "repetiste la búsqueda": dos búsquedas seguidas en el mismo sitio (hasta 30 s) con otro nombre.
+#       3) "segundo intento": Parakeet falló y lo que oyó Whisper sí matcheó.
+# Frenos: 2 veces o más, nunca una palabra común suelta, nada que ya esté en correcciones.txt o rechazadas.txt,
+# se ignoran los "Error:" y el texto no latino, y no se muestra lo que rompe un test de pruebas.txt (las mismas
+# pruebas que voz-test, corridas sobre una copia de correcciones.txt). Lo de trabajo se descarta en silencio.
+# Uso: voz-aprender                              muestra las propuestas (no escribe nada)
+#      voz-aprender aplicar                      una por una: [s]í / [n]o / [e]ditar / [x] nunca más
+#      voz-aprender "lo que oyó" "lo que quise"  suma una corrección a mano (pregunta antes)
+# Las "x" van a ~/.config/voz/rechazadas.txt. Antes de escribir correcciones.txt: backup .bakN sin pisar.
+# VOZ_APRENDER_LOG / VOZ_LOG / VOZ_CORRECCIONES / VOZ_DICCIONARIO / VOZ_COMANDOS / VOZ_RECHAZADAS / VOZ_CONTACTOS / VOZ_PRUEBAS
+# permiten probar con copias. Escribe en diccionario.txt si existe o si VOZ_DICCIONARIO está puesto;
+# si no, en correcciones.txt (tests viejos). Lee los dos.
+import difflib
+import fnmatch
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import unicodedata
+from collections import Counter
+
+# voz_lock vive en dictation/bin (instalado en ~/.local/bin); en el repo se busca al lado. Sin él, sin lock (como antes).
+for _d in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "dictation", "bin"),
+           os.path.expanduser("~/.local/bin")):
+    if os.path.isfile(os.path.join(_d, "voz_lock.py")):
+        sys.path.append(_d)
+        break
+try:
+    import voz_lock
+except ImportError:
+    voz_lock = None
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_clave as v
+from voz_clave import APRENDER_LOG, cargar_comandos, normalizar
+
+CFG = os.path.expanduser("~/.config/voz")
+
+
+def _ruta(variable, nombre):
+    return os.environ.get(variable) or os.path.join(CFG, nombre)
+
+
+LOG_PARES = os.environ.get("VOZ_APRENDER_LOG") or APRENDER_LOG
+LOG = _ruta("VOZ_LOG", "log.txt")
+CORRECCIONES = _ruta("VOZ_CORRECCIONES", "correcciones.txt")
+DICCIONARIO = os.environ.get("VOZ_DICCIONARIO") or os.path.join(CFG, "diccionario.txt")
+COMANDOS = _ruta("VOZ_COMANDOS", "comandos.txt")
+RECHAZADAS = _ruta("VOZ_RECHAZADAS", "rechazadas.txt")
+CONTACTOS = _ruta("VOZ_CONTACTOS", "contactos.txt")
+PRUEBAS = _ruta("VOZ_PRUEBAS", "pruebas.txt")
+DICC_SISTEMA = "/usr/share/dict/cracklib-small"
+MIN_VECES = 2
+VENTANA = 30  # segundos entre el error y la repetición
+MAX_PALABRAS = 3  # palabras que puede cambiar una corrección
+MIN_PARECIDO = 0.5
+
+# Palabras y nombres reales comunes: sueltos nunca se corrigen, y una propuesta hecha solo con ellos sale DUDOSA.
+_COMUNES = set("""
+playa pelea casa hola bueno buena chau ahora video musica cancion tema volumen pausa anterior siguiente estero
+estereo extra comision charla clase modo hora dia noche mano puerto mundo tiempo vida bien mal todo nada algo este
+esta esto eso esa ese aca ahi aqui hoy ayer manana si no mas menos muy pero como cuando donde quien porque hacer
+decir ver ir dar tener poder saber querer ser estar hay voy vas va vamos van soy eres es somos son fue era tengo
+tiene puedo puede hago hace digo dice sale salir entra bajo alto medio mitad maximo arriba abajo atras adelante
+primero ultimo nuevo viejo grande chico otro otra mismo cosa gente vez veces lado parte lugar forma agua fuego
+tierra aire sol luna mar rio calle ciudad pais puerta mesa silla libro papel carta numero nombre palabra frase
+pregunta respuesta trabajo juego fiesta comida cafe pan vino amigo amiga hermano hermana padre madre hijo hija
+perro gato rojo verde azul negro blanco claro oscuro rapido lento facil dificil mejor peor
+claudio claudia andres juan jose maria ana luis carlos pedro pablo diego lucas mateo sofia laura marta jorge
+miguel daniel daniela david andres javier sergio fernando ricardo roberto alberto eduardo gabriel nicolas tomas
+santiago facundo gonzalo ignacio agustin franco bruno emilia valentina camila lucia julia paula carla elena rosa
+jenny audrey alex alexis elsa
+""".split())
+_RE_TRABAJO = re.compile(r'@|arroba|trabajo|profile-directory="Default"', re.I)
+
+
+def lineas(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().split("\n")
+    except FileNotFoundError:
+        return []
+
+
+def contenido(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def archivos_lectura():
+    """Diccionario (si aplica) y correcciones viejas. Con VOZ_CORRECCIONES y sin VOZ_DICCIONARIO, solo el viejo."""
+    out = []
+    if os.environ.get("VOZ_DICCIONARIO"):
+        out.append(DICCIONARIO)
+    elif not os.environ.get("VOZ_CORRECCIONES") and os.path.exists(DICCIONARIO):
+        out.append(DICCIONARIO)
+    out.append(CORRECCIONES)
+    vistos, uniq = set(), []
+    for p in out:
+        if p not in vistos:
+            vistos.add(p)
+            uniq.append(p)
+    return uniq
+
+
+def archivo_escritura():
+    """A dónde se suman las correcciones nuevas."""
+    if os.environ.get("VOZ_DICCIONARIO"):
+        return DICCIONARIO
+    if os.environ.get("VOZ_CORRECCIONES"):
+        return CORRECCIONES
+    if os.path.exists(DICCIONARIO):
+        return DICCIONARIO
+    return CORRECCIONES
+
+
+def ya_corregidas():
+    """Frases que ya están a la izquierda de diccionario.txt o correcciones.txt."""
+    malas = set()
+    for path in archivos_lectura():
+        for line in lineas(path):
+            if "=" in line and not line.lstrip().startswith("#"):
+                malas.update(normalizar(m) for m in line.split("=", 1)[0].split("|"))
+    return malas
+
+
+def rechazadas():
+    """Pares (lo que oyó, lo que quiso decir) marcados con "x": no se vuelven a preguntar."""
+    pares = set()
+    for line in lineas(RECHAZADAS):
+        if "=" in line and not line.startswith("#"):
+            mala, buena = line.split("=", 1)
+            pares.add((normalizar(mala), normalizar(buena)))
+    return pares
+
+
+_contactos = None
+
+
+def nombres_contactos():
+    """Nombres de contactos.txt (enteros y palabra por palabra)."""
+    global _contactos
+    if _contactos is None:
+        _contactos = set()
+        for line in lineas(CONTACTOS):
+            line = line.strip()
+            if not line or line.startswith("#") or "|" not in line:
+                continue
+            for nombre in line.split("|", 1)[0].split(","):
+                nombre = normalizar(nombre)
+                if nombre:
+                    _contactos.add(nombre)
+                    _contactos.update(w for w in nombre.split() if len(w) >= 3 and w not in v._STOP)
+    return _contactos
+
+
+def _filtros_trabajo():
+    """Términos extra de LEXA_WORK_FILTER (coma-separados en .env). Vacío = solo reglas genéricas."""
+    bruto = (os.environ.get("LEXA_WORK_FILTER") or "").strip()
+    out = []
+    for parte in bruto.split(","):
+        p = re.sub(r"[\W_]+", "", parte.lower())
+        if p:
+            out.append(p)
+    return out
+
+
+def es_trabajo(*textos):
+    """Mails, "trabajo", términos de LEXA_WORK_FILTER, perfil Default de Chrome o un nombre de contactos.txt."""
+    extras = _filtros_trabajo()
+    for t in textos:
+        if _RE_TRABAJO.search(t):
+            return True
+        limpio_key = re.sub(r"[\W_]+", "", t.lower())
+        if any(x in limpio_key for x in extras):
+            return True
+        limpio = normalizar(t)
+        for nombre in nombres_contactos():
+            if re.search(r"(?<!\w)" + re.escape(nombre) + r"(?!\w)", limpio):
+                return True
+    return False
+
+
+def no_latino(texto):
+    return any(ch.isalpha() and "LATIN" not in unicodedata.name(ch, "") for ch in texto)
+
+
+def usable(crudo):
+    return bool(crudo.strip()) and not v.es_error_dictado(crudo) and not no_latino(crudo)
+
+
+_vocabulario = None
+
+
+def vocabulario():
+    """(palabras de comandos.txt y de los destinos de correcciones.txt, palabras reales comunes)."""
+    global _vocabulario
+    if _vocabulario is None:
+        fijos, param = cargar_comandos(COMANDOS)
+        propias = {w for frase in fijos for w in frase.split()}
+        propias.update(w for _, plantilla, _ in param for w in plantilla.split())
+        for path in archivos_lectura():
+            for line in lineas(path):
+                if "=" in line and not line.lstrip().startswith("#"):
+                    propias.update(normalizar(line.split("=", 1)[1]).split())
+        reales = set(_COMUNES) | set(v._STOP)
+        for w in lineas(DICC_SISTEMA):
+            if len(w) >= 3 and w.isalpha():
+                reales.add(w.lower())
+        _vocabulario = (propias, reales)
+    return _vocabulario
+
+
+def comun(palabra):
+    propias, reales = vocabulario()
+    return len(palabra) <= 2 or palabra in propias or palabra in reales
+
+
+def dudosa(mala, buena):
+    """Motivo por el que conviene mirarla dos veces, o ""."""
+    propias, reales = vocabulario()
+    if all(w in reales or len(w) <= 2 for w in mala.split()):
+        return f"\"{mala}\" también es algo que se dice de verdad"
+    if " " not in buena and buena in reales and buena not in propias:
+        return f"\"{buena}\" es una palabra común, no un nombre de Lexa"
+    return ""
+
+
+def interp(crudo, correcciones=None):
+    """(texto normalizado, texto limpio y corregido, comandos del match local o None). Nunca llama a la IA."""
+    antes, _, status, resueltos, texto = v.procesar(crudo, COMANDOS, correcciones or CORRECCIONES, usar_ia=False)
+    ok = status == "MATCH" and resueltos and v.cobertura(texto, resueltos) > 0.5
+    return antes, texto, tuple(c for _, c in resueltos) if ok else None
+
+
+def parecido(a, b):
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def diferencia(a, b, exigir_parecido):
+    """El único tramo (1 a 3 palabras) que cambia entre dos frases: (lo que oyó, lo que quiso decir) o None.
+    Una palabra común suelta se lleva la palabra de al lado, igual en las dos frases ("dale playa" → "dale play")."""
+    A, B = a.split(), b.split()
+    if not A or not B or A == B:
+        return None
+    cambios = [o for o in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes() if o[0] != "equal"]
+    if len(cambios) != 1 or cambios[0][0] != "replace":
+        return None
+    _, i1, i2, j1, j2 = cambios[0]
+    if i2 - i1 > MAX_PALABRAS or j2 - j1 > MAX_PALABRAS:
+        return None
+    iguales = len(A) - (i2 - i1)
+    if exigir_parecido and not iguales and parecido(a, b) < MIN_PARECIDO:
+        return None
+    if i2 - i1 == 1 and comun(A[i1]):
+        if i1 > 0:
+            i1, j1 = i1 - 1, j1 - 1
+        elif i2 < len(A):
+            i2, j2 = i2 + 1, j2 + 1
+    return " ".join(A[i1:i2]), " ".join(B[j1:j2])
+
+
+def leer_log():
+    """[(segundos, fecha, texto dictado, tipo, dato)] de log.txt. tipo: OK, OK-IA, OK-APR, NOMATCH, WHISPER-ES…"""
+    entradas = []
+    for line in lineas(LOG):
+        campos = line.split(" | ")
+        if len(campos) < 3:
+            continue
+        try:
+            t = time.mktime(time.strptime(campos[0], "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        m = re.match(r"(OK(?:-IA|-APR)?|NOMATCH|WHISPER-ES|NOLATINO|NOESCUCHE)(?: \([\w-]+\))?(?::\s*(.*))?$",
+                     campos[-1])
+        if m:
+            entradas.append((t, campos[0][:16], " | ".join(campos[1:-1]), m.group(1), (m.group(2) or "").strip()))
+    return entradas
+
+
+def busqueda(dato, fijos, param):
+    """(comando, lo buscado) si lo que se ejecutó fue una sola orden con {q}; si no, None."""
+    if not dato or " · " in dato:
+        return None
+    frase = normalizar(dato)
+    if frase in fijos:
+        return None
+    for patron, _, comando in param:
+        m = patron.match(frase)
+        if m:
+            return (comando, m.group("q").strip()) if "q" in m.groupdict() else None
+    return None
+
+
+def eventos_log():
+    """[(lo que oyó, lo que quiso decir, origen, fecha, frase dictada, frase repetida)] sacados de log.txt."""
+    E = leer_log()
+    fijos, param = cargar_comandos(COMANDOS)
+    eventos = []
+
+    def siguiente_ok(i):
+        for k in range(i + 1, len(E)):
+            if E[k][0] - E[i][0] > VENTANA:
+                return None
+            if E[k][3].startswith("OK") and E[k][0] >= E[i][0]:
+                return E[k]
+        return None
+
+    for i, (t, fecha, crudo, tipo, dato) in enumerate(E):
+        par = origen = repetida = None
+        if not usable(crudo):
+            continue
+        if tipo == "NOMATCH":
+            b = siguiente_ok(i)
+            if b and usable(b[2]):
+                texto_b, comandos_b = interp(b[2])[1:]
+                if comandos_b:
+                    par = diferencia(interp(crudo)[1], texto_b, True)
+                    origen, repetida = "repetiste la orden", b[2]
+        elif tipo.startswith("OK"):
+            s, b = busqueda(dato, fijos, param), siguiente_ok(i)
+            sb = busqueda(b[4], fijos, param) if s and b and usable(b[2]) else None
+            if sb and s[0] == sb[0] and s[1] != sb[1] and parecido(s[1], sb[1]) >= MIN_PARECIDO:
+                par = diferencia(s[1], sb[1], False)
+                if not par and max(len(s[1].split()), len(sb[1].split())) <= MAX_PALABRAS + 1:
+                    par = (s[1], sb[1])
+                origen, repetida = "repetiste la búsqueda", b[2]
+        elif tipo == "WHISPER-ES" and dato and usable(dato):
+            llego = any(e[2] == dato and e[3].startswith("OK") for e in E[i + 1:i + 3])
+            texto_b, comandos_b = interp(dato)[1:]
+            if llego and comandos_b:
+                par = diferencia(interp(crudo)[1], texto_b, False)
+                origen, repetida = "segundo intento con Whisper", dato
+        if not par or not par[0] or not par[1] or par[0] == par[1]:
+            continue
+        if not re.search(r"(?<!\w)" + re.escape(par[0]) + r"(?!\w)", interp(crudo)[0]):
+            continue  # lo que cambió no está tal cual en lo dictado: la corrección no agarraría
+        eventos.append((par[0], par[1], origen, fecha, crudo, repetida))
+    return eventos
+
+
+def sumar(texto, mala, buena, extra=""):
+    """Texto de destino con la corrección nueva: en la línea que ya tiene ese destino, o en una línea nueva.
+    extra = contenido de los otros archivos (para copiar la línea al diccionario si el destino está en el viejo)."""
+    for blob, in_place in ((texto, True), (extra, False)):
+        partes = blob.split("\n")
+        for i, line in enumerate(partes):
+            if "=" in line and not line.lstrip().startswith("#"):
+                izquierda, derecha = line.split("=", 1)
+                if normalizar(derecha) == buena:
+                    nueva = f"{izquierda}|{mala}={derecha}"
+                    if in_place:
+                        partes[i] = nueva
+                        return "\n".join(partes)
+                    if texto and not texto.endswith("\n"):
+                        texto += "\n"
+                    return texto + nueva + "\n"
+    if texto and not texto.endswith("\n"):
+        texto += "\n"
+    return texto + f"{mala}={buena}\n"
+
+
+def contenido_otros():
+    dest = archivo_escritura()
+    return "\n".join(contenido(p) for p in archivos_lectura() if p != dest)
+
+
+def con_copia(texto, funcion):
+    """Corre funcion(ruta) con una copia temporal de correcciones.txt que tiene ese texto."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copia = os.path.join(tmp, "correcciones.txt")
+        with open(copia, "w", encoding="utf-8") as f:
+            f.write(texto)
+        return funcion(copia)
+
+
+def pruebas_ok(correcciones):
+    """Frases de pruebas.txt que pasan con ese correcciones.txt (lo mismo que mira voz-test, sin las "ia:")."""
+    pasan = set()
+    for line in lineas(PRUEBAS):
+        line = line.strip()
+        if not line or line.startswith("#") or "=>" not in line:
+            continue
+        frase, esperado = (x.strip() for x in line.split("=>", 1))
+        if frase.startswith("ia:"):
+            continue
+        _, _, status, resueltos, _ = v.procesar(frase, COMANDOS, correcciones, usar_ia=False)
+        obtenido = " ;; ".join(c for _, c in resueltos) if status == "MATCH" else "NOMATCH"
+        if obtenido == esperado or ("*" in esperado and fnmatch.fnmatchcase(obtenido, esperado)):
+            pasan.add(frase)
+    return pasan
+
+
+_base = None
+
+
+def rotas(texto):
+    """Pruebas que hoy pasan y dejarían de pasar con ese texto de destino (+ los otros archivos)."""
+    global _base
+    if _base is None:
+        _base = pruebas_ok(CORRECCIONES)
+    if not _base:
+        return set()
+    dest = archivo_escritura()
+    combinado = "\n".join([contenido(p) for p in archivos_lectura() if p != dest] + [texto])
+    return _base - con_copia(combinado, pruebas_ok)
+
+
+def sirve(mala, buena, dictada, repetida):
+    """Con la corrección puesta, la frase que falló tiene que dar los mismos comandos que la repetida."""
+    esperado = interp(repetida)[2]
+    if not esperado:
+        return True
+    dest = archivo_escritura()
+    combinado = "\n".join(
+        [contenido(p) for p in archivos_lectura() if p != dest]
+        + [sumar(contenido(dest), mala, buena, contenido_otros())]
+    )
+    return con_copia(combinado, lambda c: interp(dictada, c)[2]) == esperado
+
+
+def propuestas():
+    """[(veces, lo que oyó, lo que quiso decir, origen, fecha, frase dictada, frase repetida)], de más a menos."""
+    fijos, _ = cargar_comandos(COMANDOS)
+    veces, detalle = Counter(), {}
+    for line in lineas(LOG_PARES):
+        campos = line.split("\t")
+        if len(campos) != 4:
+            continue
+        fecha, mala, buena, comando = campos
+        if len(mala.split()) < 2:  # una palabra suelta cambiaría esa palabra en cualquier frase
+            continue
+        if fijos.get(buena) != comando:  # el comando ya no está (o cambió) en comandos.txt
+            continue
+        if es_trabajo(mala, buena, comando):
+            continue
+        veces[(mala, buena)] += 1
+        detalle.setdefault((mala, buena), ("la entendió IA", fecha[:16], None, None))
+    vistos = set()
+    for mala, buena, origen, fecha, dictada, repetida in eventos_log():
+        if (mala, buena, fecha) in vistos or es_trabajo(mala, buena, dictada, repetida):
+            continue
+        vistos.add((mala, buena, fecha))
+        veces[(mala, buena)] += 1
+        detalle.setdefault((mala, buena), (origen, fecha, dictada, repetida))
+    malas, nunca, actual = ya_corregidas(), rechazadas(), contenido(archivo_escritura())
+    salida = []
+    for (mala, buena), n in veces.most_common():
+        if n < MIN_VECES or mala == buena or mala in malas or mala in fijos or (mala, buena) in nunca:
+            continue
+        if " " not in mala and comun(mala):
+            continue
+        if any(m == mala for _, m, *_ in salida):  # la misma frase con dos destinos: gana la más repetida
+            continue
+        origen, fecha, dictada, repetida = detalle[(mala, buena)]
+        if dictada and not sirve(mala, buena, dictada, repetida):
+            continue
+        if rotas(sumar(actual, mala, buena, contenido_otros())):
+            continue
+        salida.append((n, mala, buena, origen, fecha, dictada, repetida))
+    return salida
+
+
+def mostrar(p, numero=""):
+    n, mala, buena, origen, fecha, dictada, repetida = p
+    motivo = dudosa(mala, buena)
+    print(f"{numero}{n} veces: \"{mala}\" → \"{buena}\"" + (f"  [DUDOSA: {motivo}]" if motivo else ""))
+    if dictada:
+        print(f"     oyó: \"{dictada}\"  ·  quisiste: \"{repetida}\"  ({origen}, {fecha})")
+    else:
+        print(f"     ({origen}, {fecha})")
+
+
+BACKUPS_MAX = 5
+
+
+def _baks(path):
+    """[(n, ruta)] de los path.bakN existentes, de menor a mayor n."""
+    carpeta = os.path.dirname(os.path.abspath(path))
+    base = os.path.basename(path) + ".bak"
+    out = []
+    try:
+        nombres = os.listdir(carpeta)
+    except OSError:
+        return out
+    for nombre in nombres:
+        resto = nombre[len(base):] if nombre.startswith(base) else ""
+        if resto.isdigit():
+            out.append((int(resto), os.path.join(carpeta, nombre)))
+    return sorted(out)
+
+
+def siguiente_backup(path):
+    """Ruta del próximo .bakN (máximo + 1: sigue contando aunque se hayan borrado los viejos).
+    Deja los últimos BACKUPS_MAX - 1 y con el nuevo suman BACKUPS_MAX."""
+    baks = _baks(path)
+    for _n, ruta in baks[:max(0, len(baks) - (BACKUPS_MAX - 1))]:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+    return f"{path}.bak{(baks[-1][0] + 1) if baks else 1}"
+
+
+def leer_respuesta(pregunta):
+    print(pregunta, end="", flush=True)
+    return sys.stdin.readline().strip()
+
+
+def motivo_para_no_sumar(mala, buena, texto):
+    """Por qué no se puede sumar esa corrección al texto actual de correcciones.txt, o ""."""
+    if not mala or not buena or mala == buena:
+        return "faltan las dos frases o son iguales"
+    if es_trabajo(mala, buena):
+        return "no se guardan frases de trabajo"
+    if mala in ya_corregidas() or re.search(r"(?m)^(?:[^=\n]*\|)?" + re.escape(mala) + r"(?:\|[^=\n]*)?=", texto):
+        return f"\"{mala}\" ya está en el diccionario"
+    if mala in cargar_comandos(COMANDOS)[0]:
+        return f"\"{mala}\" ya es una orden de comandos.txt"
+    malas = rotas(sumar(texto, mala, buena, contenido_otros()))
+    if malas:
+        return f"rompe {len(malas)} prueba(s) de voz-test (por ejemplo \"{sorted(malas)[0]}\")"
+    return ""
+
+
+def escribir_seguro(dest, texto):
+    """Escritura atómica con el lock del diccionario (el dictado agrega y la app reescribe)."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
+    if voz_lock is None:
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(texto)
+        return
+    modo = os.stat(dest).st_mode & 0o777 if os.path.exists(dest) else 0o600
+    with voz_lock.bloqueo(dest):
+        voz_lock.escribir_unico(dest, texto, modo)
+
+
+def guardar(texto, cuantas):
+    dest = archivo_escritura()
+    backup = None
+    if os.path.exists(dest):
+        backup = siguiente_backup(dest)
+        shutil.copy2(dest, backup)
+    escribir_seguro(dest, texto)
+    print(f"Sumadas {cuantas} a {dest}" + (f" (backup: {backup})." if backup else "."))
+
+
+def manual(mala, buena):
+    if es_trabajo(mala, buena):  # antes de normalizar, que saca la "@"
+        return 0  # en silencio
+    mala, buena = normalizar(mala), normalizar(buena)
+    texto = contenido(archivo_escritura())
+    motivo = motivo_para_no_sumar(mala, buena, texto)
+    if motivo:
+        print(f"No se suma: {motivo}.")
+        return 1
+    duda = dudosa(mala, buena)
+    if duda:
+        print(f"DUDOSA: {duda}.")
+    if leer_respuesta(f"¿Sumar \"{mala}\" = \"{buena}\"? [s/N] ").lower() not in ("s", "si", "sí"):
+        print("No se cambió nada.")
+        return 0
+    guardar(sumar(texto, mala, buena, contenido_otros()), 1)
+    return 0
+
+
+def aplicar(lista):
+    texto = original = contenido(archivo_escritura())
+    sumadas, nunca = 0, []
+    for k, p in enumerate(lista, 1):
+        mostrar(p, f"[{k}/{len(lista)}] ")
+        mala, buena = p[1], p[2]
+        r = leer_respuesta("     [s]í / [n]o / [e]ditar / [x] nunca más: ").lower()
+        if r in ("x", "nunca"):
+            nunca.append((mala, buena))
+            continue
+        if r in ("e", "editar"):
+            mala = normalizar(leer_respuesta(f"     lo que oyó [{mala}]: ") or mala)
+            buena = normalizar(leer_respuesta(f"     lo que quisiste decir [{buena}]: ") or buena)
+        elif r not in ("s", "si", "sí"):
+            continue
+        motivo = motivo_para_no_sumar(mala, buena, texto)
+        if motivo:
+            if not es_trabajo(mala, buena):
+                print(f"     No se suma: {motivo}.")
+            continue
+        texto = sumar(texto, mala, buena, contenido_otros())
+        sumadas += 1
+    if nunca:
+        with open(RECHAZADAS, "a", encoding="utf-8") as f:
+            for mala, buena in nunca:
+                f.write(f"{mala}={buena}\n")
+        print(f"{len(nunca)} a {RECHAZADAS}: no se vuelven a preguntar.")
+    if texto == original:
+        print("No se cambió nada.")
+        return 0
+    guardar(texto, sumadas)
+    return 0
+
+
+def migrar():
+    """Copia a diccionario.txt las líneas de correcciones.txt que todavía no están, sin pisar."""
+    dest = os.environ.get("VOZ_DICCIONARIO") or os.path.join(CFG, "diccionario.txt")
+    origen = CORRECCIONES
+    if not os.path.exists(origen):
+        print("No hay correcciones.txt para migrar.")
+        return 0
+    ya = set()
+    for line in lineas(dest):
+        if "=" in line and not line.lstrip().startswith("#"):
+            ya.update(normalizar(m) for m in line.split("=", 1)[0].split("|") if normalizar(m))
+    nuevas = []
+    for line in lineas(origen):
+        raw = line.rstrip("\n")
+        if not raw.strip() or raw.lstrip().startswith("#") or "=" not in raw:
+            continue
+        malas = raw.split("=", 1)[0]
+        if not any(normalizar(m) and normalizar(m) not in ya for m in malas.split("|")):
+            continue
+        nuevas.append(raw)
+        for m in malas.split("|"):
+            n = normalizar(m)
+            if n:
+                ya.add(n)
+    if not nuevas:
+        print("Nada nuevo para migrar.")
+        return 0
+    backup = None
+    if os.path.exists(dest):
+        backup = siguiente_backup(dest)
+        shutil.copy2(dest, backup)
+    texto = contenido(dest)
+    if texto and not texto.endswith("\n"):
+        texto += "\n"
+    texto += "".join(l + "\n" if not l.endswith("\n") else l for l in nuevas)
+    escribir_seguro(dest, texto)
+    print(f"Migradas {len(nuevas)} líneas a {dest}" + (f" (backup: {backup})." if backup else "."))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--migrar"]:
+        return migrar()
+    if len(args) == 2 and "aplicar" not in args and args[0] != "--migrar":
+        return manual(*args)
+    if args not in ([], ["aplicar"]):
+        print("Uso: voz-aprender [aplicar]   |   voz-aprender \"lo que oyó\" \"lo que quise decir\"   |   voz-aprender --migrar")
+        return 2
+    lista = propuestas()
+    if not lista:
+        print("Nada para aprender todavía (hace falta el mismo error 2 veces o más).")
+        return 0
+    if args:
+        return aplicar(lista)
+    for p in lista:
+        mostrar(p)
+    print("\nPara revisarlas una por una: voz-aprender aplicar")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

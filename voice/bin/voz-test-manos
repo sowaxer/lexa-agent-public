@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+# Pruebas de voz-manos: sin wtype, hyprctl, librewolf, xdg-open ni voz-indicador reales; sin red.
+# Por defecto usa los scripts de esta carpeta (el repo), no los instalados. HOME temporal.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("VOZ_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.isdir(os.path.join(REPO, "config")):
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    _alt = os.path.join(_root, "voice") if _root else ""
+    if _alt and os.path.isdir(os.path.join(_alt, "config")):
+        REPO = _alt
+    else:
+        raise SystemExit("Falta VOZ_REPO o LEXA_AGENT_ROOT apuntando al módulo voice")
+CASA_REAL = os.path.expanduser("~")
+
+ok = total = 0
+TMP = tempfile.mkdtemp(prefix="voz-test-manos.")
+CASA = os.path.join(TMP, "home")
+LOG = os.path.join(TMP, "manos.log")
+STUB = os.path.join(TMP, "stub")
+STUB_LOG = os.path.join(TMP, "stub.log")
+DOCS = os.path.join(TMP, "docs")
+os.makedirs(os.path.join(CASA, ".config", "voz"))
+os.makedirs(os.path.join(CASA, ".config", "hyprwhspr"))
+os.makedirs(STUB)
+os.makedirs(DOCS)
+os.environ["HOME"] = CASA
+sys.dont_write_bytecode = True
+sys.path.insert(0, BIN)
+from voz_clave import codificar, procesar, planificar, abre_ventana  # noqa: E402
+import voz_clave  # noqa: E402
+
+def _comandos_todos():
+    """Ejemplo básico + extra (el extra primero: gana la primera coincidencia) en un temporal."""
+    import atexit, tempfile
+    cfg = os.path.join(REPO, "config")
+    partes = [os.path.join(cfg, "comandos-extra.txt.ejemplo"), os.path.join(cfg, "comandos.txt.ejemplo")]
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
+    for p in partes:
+        with open(p, encoding="utf-8") as f:
+            tmp.write(f.read().rstrip("\n") + "\n")
+    tmp.close()
+    atexit.register(lambda: os.path.exists(tmp.name) and os.remove(tmp.name))
+    return tmp.name
+
+
+COMANDOS = _comandos_todos()
+CORR = os.path.join(TMP, "correcciones.txt")
+open(CORR, "w").close()
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+for p in ("wtype", "hyprctl", "librewolf", "xdg-open", "libreoffice", "voz-indicador", "notify-send", "voz-tarjeta"):
+    path = os.path.join(STUB, p)
+    with open(path, "w") as f:
+        f.write(f'#!/bin/sh\necho "{p} $*" >> "{STUB_LOG}"\nexit 0\n')
+    os.chmod(path, 0o755)
+
+ENV = {
+    **os.environ,
+    "HOME": CASA,
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "VOZ_BIN": BIN,
+    "VOZ_MANOS_PRUEBA": "1",
+    "VOZ_MANOS_LOG": LOG,
+    "VOZ_MANOS_DOCS": DOCS,
+    "VOZ_TARJETA_PRUEBA": "1",
+}
+for k in ("VOZ_IA", "VOZ_IA_FAKE", "VOZ_IA_FAKE_TEXTO"):
+    ENV.pop(k, None)
+
+
+def log_lines():
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    try:
+        os.remove(LOG)
+    except OSError:
+        pass
+    return lineas
+
+
+def stub_lines():
+    try:
+        with open(STUB_LOG, encoding="utf-8") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def manos(*args, extra=None):
+    e = {**ENV, **(extra or {})}
+    try:
+        os.remove(LOG)
+    except OSError:
+        pass
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-manos"), *args],
+                       env=e, capture_output=True, text=True, timeout=8)
+    return r.returncode, r.stdout, r.stderr, log_lines()
+
+
+def frase(texto):
+    _, _, status, res, _ = procesar(texto, COMANDOS, CORR, usar_ia=False)
+    return " ;; ".join(c for _, c in res) if status == "MATCH" else "NOMATCH"
+
+
+prueba("HOME de prueba ≠ casa real", True, os.path.realpath(CASA) != os.path.realpath(CASA_REAL))
+
+print("--- doc-nuevo ---")
+cod, out, err, l = manos("doc-nuevo", "google", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Untitled document - Google Docs", "address": "0xabc"})})
+prueba("doc-nuevo google: exit 0", 0, cod)
+prueba("doc-nuevo google: abre docs.new", True, any("librewolf" in x and "docs.new" in x for x in l))
+prueba("doc-nuevo google: consulta clientes", True, any("hyprctl clients" in x for x in l))
+prueba("doc-nuevo google: enfoca", True, any("hl.dsp.focus({ window" in x and "0xabc" in x for x in l))
+
+cod, out, err, l = manos("doc-nuevo", "writer", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "libreoffice-writer", "title": "Sin título 1", "address": "0x2"})})
+prueba("doc-nuevo writer: exit 0", 0, cod)
+prueba("doc-nuevo writer: libreoffice --writer", True, any("libreoffice" in x and "--writer" in x for x in l))
+prueba("doc-nuevo writer: enfoca", True, any("hl.dsp.focus({ window" in x and "0x2" in x for x in l))
+
+cod, out, err, l = manos("doc-nuevo", "google", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "YouTube", "address": "0x9"})})
+prueba("doc-nuevo google sin ventana: exit 1", 1, cod)
+prueba("doc-nuevo google sin ventana: avisa", True, "No apareció Google Docs" in out
+       or any("No apareció Google Docs" in x for x in l))
+
+print("--- abrir-doc ---")
+open(os.path.join(DOCS, "Presupuesto 2026.odt"), "w").write("x")
+open(os.path.join(DOCS, "notas.txt"), "w").write("y")
+os.makedirs(os.path.join(DOCS, "a", "b", "c", "d"), exist_ok=True)
+open(os.path.join(DOCS, "a", "b", "c", "d", "escondido.odt"), "w").write("z")
+cod, out, err, l = manos("abrir-doc", "presupuesto", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "libreoffice-writer", "title": "Presupuesto 2026", "address": "0x3"})})
+prueba("abrir-doc aproximado: exit 0", 0, cod)
+prueba("abrir-doc aproximado: xdg-open al .odt", True,
+       any("xdg-open" in x and "Presupuesto 2026.odt" in x for x in l))
+prueba("abrir-doc: no baja más de 3 niveles", False, any("escondido.odt" in x for x in l))
+
+cod, out, err, l = manos("abrir-doc", "zzinventado")
+prueba("abrir-doc inexistente: exit 1", 1, cod)
+prueba("abrir-doc inexistente: aviso", True, "No encontré el documento zzinventado" in out
+       or any("No encontré el documento zzinventado" in x for x in l))
+prueba("abrir-doc inexistente: no abre", False, any("xdg-open" in x for x in l))
+
+print("--- escribir / tecla ---")
+cod, _, _, l = manos("escribir", codificar("Presupuesto"), extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Google Docs"})})
+prueba("escribir: exit 0", 0, cod)
+prueba("escribir: wtype del texto", True, any("wtype -" in x and "Presupuesto" in x for x in l))
+
+cod, out, err, l = manos("escribir", codificar("hola"), extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "kitty", "title": "user@host"})})
+prueba("escribir en terminal: exit 1", 1, cod)
+prueba("escribir en terminal: no wtype", False, any(x.startswith("wtype") for x in l))
+prueba("escribir en terminal: avisa", True, "terminal" in out.lower() or any("terminal" in x.lower() for x in l))
+
+cod, _, _, l = manos("escribir", codificar("uno\ndos"), extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Google Docs"})})
+prueba("escribir: saltos → Return", True,
+       any("wtype -" in x and "uno" in x for x in l) and any("wtype -k Return" in x for x in l)
+       and any("wtype -" in x and "dos" in x for x in l))
+
+cod, _, _, l = manos("tecla", "negrita", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "librewolf", "title": "Google Docs"})})
+prueba("tecla negrita: ctrl+b", True, any("wtype" in x and "ctrl" in x and "-k b" in x for x in l))
+
+cod, out, _, l = manos("tecla", "explotar")
+prueba("tecla fuera de lista: exit 1", 1, cod)
+prueba("tecla fuera de lista: no wtype", False, any(x.startswith("wtype") for x in l))
+
+for nombre in ("enter", "pegar", "cortar"):
+    cod, out, _, l = manos("tecla", nombre, extra={
+        "VOZ_MANOS_VENTANA": json.dumps({"class": "alacritty", "title": "~"})})
+    prueba(f"tecla {nombre} en terminal: exit 1", 1, cod)
+    prueba(f"tecla {nombre} en terminal: no wtype", False, any(x.startswith("wtype") for x in l))
+
+cod, _, _, l = manos("tecla", "copiar", extra={
+    "VOZ_MANOS_VENTANA": json.dumps({"class": "kitty", "title": "~"})})
+prueba("tecla copiar en terminal: permitida", 0, cod)
+
+print("--- esperar / dictar ---")
+cod, _, _, l = manos("esperar", "1")
+prueba("esperar 1: exit 0", 0, cod)
+prueba("esperar 1: anota", True, any(x.startswith("esperar") for x in l))
+cod, _, _, l = manos("esperar", "0.2")
+prueba("esperar 0.2: rechazado", 1, cod)
+cod, _, _, l = manos("esperar", "9")
+prueba("esperar 9: rechazado", 1, cod)
+
+cod, out, _, l = manos("dictar")
+prueba("dictar: exit 0", 0, cod)
+prueba("dictar: voz-indicador", True, any(x.strip() == "voz-indicador" for x in l))
+prueba("dictar: aviso Copilot", True, "Dictando: tocá Copilot para terminar" in out
+       or any("Dictando: tocá Copilot para terminar" in x for x in l))
+
+status = os.path.join(CASA, ".config", "hyprwhspr", "recording_status")
+with open(status, "w") as f:
+    f.write("true\n")
+cod, out, _, l = manos("dictar")
+prueba("dictar ya grabando: exit 1", 1, cod)
+prueba("dictar ya grabando: no arranca", False, any("voz-indicador" in x for x in l))
+os.remove(status)
+
+print("--- uso ---")
+cod, _, _, _ = manos()
+prueba("sin args: exit 2", 2, cod)
+cod, _, _, _ = manos("doc-nuevo")
+prueba("doc-nuevo sin tipo: exit 2", 2, cod)
+
+os.environ.setdefault("HYPRLAND_INSTANCE_SIGNATURE", "prueba")  # planificar solo arma hyprctl dispatch en Hyprland
+print("--- planificar ---")
+cadena = [
+    "voz-manos doc-nuevo google",
+    "voz-manos tecla negrita",
+    "voz-manos escribir " + codificar("Presupuesto"),
+    "voz-manos tecla negrita",
+    "voz-manos tecla enter",
+    "voz-manos dictar",
+]
+ws_libres = [{"id": 6, "windows": 0}, {"id": 7, "windows": 0}]
+plan, ws, aviso = planificar(cadena, ws_libres)
+prueba("planificar: orden intacta", cadena, plan)
+prueba("planificar: sin workspace", None, ws)
+prueba("abre_ventana: doc-nuevo sí", True, abre_ventana("voz-manos doc-nuevo google"))
+prueba("abre_ventana: abrir-doc sí", True, abre_ventana("voz-manos abrir-doc presupuesto"))
+prueba("abre_ventana: tecla no", False, abre_ventana("voz-manos tecla negrita"))
+prueba("abre_ventana: dictar no", False, abre_ventana("voz-manos dictar"))
+
+plan2, ws2, _ = planificar(["voz-manos doc-nuevo google", "setsid -f kitty"], ws_libres)
+prueba("planificar mix: hay workspace (2 ventanas)", True, ws2 in (6, 7))
+prueba("planificar mix: voz-manos sin exec_cmd", True,
+       all("exec_cmd" not in c and "[==[" not in c for c in plan2 if "voz-manos" in c))
+prueba("planificar mix: voz-manos sigue primero (en orden)", True,
+       any("voz-manos doc-nuevo google" in c for c in plan2) and any("kitty" in c for c in plan2)
+       and next(i for i, c in enumerate(plan2) if "voz-manos" in c)
+       < next(i for i, c in enumerate(plan2) if "kitty" in c))
+
+print("--- match local ---")
+prueba("local: google docs nuevo", "voz-manos doc-nuevo google", frase("abri un google docs nuevo"))
+prueba("local: writer en blanco", "voz-manos doc-nuevo writer", frase("abri writer en blanco"))
+prueba("local: abrir documento", "voz-manos abrir-doc presupuesto", frase("abri el documento presupuesto"))
+prueba("local: negrita", "voz-manos tecla negrita", frase("negrita"))
+prueba("local: dictar", "voz-manos dictar", frase("empeza a dictar"))
+prueba("local: abrir google docs sigue chrome", True,
+       "google-chrome-stable" in frase("abrir google docs") and "docs.google.com/document" in frase("abrir google docs"))
+prueba("local: pone Bad Bunny en YouTube", 'setsid -f voz-youtube poner "bad+bunny"',
+       frase("poné Bad Bunny en YouTube"))
+prueba("local: pone el último video de La Cobra", 'setsid -f voz-youtube ultimo "la+cobra"',
+       frase("poné el último video de La Cobra"))
+prueba("local: escribi texto libre → IA (NOMATCH acá)", "NOMATCH", frase("escribi Presupuesto"))
+
+print("--- prompt IA ---")
+_reglas = []
+_orig_ct = voz_clave.voz_llm.consultar_texto
+_orig_key, _orig_permitir = voz_clave.voz_llm.leer_key, voz_clave.voz_llm.permitir
+voz_clave.voz_llm.leer_key = lambda *a, **k: "key-de-mentira"
+voz_clave.voz_llm.permitir = lambda *a, **k: True
+
+def _fake_ct(system, user, **k):
+    _reglas.append(system)
+    return {"texto": '{"comandos": []}', "uso": {}, "modelo": "fake", "raw": {}}
+
+voz_clave.voz_llm.consultar_texto = _fake_ct
+voz_clave.preguntar_ia("abrí un google docs nuevo", COMANDOS)
+prueba("prompt: tiene regla de manos", True,
+       bool(_reglas) and "Manos:" in _reglas[-1] and "texto EXACTO" in _reglas[-1]
+       and "pone de titulo" in _reglas[-1])
+voz_clave.voz_llm.consultar_texto, voz_clave.voz_llm.leer_key = _orig_ct, _orig_key
+voz_clave.voz_llm.permitir = _orig_permitir
+
+prueba("stubs no se ejecutaron (solo modo prueba)", [], stub_lines())
+
+print(f"\nmanos {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

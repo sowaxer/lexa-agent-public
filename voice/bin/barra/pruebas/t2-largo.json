@@ -1,0 +1,106 @@
+{
+ "reglas": [
+  {
+   "nombre": "panel de 678: (640,110) vidrio",
+   "xy": [
+    640,
+    110
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "(610,110) fuera del panel",
+   "xy": [
+    610,
+    110
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "título [700,130,1290,165]",
+   "caja": [
+    700,
+    130,
+    1290,
+    165
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "barra 'vence' llena (restante 65%): (716,248) clara, sin lavanda desde 5598b1b",
+   "xy": [
+    716,
+    248
+   ],
+   "rgb": [
+    152,
+    152,
+    153
+   ],
+   "tol": 12
+  },
+  {
+   "nombre": "barra 'vence' vacía: (1250,261) no lav",
+   "xy": [
+    1250,
+    260
+   ],
+   "no_rgb": [
+    205,
+    190,
+    250
+   ],
+   "tol": 30
+  },
+  {
+   "nombre": "alto medido 212: (960,267) vidrio, (960,281) no vidrio (barra 14 px más baja)",
+   "xy": [
+    960,
+    267
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "bajo el panel: sombra, no vidrio",
+   "xy": [
+    960,
+    325
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "barra 'vence' vacía: (1250,248) oscura, no clara",
+   "xy": [
+    1250,
+    248
+   ],
+   "no_rgb": [
+    152,
+    152,
+    153
+   ],
+   "tol": 40
+  }
+ ]
+}

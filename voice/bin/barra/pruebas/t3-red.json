@@ -1,0 +1,87 @@
+{
+ "reglas": [
+  {
+   "nombre": "red: dentro del panel, abajo (1604,635) es vidrio (barra 14 px más baja)",
+   "xy": [
+    1604,
+    621
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 6
+  },
+  {
+   "nombre": "red: bajo el panel (1604,653) no es vidrio",
+   "xy": [
+    1604,
+    653
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "red: título del menú",
+   "caja": [
+    1387,
+    99,
+    1607,
+    133
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "red: fuera del panel a la izquierda no es vidrio",
+   "xy": [
+    1334,
+    363
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 8
+  },
+  {
+   "nombre": "red: fila 1 con texto",
+   "caja": [
+    1447,
+    156,
+    1717,
+    212
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "red: fila 2 con texto",
+   "caja": [
+    1447,
+    244,
+    1717,
+    300
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  },
+  {
+   "nombre": "red: fila 3 con texto",
+   "caja": [
+    1447,
+    303,
+    1717,
+    359
+   ],
+   "brillo_min": 200,
+   "cuenta_min": 30
+  }
+ ]
+}

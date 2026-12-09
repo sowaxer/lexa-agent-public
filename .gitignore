@@ -1,0 +1,72 @@
+# Secretos y entorno
+.env
+.env.*
+!.env.example
+*.key
+contactos.txt
+comandos.txt
+aprendidas.txt
+rechazadas.txt
+snippets.txt
+diccionario.txt
+estilos.txt
+edicion.txt
+config.txt
+gcal/client.json
+gcal/tokens.json
+ics.url
+ics-cache.ics
+agenda.json
+!voice/bin/barra/fixtures/agenda.json
+
+# Bases de datos y estado
+*.db
+*.sqlite
+*.sqlite3
+historial.jsonl
+estadisticas.jsonl
+
+# Audios y modelos
+*.wav
+*.raw
+*.oga
+*.ogg
+*.mp3
+*.flac
+*.opus
+*.onnx
+*.onnx.json
+llamadas/
+papelera/
+models/
+modelos/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+.venv/
+venv/
+
+# Backups y logs
+*.bak*
+*.bak
+*.log
+log.txt
+*.count
+ultima-busqueda.*
+
+# Datos de usuario / herramientas locales
+.obrero/
+graphify-out/
+logs/
+*.swp
+*~
+.DS_Store
+packaging/salida/

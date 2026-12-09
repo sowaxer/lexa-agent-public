@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Lleva a la ventana donde se abrió lo que le pediste a Lexa, en su workspace.
+
+  voz-ir-a foto ARCHIVO              guarda las ventanas de antes de ejecutar la orden
+  voz-ir-a seguir ARCHIVO COMANDOS   espera lo que abrieron COMANDOS (uno por línea) y va ahí
+
+Prioridad: ventana nueva; si no, ventana de ese navegador cuyo título cambió (pestaña nueva); si no, la última usada.
+Órdenes que no abren nada (volumen, medios) no mueven nada. Pruebas: VOZ_IR_A_CLIENTES y VOZ_IR_A_ESPERA; imprime en vez de ir.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+CLASES = {"librewolf": "librewolf", "google-chrome-stable": "google-chrome"}
+
+
+def clientes():
+    fijo = os.environ.get("VOZ_IR_A_CLIENTES")
+    if not fijo and not shutil.which("hyprctl"):
+        return []
+    try:
+        crudo = open(fijo, encoding="utf-8").read() if fijo else subprocess.run(
+            ["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2).stdout
+        return json.loads(crudo)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def elegir(antes, ahora, clases, ventanas_nuevas):
+    """Dirección de la ventana a la que hay que ir, o None si todavía no hay señal."""
+    viejas = {c["address"]: c.get("title", "") for c in antes}
+    if ventanas_nuevas:
+        nuevas = [c for c in ahora if c["address"] not in viejas and c.get("mapped", True)]
+        if nuevas:
+            return min(nuevas, key=lambda c: c.get("focusHistoryID", 99))["address"]
+    cambiadas = [c for c in ahora if c.get("class") in clases and c["address"] in viejas
+                 and c.get("title", "") != viejas[c["address"]]]
+    return min(cambiadas, key=lambda c: c.get("focusHistoryID", 99))["address"] if cambiadas else None
+
+
+def ultima_usada(ahora, clases):
+    propias = [c for c in ahora if c.get("class") in clases]
+    return min(propias, key=lambda c: c.get("focusHistoryID", 99))["address"] if propias else None
+
+
+def ir(direccion):
+    if os.environ.get("VOZ_IR_A_CLIENTES"):
+        print(direccion)
+        return
+    if not shutil.which("hyprctl"):
+        return
+    subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{direccion}" }})'],
+                   capture_output=True, timeout=2)
+
+
+def seguir(foto, comandos):
+    import voz_clave
+    lista = [c for c in comandos.splitlines() if c.strip()]
+    abren = [c for c in lista if voz_clave.abre_ventana(c)]
+    if not abren:
+        return
+    clases = set()
+    for c in abren:
+        p = voz_clave._navegador(c)
+        if p:
+            clases.add(CLASES.get(p[0], p[0]))
+    try:
+        with open(foto, encoding="utf-8") as f:
+            antes = json.load(f)
+    except (OSError, ValueError):
+        antes = []
+    fin = time.monotonic() + float(os.environ.get("VOZ_IR_A_ESPERA", "6"))
+    while True:
+        ahora = clientes()
+        destino = elegir(antes, ahora, clases, True)
+        if destino:
+            ir(destino)
+            return
+        if time.monotonic() >= fin:
+            break
+        time.sleep(0.15)
+    destino = ultima_usada(ahora, clases)
+    if destino:
+        ir(destino)
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "foto":
+        with open(sys.argv[2], "w", encoding="utf-8") as f:
+            json.dump(clientes(), f)
+        return 0
+    if len(sys.argv) >= 4 and sys.argv[1] == "seguir":
+        try:
+            seguir(sys.argv[2], sys.argv[3])
+        finally:
+            try:
+                os.unlink(sys.argv[2])
+            except OSError:
+                pass
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

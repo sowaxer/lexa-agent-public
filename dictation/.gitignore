@@ -1,0 +1,8 @@
+__pycache__/
+.obrero/
+.env
+*.key
+# claves: solo en ~/.config/voz/.env (LEXA_IA_KEY)
+.env
+*.key
+*.bak*

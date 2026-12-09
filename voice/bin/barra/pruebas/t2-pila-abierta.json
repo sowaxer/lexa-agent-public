@@ -1,0 +1,69 @@
+{
+ "reglas": [
+  {
+   "nombre": "tarjeta 1 (1200,150)",
+   "xy": [
+    1200,
+    150
+   ],
+   "rgb": [
+    28,
+    28,
+    30
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "tarjeta 2 (1200,260)",
+   "xy": [
+    1200,
+    260
+   ],
+   "rgb": [
+    28,
+    28,
+    30
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "tarjeta 3 (1200,370)",
+   "xy": [
+    1200,
+    370
+   ],
+   "rgb": [
+    28,
+    28,
+    30
+   ],
+   "tol": 4
+  },
+  {
+   "nombre": "aire entre tarjetas (960,200) vidrio (barra 14 px más baja)",
+   "xy": [
+    960,
+    200
+   ],
+   "rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 3
+  },
+  {
+   "nombre": "botón Cerrar todo (1125,456) != vidrio",
+   "xy": [
+    1125,
+    456
+   ],
+   "no_rgb": [
+    8,
+    8,
+    10
+   ],
+   "tol": 3
+  }
+ ]
+}

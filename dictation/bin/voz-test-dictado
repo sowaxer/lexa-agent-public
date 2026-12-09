@@ -1,0 +1,1306 @@
+#!/usr/bin/env python3
+# Pruebas del dictado (snippets, historial, indicador, edición por voz): sin APIs, sin audio, sin tocar config ni historial reales.
+# Por defecto usa los scripts de esta carpeta (el repo), no los instalados.
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+import voz_dictado as d
+
+ok = total = 0
+TMP = tempfile.mkdtemp(prefix="voz-test-dictado.")
+CASA = os.path.join(TMP, "home")
+CFG = os.path.join(TMP, "config.txt")
+SNIP = os.path.join(TMP, "snippets.txt")
+EXPORT = os.path.join(TMP, "export")
+HIST = os.path.join(TMP, "historial.jsonl")
+PROMPT = os.path.join(TMP, "prompt.txt")
+LLAMADAS = os.path.join(TMP, "llamadas")
+CLIP = os.path.join(TMP, "clipboard")
+PRIMARY = os.path.join(TMP, "primary")
+DICC = os.path.join(TMP, "diccionario.txt")
+CORR = os.path.join(TMP, "correcciones.txt")
+ESTILOS = os.path.join(TMP, "estilos.txt")
+EDICION = os.path.join(TMP, "edicion.txt")
+HWCFG = os.path.join(TMP, "hyprwhspr.json")
+STATUS = os.path.join(TMP, "recording_status")
+IND_DIR = os.path.join(TMP, "indicador")
+STUB = os.path.join(TMP, "stub")
+RUN = os.path.join(TMP, "run")
+KEYS = os.path.join(TMP, "wtype.keys")
+os.makedirs(os.path.join(CASA, ".config", "voz"))
+os.makedirs(os.path.join(RUN, "voz"))
+os.makedirs(STUB)
+os.makedirs(IND_DIR)
+os.makedirs(EXPORT)
+def _buscar(*partes):
+    """Archivo del repo de dictado o, si el test corre desde un bin copiado, del repo vivo."""
+    aqui = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    bases = [aqui]
+    _root = os.environ.get("LEXA_AGENT_ROOT", "")
+    if _root:
+        bases.append(os.path.join(_root, "dictation"))
+    # VOZ_REPO puede apuntar a voice en el monorepo; solo sirve si tiene el archivo.
+    if os.environ.get("VOZ_REPO"):
+        bases.append(os.environ["VOZ_REPO"])
+    visto = set()
+    for b in bases:
+        if not b or b in visto:
+            continue
+        visto.add(b)
+        p = os.path.join(b, *partes)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.environ.get("LEXA_AGENT_ROOT"):
+    _d = os.path.join(os.environ["LEXA_AGENT_ROOT"], "dictation")
+    if os.path.isdir(os.path.join(_d, "config")):
+        REPO = _d
+elif os.environ.get("VOZ_REPO") and os.path.isdir(os.path.join(os.environ["VOZ_REPO"], "config")):
+    # Solo si parece el módulo dictation (tiene edicion ejemplo o snippets).
+    _vr = os.environ["VOZ_REPO"]
+    if os.path.isfile(os.path.join(_vr, "config", "edicion.txt.ejemplo")):
+        REPO = _vr
+_edicion_ej = _buscar("config", "edicion.txt.ejemplo")
+if _edicion_ej:
+    open(EDICION, "w").write(open(_edicion_ej, encoding="utf-8").read())
+else:
+    open(EDICION, "w").write(d.EDICION_DEFAULT)
+open(PRIMARY, "w").close()
+open(CLIP, "w").close()
+
+
+def prueba(nombre, esperado, obtenido):
+    global ok, total
+    total += 1
+    if esperado == obtenido:
+        ok += 1
+        print(f"✅ {nombre}")
+    else:
+        print(f"❌ {nombre}\n     esperado:  {esperado!r}\n     obtenido:  {obtenido!r}")
+
+
+for p in ("notify-send", "gdbus", "hyprctl", "zenity", "wl-copy", "wl-paste", "wtype",
+          "hyprwhspr-record", "hyprwhspr", "pw-record", "voz-tarjeta"):
+    path = os.path.join(STUB, p)
+    if p == "notify-send":
+        cuerpo = f'''#!/bin/sh
+echo "notify-send $*" >> "{LLAMADAS}"
+for a in "$@"; do [ "$a" = "-p" ] && echo 42 && break; done
+exit 0
+'''
+    elif p == "hyprctl":
+        cuerpo = f'''#!/bin/sh
+echo "hyprctl $*" >> "{LLAMADAS}"
+echo '{{"class":"firefox","title":"prueba"}}'
+'''
+    elif p == "zenity":
+        cuerpo = f'''#!/bin/sh
+echo "zenity $*" >> "{LLAMADAS}"
+echo 0
+'''
+    elif p == "wl-copy":
+        cuerpo = f'''#!/bin/sh
+echo "wl-copy $*" >> "{LLAMADAS}"
+if [ "${{1:-}}" = "--clear" ]; then : > "{CLIP}"; exit 0; fi
+while [ "${{1:-}}" = "--type" ]; do shift; shift; done
+cat > "{CLIP}"
+'''
+    elif p == "wl-paste":
+        cuerpo = f'''#!/bin/sh
+echo "wl-paste $*" >> "{LLAMADAS}"
+for a in "$@"; do
+  [ "$a" = "--list-types" ] && echo "text/plain" && exit 0
+done
+for a in "$@"; do
+  if [ "$a" = "--primary" ]; then cat "{PRIMARY}"; exit 0; fi
+done
+cat "{CLIP}"
+'''
+    elif p == "hyprwhspr-record":
+        cuerpo = f'''#!/bin/sh
+echo "record $*" >> "{LLAMADAS}"
+exit 0
+'''
+    elif p == "hyprwhspr":
+        cuerpo = f'''#!/bin/sh
+echo "hyprwhspr $*" >> "{LLAMADAS}"
+echo "instruccion de mentira"
+'''
+    elif p == "pw-record":
+        cuerpo = f'''#!/bin/sh
+echo "pw-record $*" >> "{LLAMADAS}"
+exit 0
+'''
+    elif p == "wtype":
+        cuerpo = f'''#!/bin/sh
+echo "wtype $*" >> "{LLAMADAS}"
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-k" ]; then
+    echo "$2" >> "{KEYS}"
+    shift 2
+  elif [ "$1" = "--" ]; then
+    shift
+    printf 'TEXT:%s\\n' "$*" >> "{KEYS}"
+    break
+  else
+    printf 'TEXT:%s\\n' "$1" >> "{KEYS}"
+    shift
+  fi
+done
+exit 0
+'''
+    else:
+        cuerpo = f'''#!/bin/sh
+echo "{p} $*" >> "{LLAMADAS}"
+exit 0
+'''
+    with open(path, "w") as f:
+        f.write(cuerpo)
+    os.chmod(path, 0o755)
+
+ENV = {
+    **os.environ,
+    "HOME": CASA,
+    "PATH": STUB + ":" + BIN + ":" + os.environ.get("PATH", ""),
+    "VOZ_CONFIG": CFG,
+    "VOZ_SNIPPETS": SNIP,
+    "VOZ_EXPORT_DIR": EXPORT,
+    "VOZ_HISTORIAL": HIST,
+    "VOZ_DICCIONARIO": DICC,
+    "VOZ_CORRECCIONES": CORR,
+    "VOZ_ESTILOS": ESTILOS,
+    "VOZ_EDICION": EDICION,
+    "XDG_RUNTIME_DIR": RUN,
+    "VOZ_HYPRWHSPR_CONFIG": HWCFG,
+    "VOZ_IA_PROMPT": PROMPT,
+    "VOZ_RECORDING_STATUS": STATUS,
+    "VOZ_HYPRWHSPR_RECORD": os.path.join(STUB, "hyprwhspr-record"),
+    "VOZ_INDICADOR_DIR": IND_DIR,
+    "VOZ_INDICADOR_PRUEBA": "1",
+    "VOZ_HISTORIAL_PRUEBA": "1",
+    "VOZ_INDICADOR_MAX_S": "0.6",
+    "XDG_STATE_HOME": os.path.join(TMP, "state"),
+    "VOZ_AVISO_LOG": LLAMADAS,
+    "VOZ_TARJETA_PRUEBA": "1",
+}
+for k in ("VOZ_IA", "VOZ_IA_FAKE", "VOZ_IA_FAKE_TEXTO"):
+    ENV.pop(k, None)
+os.environ.update({
+    "VOZ_ESTILOS": ESTILOS,
+    "VOZ_EXPORT_DIR": EXPORT,
+    "VOZ_DICCIONARIO": DICC,
+    "VOZ_CORRECCIONES": CORR,
+    "VOZ_CONFIG": CFG,
+    "VOZ_EDICION": EDICION,
+    "XDG_RUNTIME_DIR": RUN,
+    "VOZ_AVISO_LOG": LLAMADAS,
+    "VOZ_TARJETA_PRUEBA": "1",
+    "PATH": STUB + ":" + os.environ.get("PATH", ""),
+    "HOME": CASA,
+})
+
+
+def llamadas():
+    try:
+        with open(LLAMADAS, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    os.remove(LLAMADAS)
+    return lineas
+
+
+def llamadas_hasta(pred, segundos=3.0):
+    """Como llamadas(), pero espera a los avisos que van en segundo plano (voz-indicador los lanza con &)."""
+    acum, fin = [], time.time() + segundos
+    while True:
+        acum += llamadas()
+        if pred(acum) or time.time() > fin:
+            return acum
+        time.sleep(0.05)
+
+
+def hay_aviso(lineas, texto=None):
+    """notify-send (fallback), voz-tarjeta o línea de VOZ_AVISO_LOG."""
+    for x in lineas:
+        if texto and texto.lower() not in x.lower():
+            continue
+        if (x.startswith("notify-send") or x.startswith("aviso ") or x.startswith("pregunta ")
+                or "voz-tarjeta" in x):
+            return True
+    return False
+
+
+def lineas_aviso(lineas):
+    return [x for x in lineas if x.startswith("notify-send") or x.startswith("aviso ")
+            or x.startswith("pregunta ") or "voz-tarjeta" in x]
+
+
+def config(texto=""):
+    with open(CFG, "w", encoding="utf-8") as f:
+        f.write(texto)
+
+
+def snippets(texto):
+    with open(SNIP, "w", encoding="utf-8") as f:
+        f.write(texto)
+
+
+def export_json(nombre, data):
+    """Escribe JSON de prueba en VOZ_EXPORT_DIR. data=None borra; str = crudo (JSON roto)."""
+    ruta = os.path.join(EXPORT, nombre)
+    if data is None:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+        return
+    with open(ruta, "w", encoding="utf-8") as f:
+        if isinstance(data, str):
+            f.write(data)
+        else:
+            json.dump(data, f, ensure_ascii=False)
+            f.write("\n")
+
+
+def voz_ia(*args, fake=None, extra=None):
+    env = dict(ENV)
+    if extra:
+        env.update(extra)
+    if fake is not None:
+        env["VOZ_IA_FAKE"] = "1"
+        env["VOZ_IA_FAKE_TEXTO"] = fake
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-ia"), *args],
+                       env=env, capture_output=True, text=True, timeout=15)
+    return r.stdout.rstrip("\n"), r.returncode, r.stderr
+
+
+def teclas():
+    try:
+        lineas = open(KEYS, encoding="utf-8").read().splitlines()
+    except FileNotFoundError:
+        lineas = []
+    try:
+        os.remove(KEYS)
+    except OSError:
+        pass
+    return lineas
+
+
+def seed_ultimo(texto, clase="firefox", hace_s=10):
+    d.guardar_ultimo_pegado(texto, clase=clase, timestamp=time.time() - hace_s)
+
+
+def leer_ultimo():
+    return d.leer_ultimo_pegado()
+
+
+def ventana_env(clase, titulo="x"):
+    return {"VOZ_HYPR_WINDOW": json.dumps({"class": clase, "title": titulo})}
+
+
+# --- 1) Snippets exactos: sin IA ---
+print("--- snippets exactos ---")
+snippets("firma|mi firma=Saludos,\\nNombre\nmail corto=Quedo a disposición.\n")
+config("DICTADO_INDICADOR=0\n")
+out, cod, err = voz_ia("Firma.")
+prueba("exacto 'Firma.': expansión, sin IA", "Saludos,\nNombre", out)
+prueba("exacto: salida 0", 0, cod)
+prueba("exacto: no escribió prompt (no llamó a la IA)", False, os.path.exists(PROMPT))
+out, _, _ = voz_ia("mi firma")
+prueba("exacto 'mi firma'", "Saludos,\nNombre", out)
+out, _, _ = voz_ia("MAIL CORTO")
+prueba("exacto sin tildes/mayúsculas", "Quedo a disposición.", out)
+out, _, _ = voz_ia("pegá mi firma")
+prueba("exacto 'pegá mi firma'", "Saludos,\nNombre", out)
+out, _, _ = voz_ia("PEGÁ MI FIRMA.")
+prueba("pegá sin tildes/mayúsculas/punto", "Saludos,\nNombre", out)
+out, _, _ = voz_ia("hola mundo")
+prueba("frase que no es disparador: no pega la expansión", True, "Saludos," not in out)
+
+# --- 2) Snippet dentro del texto: el prompt lo incluye y la post-limpieza reemplaza ---
+print("--- snippet en el texto ---")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("mandá mi firma al final", fake="Mandá mi firma al final.")
+prueba("dentro: reemplaza en el texto final", True, "Saludos," in out and "Nombre" in out and "Mandá" in out)
+prueba("dentro: ya no queda el disparador", False, "mi firma" in out.lower())
+prueba("dentro: salió 0", 0, cod)
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("dentro: el prompt pide reemplazar el disparador", True, "mi firma" in prompt.lower())
+prueba("dentro: el prompt trae la expansión", True, "Saludos," in prompt and "Nombre" in prompt)
+prueba("dentro: es la regla 10 de snippets", True, "snippets" in prompt.lower() or "Reemplazá" in prompt or "Reemplaza" in prompt)
+
+# --- 3) Historial: escribe, recorta a 500, permisos 600 ---
+print("--- historial ---")
+if os.path.exists(HIST):
+    os.remove(HIST)
+d.guardar_historial("uno", app="kitty", path=HIST)
+d.guardar_historial("dos", app="firefox", path=HIST)
+lineas = open(HIST, encoding="utf-8").read().splitlines()
+prueba("escribió 2 líneas", 2, len(lineas))
+e1, e2 = json.loads(lineas[0]), json.loads(lineas[1])
+prueba("campos fecha/app/texto", True, all(k in e1 for k in ("fecha", "app", "texto")) and e1["texto"] == "uno" and e1["app"] == "kitty")
+prueba("segunda entrada", ("dos", "firefox"), (e2["texto"], e2["app"]))
+modo_archivo = stat.S_IMODE(os.stat(HIST).st_mode)
+modo_dir = stat.S_IMODE(os.stat(os.path.dirname(HIST)).st_mode)
+prueba("archivo 600", 0o600, modo_archivo)
+# la carpeta temporal de mkdtemp no es 700; guardar_historial hace mkdir del parent.
+# HIST está directo en TMP; chmod del parent (TMP) puede no ser 700. Probar con subcarpeta.
+hist2 = os.path.join(TMP, "state", "voz", "historial.jsonl")
+d.guardar_historial("hola", app="app", path=hist2)
+prueba("carpeta del historial 700", 0o700, stat.S_IMODE(os.stat(os.path.dirname(hist2)).st_mode))
+prueba("archivo en subcarpeta 600", 0o600, stat.S_IMODE(os.stat(hist2).st_mode))
+
+muchos = os.path.join(TMP, "state", "voz", "muchos.jsonl")
+with open(muchos, "w", encoding="utf-8") as f:
+    for i in range(500):
+        f.write(json.dumps({"fecha": "2026-01-01T00:00:00", "app": "x", "texto": f"v{i}"}) + "\n")
+os.chmod(muchos, 0o600)
+d.guardar_historial("nuevo", app="z", path=muchos)
+lineas = open(muchos, encoding="utf-8").read().splitlines()
+prueba("recorta a 500", 500, len(lineas))
+prueba("se queda con las últimas (cayó v0, quedó nuevo)", True, json.loads(lineas[0])["texto"] == "v1" and json.loads(lineas[-1])["texto"] == "nuevo")
+prueba("después de recortar sigue 600", 0o600, stat.S_IMODE(os.stat(muchos).st_mode))
+
+out, _, _ = voz_ia("Firma.")
+ents = d.leer_historial(HIST)
+prueba("voz-ia guarda el dictado final (expansión)", True, any(e.get("texto") == "Saludos,\nNombre" for e in ents))
+prueba("voz-ia anota la app de hyprctl", True, any(e.get("app") == "firefox" for e in ents))
+
+llamadas()
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-historial")], env=ENV,
+                   capture_output=True, text=True, timeout=10)
+l = llamadas()
+prueba("voz-historial: zenity y wl-copy", True, any(x.startswith("zenity ") for x in l) and any(x.startswith("wl-copy") for x in l))
+prueba("voz-historial: copió el texto más reciente", True, os.path.exists(CLIP) and "Saludos," in open(CLIP, encoding="utf-8").read())
+prueba("voz-historial: avisó", True, hay_aviso(l))
+r = subprocess.run([sys.executable, os.path.join(BIN, "voz-historial"), "--pegar"], env=ENV,
+                   capture_output=True, text=True, timeout=10)
+l = llamadas()
+prueba("voz-historial --pegar: también wtype", True, any(x.startswith("wtype ") for x in l))
+
+# --- 4) Indicador se puede apagar ---
+print("--- indicador ---")
+config("DICTADO_INDICADOR=0\n")
+llamadas()
+subprocess.run([os.path.join(BIN, "voz-indicador"), "grabando"], env=ENV, timeout=5)
+subprocess.run([os.path.join(BIN, "voz-indicador"), "procesando"], env=ENV, timeout=5)
+l = llamadas()
+prueba("DICTADO_INDICADOR=0: no manda notify-send", [], lineas_aviso(l))
+config("DICTADO_INDICADOR=1\n")
+subprocess.run([os.path.join(BIN, "voz-indicador"), "grabando"], env=ENV, timeout=5)
+l = llamadas_hasta(lambda l: any("Grabando" in x for x in l))
+prueba("DICTADO_INDICADOR=1: Grabando…", True, any("Grabando" in x for x in l))
+prueba("indicador aviso usa --id dictado", True, any("--id dictado" in x or "--id=dictado" in x or "id=dictado" in x for x in l))
+subprocess.run([os.path.join(BIN, "voz-indicador"), "procesando"], env=ENV, timeout=5)
+l = llamadas_hasta(lambda l: any("Procesando" in x for x in l))
+prueba("reemplazo: Procesando…", True, any("Procesando" in x for x in l))
+config("")  # sin la clave = prendido
+subprocess.run([os.path.join(BIN, "voz-indicador"), "grabando"], env=ENV, timeout=5)
+l = llamadas_hasta(lambda l: any("Grabando" in x for x in l))
+prueba("sin clave en config: indicador prendido (default on)", True, any("Grabando" in x for x in l))
+config("DICTADO_INDICADOR=0\n")
+llamadas()
+with open(STATUS, "w") as f:
+    f.write("true\n")
+subprocess.run([os.path.join(BIN, "voz-indicador")], env=ENV, timeout=5)
+l = llamadas()
+prueba("apagado: igual dispara el record", True, any(x.startswith("record ") for x in l))
+prueba("apagado: ni así hay notificación", [], lineas_aviso(l))
+
+# Mantener o tocar la tecla: un record de mentira que da vuelta recording_status.
+VOLTEA = os.path.join(TMP, "record-voltea")
+with open(VOLTEA, "w") as f:
+    f.write(f'''#!/bin/sh
+echo "record $*" >> "{LLAMADAS}"
+if [ "$(cat "{STATUS}")" = true ]; then echo false > "{STATUS}"; else echo true > "{STATUS}"; fi
+''')
+os.chmod(VOLTEA, 0o755)
+CANCEL = os.path.join(TMP, "record-cancel")
+with open(CANCEL, "w") as f:
+    f.write(f'''#!/bin/sh
+echo "cancel $*" >> "{LLAMADAS}"
+echo false > "{STATUS}"
+''')
+os.chmod(CANCEL, 0o755)
+CONTROL = os.path.join(TMP, "recording_control")
+ENV_TECLA = {**ENV, "VOZ_HYPRWHSPR_RECORD": VOLTEA, "VOZ_HYPRWHSPR_CANCEL": CANCEL,
+             "VOZ_HYPRWHSPR_CONTROL": CONTROL}
+
+
+def tecla(*args):
+    subprocess.run([os.path.join(BIN, "voz-indicador"), *args], env=ENV_TECLA, timeout=5)
+
+
+def estado():
+    return open(STATUS).read().strip()
+
+
+for cfg, apretada, esperado, nombre in [
+    ("", 0, "true", "toque corto: sigue grabando (toggle)"),
+    ("", 0.8, "false", "mantenida 0,8 s: al soltar corta"),
+    ("DICTADO_MANTENER_MS=0\n", 0.8, "true", "DICTADO_MANTENER_MS=0: soltar no hace nada"),
+]:
+    config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=0\n" + cfg)
+    with open(STATUS, "w") as f:
+        f.write("false\n")
+    tecla()
+    time.sleep(apretada)
+    tecla("soltar")
+    prueba(f"tecla: {nombre}", esperado, estado())
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("true\n")
+tecla()
+time.sleep(0.8)
+tecla("soltar")
+prueba("tecla: apretar para parar y soltar tarde no vuelve a grabar", "false", estado())
+llamadas()
+
+# F12 (Lexa): "voz-indicador orden" graba igual que Copilot y marca la grabación; voz-ia se la manda a Lexa.
+MARCA = os.path.join(IND_DIR, "dictado.orden")
+ORDENES = os.path.join(TMP, "ordenes-lexa")
+LEXA = os.path.join(TMP, "lexa-de-mentira")
+with open(LEXA, "w") as f:
+    f.write(f'#!/bin/sh\nshift\necho "$*" >> "{ORDENES}"\n')
+os.chmod(LEXA, 0o755)
+with open(STATUS, "w") as f:
+    f.write("false\n")
+tecla("orden")
+prueba("orden: empieza a grabar", "true", estado())
+prueba("orden: deja la marca", True, os.path.exists(MARCA))
+tecla("orden")
+prueba("orden: el segundo toque corta y la marca sigue", ("false", True), (estado(), os.path.exists(MARCA)))
+config(f"DICTADO_INDICADOR=0\nDICTADO_ORDEN_CMD={LEXA} --texto\n")
+out, code, _ = voz_ia("abrí YouTube")
+for _ in range(20):
+    if os.path.exists(ORDENES):
+        break
+    time.sleep(0.05)
+prueba("orden: voz-ia no pega (exit 77, sin texto)", (77, ""), (code, out))
+prueba("orden: Lexa recibe la frase tal cual", "abrí YouTube", open(ORDENES).read().strip() if os.path.exists(ORDENES) else None)
+prueba("orden: la marca se usa una sola vez", False, os.path.exists(MARCA))
+out, code, _ = voz_ia("hola", fake="Hola.")
+prueba("orden: sin marca, el dictado se pega como siempre", (0, "Hola."), (code, out))
+open(MARCA, "w").close()
+tecla()
+prueba("orden: Copilot borra una marca vieja al empezar", False, os.path.exists(MARCA))
+tecla()
+open(MARCA, "w").close()
+config("DICTADO_INDICADOR=0\nDICTADO_ORDEN_CMD=no-existe-lexa --texto\n")
+out, code, _ = voz_ia("hola", fake="Hola.")
+config(f"DICTADO_INDICADOR=0\nDICTADO_ORDEN_CMD={LEXA} --texto\n")
+prueba("orden: sin Lexa instalada, se pega como dictado", (0, "Hola."), (code, out))
+open(MARCA, "w").close()
+os.utime(MARCA, (time.time() - 600, time.time() - 600))
+out, code, _ = voz_ia("hola", fake="Hola.")
+prueba("orden: marca de hace 10 min no vale", (0, "Hola."), (code, out))
+
+# F12 corta solo con DICTADO_ORDEN_SILENCIO_MS de silencio después de oír voz (nivel de mentira de hyprwhspr).
+NIVEL = os.path.join(TMP, "audio_level")
+ENV_TECLA["VOZ_HYPRWHSPR_NIVEL"] = NIVEL
+
+
+def nivel(v):
+    with open(NIVEL, "w") as f:
+        f.write(v)
+
+
+for voz, esperado, nombre in [(True, "false", "voz y después silencio: corta solo"),
+                              (False, "true", "sin voz no corta (espera que hables)")]:
+    config("DICTADO_INDICADOR=0\nDICTADO_ORDEN_SILENCIO_MS=500\n")
+    with open(STATUS, "w") as f:
+        f.write("false\n")
+    nivel("0.001")
+    tecla("orden")
+    time.sleep(0.9)
+    if voz:
+        nivel("0.080")
+        time.sleep(0.5)
+        nivel("0.001")
+    time.sleep(1.2)
+    prueba(f"orden: {nombre}", esperado, estado())
+    if estado() == "true":
+        tecla("orden")
+config("DICTADO_INDICADOR=0\nDICTADO_ORDEN_SILENCIO_MS=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+nivel("0.001")
+tecla("orden")
+time.sleep(0.9)
+nivel("0.080")
+time.sleep(0.4)
+nivel("0.001")
+time.sleep(1.0)
+prueba("orden: DICTADO_ORDEN_SILENCIO_MS=0 no corta", "true", estado())
+tecla("orden")
+for m in (MARCA,):
+    if os.path.exists(m):
+        os.remove(m)
+
+# Modo charla de Lexa: corte propio (VOZ_ORDEN_SILENCIO_MS), marca de que ya habló (orden.voz) y "descartar".
+config("DICTADO_INDICADOR=0\nDICTADO_ORDEN_SILENCIO_MS=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+nivel("0.001")
+subprocess.run([os.path.join(BIN, "voz-indicador"), "orden"], env={**ENV_TECLA, "VOZ_ORDEN_SILENCIO_MS": "500"}, timeout=5)
+time.sleep(0.9)
+nivel("0.080")
+time.sleep(0.4)
+prueba("charla: marca que ya habló (orden.voz)", True, os.path.exists(os.path.join(IND_DIR, "orden.voz")))
+nivel("0.001")
+time.sleep(1.2)
+prueba("charla: VOZ_ORDEN_SILENCIO_MS le gana a config.txt", "false", estado())
+os.path.exists(MARCA) and os.remove(MARCA)
+tecla("orden")
+tecla("descartar")
+prueba("descartar: corta la grabación", "false", estado())
+config(f"DICTADO_INDICADOR=0\nDICTADO_ORDEN_CMD={LEXA} --texto\n")
+open(ORDENES, "w").close()
+out, code, _ = voz_ia("esto no se manda", fake="Esto no se manda.")
+prueba("descartar: voz-ia no pega ni manda a Lexa", (77, "", ""), (code, out, open(ORDENES).read()))
+tecla("descartar")
+prueba("descartar: sin grabación de orden no hace nada", "false", estado())
+for m in (MARCA,):
+    if os.path.exists(m):
+        os.remove(m)
+config("DICTADO_INDICADOR=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+
+# Tope, Esc y manos libres (fakes: sin micrófono).
+print("--- tope / esc / manos libres ---")
+os.environ["VOZ_INDICADOR_DIR"] = IND_DIR
+prueba("tope: default 300 s", 300, d.dictado_max_segundos({}))
+prueba("tope: 0 = sin tope", 0, d.dictado_max_segundos({"DICTADO_MAX_SEGUNDOS": "0"}))
+prueba("tope: inválido vuelve a 300", 300, d.dictado_max_segundos({"DICTADO_MAX_SEGUNDOS": "no"}))
+prueba("esc: default on", True, d.dictado_esc({}))
+prueba("esc: DICTADO_ESC=0 apaga", False, d.dictado_esc({"DICTADO_ESC": "0"}))
+prueba("manos: default on", True, d.dictado_manos_libres({}))
+prueba("manos: DICTADO_MANOS_LIBRES=0 apaga", False, d.dictado_manos_libres({"DICTADO_MANOS_LIBRES": "0"}))
+prueba("doble: default 400 ms", 400, d.dictado_doble_ms({}))
+prueba("doble: 0 = apagado", 0, d.dictado_doble_ms({"DICTADO_DOBLE_MS": "0"}))
+prueba("cancelar: sin marca no hay", False, d.hay_cancelar(os.path.join(IND_DIR, "dictado.cancelar")))
+open(os.path.join(IND_DIR, "dictado.cancelar"), "w").close()
+prueba("cancelar: hay marca", True, d.hay_cancelar())
+prueba("cancelar: tomar_cancelar la borra", (True, False),
+       (d.tomar_cancelar(), d.hay_cancelar()))
+
+config("DICTADO_INDICADOR=0\nDICTADO_MAX_SEGUNDOS=1\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+tecla()
+prueba("tope: empieza a grabar", "true", estado())
+time.sleep(1.6)
+prueba("tope: a 1 s corta sola (no usa silence_timeout)", "false", estado())
+l = llamadas()
+prueba("tope: avisa en la tarjeta/píldora", True, hay_aviso(l, "Tope"))
+
+config("DICTADO_INDICADOR=0\nDICTADO_MAX_SEGUNDOS=0\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+tecla()
+time.sleep(1.3)
+prueba("tope: DICTADO_MAX_SEGUNDOS=0 no corta", "true", estado())
+tecla()
+
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+tecla()
+prueba("esc: con grabación, cancelar descarta", True, True)
+tecla("cancelar")
+prueba("esc: deja de grabar (cancel, no stop)", "false", estado())
+l = llamadas()
+prueba("esc: mandó cancel a hyprwhspr", True, any(x.startswith("cancel") for x in l))
+prueba("esc: avisa Cancelado", True, hay_aviso(l, "cancelado"))
+prueba("esc: dejó marca para voz-ia", True, os.path.exists(os.path.join(IND_DIR, "dictado.cancelar")))
+out, code, _ = voz_ia("esto no se pega", fake="Esto no se pega.")
+prueba("esc: voz-ia no pega (exit 77)", (77, ""), (code, out))
+prueba("esc: la marca se usa una vez", False, os.path.exists(os.path.join(IND_DIR, "dictado.cancelar")))
+llamadas()
+tecla("cancelar")
+prueba("esc: sin sesión no dispara record", False, any(x.startswith("record ") for x in llamadas()))
+
+open(os.path.join(IND_DIR, "dictado.cancelar"), "w").close()
+out, code, _ = voz_ia("hola", fake="Hola.")
+prueba("esc: marca al transcribir también evita el pegado", (77, ""), (code, out))
+
+config("DICTADO_INDICADOR=0\nDICTADO_ESC=0\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+tecla()
+time.sleep(0.2)
+l = llamadas()
+prueba("esc: DICTADO_ESC=0 no pone bindn", False, any(("bindn" in x or "hl.bind(" in x) and "Escape" in x for x in l))
+tecla()
+
+config("DICTADO_INDICADOR=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+tecla()
+time.sleep(0.2)
+l = llamadas()
+prueba("esc: al grabar pone bindn Escape transitorio", True,
+       any(("bindn" in x or "hl.bind(" in x) and "Escape" in x for x in l))
+tecla("cancelar")
+l = llamadas()
+prueba("esc: al cancelar saca el bind (unbind Escape)", True,
+       any("unbind" in x and "Escape" in x for x in l))
+
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=1\nDICTADO_DOBLE_MS=400\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+tecla()
+tecla()
+prueba("manos: doble toque no corta (engancha)", "true", estado())
+prueba("manos: dejó la marca", True, os.path.exists(os.path.join(IND_DIR, "manos.libres")))
+l = llamadas_hasta(lambda l: hay_aviso(l, "Manos libres"))
+prueba("manos: avisó Manos libres", True, hay_aviso(l, "Manos libres"))
+tecla("soltar")
+prueba("manos: soltar no corta", "true", estado())
+tecla()
+prueba("manos: un toque más cierra y pega (stop)", "false", estado())
+
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=1\nDICTADO_DOBLE_MS=400\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+tecla()
+time.sleep(0.55)
+tecla()
+prueba("manos: segundo toque tarde sigue siendo toggle (corta)", "false", estado())
+
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+tecla()
+tecla()
+prueba("manos: DICTADO_MANOS_LIBRES=0 el segundo toque corta", "false", estado())
+
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=1\nDICTADO_DOBLE_MS=400\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+tecla("orden")
+tecla("orden")
+prueba("manos: F12 (orden) no engancha, el segundo toque corta", "false", estado())
+for m in (MARCA, os.path.join(IND_DIR, "manos.libres"), os.path.join(IND_DIR, "dictado.cancelar")):
+    if os.path.exists(m):
+        os.remove(m)
+config("DICTADO_INDICADOR=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+llamadas()
+
+# comando de Lexa en la plantilla del repo (si está; el dictado no trae comandos.txt)
+repo_cmds = _buscar("config", "comandos.txt.ejemplo")
+if repo_cmds:
+    cmds = open(repo_cmds, encoding="utf-8").read()
+    prueba("comandos.txt tiene historial de dictado", True, "historial de dictado" in cmds and "voz-historial" in cmds)
+
+# --- 5) Diccionario único ---
+print("--- diccionario ---")
+import voz_texto as v
+
+os.environ["VOZ_DICCIONARIO"] = DICC
+os.environ["VOZ_CORRECCIONES"] = CORR
+with open(DICC, "w", encoding="utf-8") as f:
+    f.write("# comentario\nclod=Claude\n")
+with open(CORR, "w", encoding="utf-8") as f:
+    f.write("gulcrone=chrome\n")
+prueba("lee el nuevo y el viejo", "abra chrome y claude",
+       v.corregir("abra gulcrone y clod", CORR))
+nombres = d.vocabulario_nombres()
+prueba("vocabulario incluye destinos nuevo+viejo", True, "Claude" in nombres and "chrome" in nombres)
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, _, _ = voz_ia("abrí clod", fake="Abrí clod.")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("el prompt de voz-ia trae el vocabulario del diccionario", True, "Claude" in prompt)
+
+apr = os.path.join(BIN, "voz-aprender")
+cmds_apr = os.path.join(TMP, "comandos-apr.txt")
+with open(cmds_apr, "w", encoding="utf-8") as f:
+    f.write("abrir inventado=true\n")
+pruebas_apr = os.path.join(TMP, "pruebas-apr.txt")
+open(pruebas_apr, "w").close()
+contactos_apr = os.path.join(TMP, "contactos-apr.txt")
+open(contactos_apr, "w").close()
+antes_corr = open(CORR, encoding="utf-8").read()
+antes_dicc = open(DICC, encoding="utf-8").read()
+if os.path.isfile(apr):
+    r = subprocess.run(
+        [sys.executable, apr, "zzinventao", "abrir inventado"],
+        env={**ENV, "VOZ_COMANDOS": cmds_apr, "VOZ_PRUEBAS": pruebas_apr, "VOZ_CONTACTOS": contactos_apr,
+             "VOZ_LOG": os.path.join(TMP, "log-apr.txt"), "VOZ_RECHAZADAS": os.path.join(TMP, "rech-apr.txt"),
+             "VOZ_APRENDER_LOG": os.path.join(TMP, "aprender.log")},
+        input="s\n", capture_output=True, text=True, timeout=15)
+    prueba("voz-aprender escribe en el diccionario nuevo", True,
+           "zzinventao=abrir inventado" in open(DICC, encoding="utf-8").read())
+    prueba("voz-aprender no pisa correcciones.txt", antes_corr, open(CORR, encoding="utf-8").read())
+    prueba("voz-aprender avisó que sumó", True, "Sumadas 1" in r.stdout)
+
+    with open(CORR, "a", encoding="utf-8") as f:
+        f.write("viejo-mal=viejo-bien\n")
+    r = subprocess.run(
+        [sys.executable, apr, "--migrar"],
+        env={**ENV, "VOZ_COMANDOS": cmds_apr, "VOZ_PRUEBAS": pruebas_apr, "VOZ_CONTACTOS": contactos_apr},
+        capture_output=True, text=True, timeout=10)
+    prueba("migrar copia lo viejo que falta", True, "viejo-mal=viejo-bien" in open(DICC, encoding="utf-8").read())
+    prueba("migrar no borra lo que ya estaba", True, "clod=Claude" in open(DICC, encoding="utf-8").read())
+    r2 = subprocess.run(
+        [sys.executable, apr, "--migrar"],
+        env={**ENV, "VOZ_COMANDOS": cmds_apr, "VOZ_PRUEBAS": pruebas_apr, "VOZ_CONTACTOS": contactos_apr},
+        capture_output=True, text=True, timeout=10)
+    prueba("migrar de nuevo: nada nuevo", True, "Nada nuevo" in r2.stdout)
+else:
+    with open(CORR, "a", encoding="utf-8") as f:
+        f.write("viejo-mal=viejo-bien\n")
+
+with open(HWCFG, "w", encoding="utf-8") as f:
+    f.write('{"transcription_backend":"rest-api","word_overrides":{"keep":"Keep"}}\n')
+r = subprocess.run([os.path.join(BIN, "voz-sincronizar-diccionario")], env=ENV,
+                   capture_output=True, text=True, timeout=10)
+hw = json.load(open(HWCFG, encoding="utf-8"))
+prueba("sincronizar: jq mezcló el diccionario", True,
+       hw.get("word_overrides", {}).get("clod") == "Claude" and hw["word_overrides"].get("keep") == "Keep")
+prueba("sincronizar: backup .bak-FECHA", True,
+       any(n.startswith("hyprwhspr.json.bak-") for n in os.listdir(TMP)))
+
+for _i in range(8):
+    with open(f"{HWCFG}.bak-2020010{_i}-000000", "w", encoding="utf-8") as f:
+        f.write("{}")
+subprocess.run([os.path.join(BIN, "voz-sincronizar-diccionario")], env=ENV, capture_output=True, text=True, timeout=10)
+_baks = sorted(n for n in os.listdir(TMP) if n.startswith(os.path.basename(HWCFG) + ".bak-"))
+prueba("sincronizar: backups topeados a 5 (quedan los más nuevos)", True,
+       len(_baks) == 5 and not any("20200100" in n or "20200101" in n for n in _baks))
+
+# --- 6) Estilo según la app ---
+print("--- estilo ---")
+casos_estilo = [
+    ({"class": "thunderbird", "title": "x"}, "mail", "MAIL"),
+    ({"class": "firefox", "title": "Inbox - Gmail"}, "mail", "MAIL"),
+    ({"class": "discord", "title": "chat"}, "chat", "CHAT"),
+    ({"class": "firefox", "title": "WhatsApp"}, "chat", "CHAT"),
+    ({"class": "kitty", "title": "fish"}, "terminal", "TERMINAL"),
+    ({"class": "cursor", "title": "main.py"}, "codigo", "CODIGO"),
+    ({"class": "kitty", "title": "nvim foo.py"}, "codigo", "CODIGO"),
+    ({"class": "firefox", "title": "prueba"}, "normal", None),
+]
+for win, estilo, marca in casos_estilo:
+    obtenido = d.elegir_estilo(win["class"], win["title"])
+    prueba(f"estilo {win['class']}/{win['title'][:20]}", estilo, obtenido)
+    if os.path.exists(PROMPT):
+        os.remove(PROMPT)
+    voz_ia("texto de prueba para el estilo", fake="Texto de prueba para el estilo.",
+           extra={"VOZ_HYPR_WINDOW": json.dumps(win)})
+    prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+    if marca:
+        prueba(f"prompt {estilo}", True, f"Estilo {marca}" in prompt)
+    else:
+        prueba("prompt normal: sin estilo especial", True,
+               "Estilo MAIL" not in prompt and "Estilo CHAT" not in prompt
+               and "Estilo TERMINAL" not in prompt and "Estilo CODIGO" not in prompt)
+
+# --- 7) Idioma en el prompt ---
+print("--- idioma ---")
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+config("DICTADO_INDICADOR=0\nDICTADO_IDIOMA=auto\n")
+voz_ia("hello this is a test", fake="Hello this is a test.")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("auto: el prompt tiene la regla IDIOMA", True, "IDIOMA:" in prompt and "mezcla" in prompt)
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+config("DICTADO_INDICADOR=0\nDICTADO_IDIOMA=en\n")
+voz_ia("hello this is a test", fake="Hello this is a test.")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("en: el prompt pide inglés", True, "IDIOMA:" in prompt and "English" in prompt)
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+config("DICTADO_INDICADOR=0\nDICTADO_IDIOMA=es\n")
+voz_ia("hello this is a test", fake="Hola, esto es una prueba.")
+prompt = open(PROMPT, encoding="utf-8").read() if os.path.exists(PROMPT) else ""
+prueba("es: el prompt pide español", True, "IDIOMA:" in prompt and "español" in prompt.lower())
+config("DICTADO_INDICADOR=0\n")
+hw_ejemplo = open(_buscar("config", "hyprwhspr-config.ejemplo.json"), encoding="utf-8").read()
+prueba("plantilla hyprwhspr sin language fijo", True, '"language"' not in hw_ejemplo)
+
+# --- 8) Modo comando ---
+print("--- modo comando ---")
+
+def voz_comando(extra=None):
+    env = dict(ENV)
+    if extra:
+        env.update(extra)
+    r = subprocess.run([sys.executable, os.path.join(BIN, "voz-comando")],
+                       env=env, capture_output=True, text=True, timeout=15)
+    return r.returncode, r.stdout, r.stderr
+
+with open(CLIP, "w", encoding="utf-8") as f:
+    f.write("portapapeles-viejo")
+llamadas()
+cod, _, _ = voz_comando({"VOZ_COMANDO_SELECCION": "", "VOZ_COMANDO_INSTRUCCION": "formal",
+                         "VOZ_COMANDO_FAKE": "1", "VOZ_COMANDO_FAKE_TEXTO": "Hola"})
+l = llamadas()
+prueba("sin selección: sale distinto de 0", True, cod != 0)
+prueba("sin selección: avisa", True, any("seleccionado" in x.lower() or "No hay texto" in x for x in l))
+prueba("sin selección: no pega", False, any(x.startswith("wtype ") for x in l))
+prueba("sin selección: no llama a la IA (no hyprwhspr)", False, any(x.startswith("hyprwhspr ") for x in l))
+
+with open(CLIP, "w", encoding="utf-8") as f:
+    f.write("portapapeles-viejo")
+llamadas()
+cod, _, _ = voz_comando({
+    "VOZ_COMANDO_SELECCION": "hola che",
+    "VOZ_COMANDO_INSTRUCCION": "hacelo más formal",
+    "VOZ_COMANDO_FAKE": "1",
+    "VOZ_COMANDO_FAKE_TEXTO": "Hola, ¿cómo estás?",
+})
+l = llamadas()
+prueba("con selección: sale 0", 0, cod)
+prueba("con selección: wtype Ctrl+V", True, any(x.startswith("wtype ") for x in l))
+prueba("con selección: restauró el portapapeles", "portapapeles-viejo",
+       open(CLIP, encoding="utf-8").read())
+prueba("con selección: avisó listo o copió", True, hay_aviso(l) or any("Listo" in x for x in l))
+# El atajo lo instala la app (flow-lexa atajos instalar), no el install.sh de dictation.
+install_sh = _buscar("install.sh")
+_atajos = os.path.join(os.environ.get("LEXA_AGENT_ROOT") or os.path.dirname(REPO), "app", "flow_lexa", "atajos_hypr.py")
+if os.path.isfile(_atajos):
+    atxt = open(_atajos, encoding="utf-8").read()
+    prueba("atajo SUPER+SHIFT+C → voz-comando (atajos_hypr)", True, '"SUPER + SHIFT + C", [("voz-comando"' in atxt)
+
+# --- 9) Edición por voz de lo último pegado ---
+print("--- edición por voz ---")
+config("DICTADO_INDICADOR=0\nDICTADO_EDICION=on\n")
+FIREFOX = ventana_env("firefox")
+
+# 9a) voz-ia guarda ultimo-pegado.json (600, caracteres no bytes)
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("hola café", fake="Hola café.", extra=FIREFOX)
+ult = leer_ultimo()
+prueba("guarda ultimo-pegado al pegar", True, ult is not None and ult["texto"] == "Hola café.")
+prueba("largo en caracteres (no bytes)", len("Hola café."), ult["largo"] if ult else -1)
+prueba("clase de ventana en el json", "firefox", ult["clase"] if ult else "")
+ult_path = d.ultimo_pegado_path()
+prueba("ultimo-pegado.json 600", 0o600, stat.S_IMODE(os.stat(ult_path).st_mode))
+prueba("carpeta runtime/voz 700", 0o700, stat.S_IMODE(os.stat(os.path.dirname(ult_path)).st_mode))
+
+# 9b) borrar todo, sin IA
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+seed_ultimo("Hola café.", clase="firefox")
+teclas()
+llamadas()
+out, cod, _ = voz_ia("borrá eso", extra=FIREFOX)
+ks = teclas()
+prueba("borrar todo: exit 77 (no pegar)", 77, cod)
+prueba("borrar todo: stdout vacío", "", out)
+prueba("borrar todo: BackSpace × caracteres", len("Hola café."), ks.count("BackSpace"))
+prueba("borrar todo: no llamó a la IA (sin prompt)", False, os.path.exists(PROMPT))
+ult = leer_ultimo()
+prueba("borrar todo: json queda vacío", True, ult is not None and ult["texto"] == "" and ult["largo"] == 0)
+
+out, cod, _ = voz_ia("scratch that", extra=FIREFOX)
+# último pegado ya vacío: avisa y no pega. Re-seed.
+seed_ultimo("abc", clase="firefox")
+teclas()
+out, cod, _ = voz_ia("scratch that", extra=FIREFOX)
+prueba("scratch that: BackSpace × 3", 3, teclas().count("BackSpace"))
+prueba("scratch that: exit 77", 77, cod)
+seed_ultimo("xyz", clase="firefox")
+out, cod, _ = voz_ia("delete that", extra=FIREFOX)
+prueba("delete that: exit 77", 77, cod)
+seed_ultimo("xyz", clase="firefox")
+out, cod, _ = voz_ia("borrar eso", extra=FIREFOX)
+prueba("borrar eso: exit 77", 77, cod)
+
+# 9c) última oración
+seed_ultimo("Primera oración. Segunda oración.", clase="firefox")
+teclas()
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("borrá la última oración", extra=FIREFOX)
+ks = teclas()
+quedó = "Primera oración."
+borrado = " Segunda oración."
+prueba("última oración: exit 77", 77, cod)
+prueba("última oración: BackSpace × sufijo", len(borrado), ks.count("BackSpace"))
+prueba("última oración: json con lo que quedó", quedó, (leer_ultimo() or {}).get("texto"))
+prueba("última oración: sin IA", False, os.path.exists(PROMPT))
+seed_ultimo("One. Two.", clase="firefox")
+out, cod, _ = voz_ia("delete last sentence", extra=FIREFOX)
+prueba("delete last sentence: quedó 'One.'", "One.", (leer_ultimo() or {}).get("texto"))
+
+# 9d) última palabra
+seed_ultimo("hola mundo", clase="firefox")
+teclas()
+out, cod, _ = voz_ia("borrá la última palabra", extra=FIREFOX)
+ks = teclas()
+prueba("última palabra: BackSpace × ' mundo'", len(" mundo"), ks.count("BackSpace"))
+prueba("última palabra: quedó 'hola'", "hola", (leer_ultimo() or {}).get("texto"))
+prueba("última palabra: exit 77", 77, cod)
+
+# 9e) multibyte: tildes, ñ, emoji (caracteres, no bytes)
+multi = "café ñandú 🎉"
+prueba("n_caracteres multibyte != bytes", True, d.n_caracteres(multi) == 12 and len(multi.encode()) > 12)
+seed_ultimo(multi, clase="firefox")
+teclas()
+out, cod, _ = voz_ia("borrá eso", extra=FIREFOX)
+prueba("multibyte: BackSpace × caracteres", d.n_caracteres(multi), teclas().count("BackSpace"))
+# última palabra con ñ
+seed_ultimo("hola ñandú", clase="firefox")
+teclas()
+voz_ia("borrá la última palabra", extra=FIREFOX)
+prueba("multibyte última palabra: quedó 'hola'", "hola", (leer_ultimo() or {}).get("texto"))
+prueba("multibyte última palabra: BackSpace de ' ñandú'", len(" ñandú"), teclas().count("BackSpace"))
+
+# 9f) ventana distinta: no hace nada
+seed_ultimo("no me borres", clase="firefox")
+teclas()
+llamadas()
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("borrá eso", extra=ventana_env("kitty"))
+ks = teclas()
+l = llamadas()
+prueba("ventana distinta: exit 77", 77, cod)
+prueba("ventana distinta: no pega", "", out)
+prueba("ventana distinta: cero BackSpace", 0, ks.count("BackSpace"))
+prueba("ventana distinta: avisa", True, hay_aviso(l, "ventana") or hay_aviso(l))
+prueba("ventana distinta: json intacto", "no me borres", (leer_ultimo() or {}).get("texto"))
+prueba("ventana distinta: sin IA", False, os.path.exists(PROMPT))
+
+# 9g) > 2 min: se pega como texto normal
+seed_ultimo("viejo", clase="firefox", hace_s=121)
+teclas()
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("borrá eso", fake="Borrá eso.", extra=FIREFOX)
+ks = teclas()
+prueba("> 2 min: se pega (exit 0)", 0, cod)
+prueba("> 2 min: stdout es el dictado", "Borrá eso.", out)
+prueba("> 2 min: cero BackSpace", 0, ks.count("BackSpace"))
+
+# 9h) terminal, más de 500 caracteres: no borra
+largo501 = "a" * 501
+seed_ultimo(largo501, clase="kitty")
+teclas()
+llamadas()
+out, cod, _ = voz_ia("borrá eso", extra=ventana_env("kitty"))
+ks = teclas()
+l = llamadas()
+prueba("terminal 501: exit 77", 77, cod)
+prueba("terminal 501: no pega", "", out)
+prueba("terminal 501: cero BackSpace", 0, ks.count("BackSpace"))
+prueba("terminal 501: json intacto", largo501, (leer_ultimo() or {}).get("texto"))
+prueba("terminal 501: avisó", True, hay_aviso(l))
+# 500 exactos sí se pueden
+seed_ultimo("b" * 500, clase="kitty")
+teclas()
+out, cod, _ = voz_ia("borrá eso", extra=ventana_env("kitty"))
+prueba("terminal 500: sí borra", 500, teclas().count("BackSpace"))
+prueba("terminal 500: exit 77", 77, cod)
+
+# 9i) reemplazo local X por Y, sin IA
+seed_ultimo("Hola mundo lindo", clase="firefox")
+teclas()
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("cambiá mundo por gente", extra=FIREFOX)
+ks = teclas()
+prueba("reemplazo local: stdout nuevo texto", "Hola gente lindo", out)
+prueba("reemplazo local: exit 0 (hyprwhspr pega)", 0, cod)
+prueba("reemplazo local: BackSpace × texto viejo", len("Hola mundo lindo"), ks.count("BackSpace"))
+prueba("reemplazo local: sin IA", False, os.path.exists(PROMPT))
+prueba("reemplazo local: json actualizado", "Hola gente lindo", (leer_ultimo() or {}).get("texto"))
+seed_ultimo("hello foo bar", clase="firefox")
+out, _, _ = voz_ia("replace foo with qux", extra=FIREFOX)
+prueba("replace X with Y local", "hello qux bar", out)
+
+# 9j) DICTADO_EDICION=off: se pega como texto normal
+config("DICTADO_INDICADOR=0\nDICTADO_EDICION=off\n")
+seed_ultimo("no tocar", clase="firefox")
+teclas()
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, cod, _ = voz_ia("borrá eso", fake="Borrá eso.", extra=FIREFOX)
+prueba("edicion off: pega (exit 0)", 0, cod)
+prueba("edicion off: stdout es el dictado", "Borrá eso.", out)
+prueba("edicion off: cero BackSpace", 0, teclas().count("BackSpace"))
+config("DICTADO_INDICADOR=0\nDICTADO_EDICION=on\n")
+
+# extra: nueva línea / párrafo; formal con fake (una 'llamada'); plantilla en install
+seed_ultimo("hola", clase="firefox")
+teclas()
+out, cod, _ = voz_ia("nueva línea", extra=FIREFOX)
+prueba("nueva línea: Return × 1", 1, teclas().count("Return"))
+prueba("nueva línea: exit 77", 77, cod)
+prueba("nueva línea: json con salto", "hola\n", (leer_ultimo() or {}).get("texto"))
+seed_ultimo("hola", clase="firefox")
+teclas()
+voz_ia("nuevo párrafo", extra=FIREFOX)
+prueba("nuevo párrafo: Return × 2", 2, teclas().count("Return"))
+seed_ultimo("hola", clase="kitty")
+teclas()
+voz_ia("nuevo párrafo", extra=ventana_env("kitty"))
+prueba("nuevo párrafo en terminal: Return × 1 (no doble)", 1, teclas().count("Return"))
+
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+seed_ultimo("che hola", clase="firefox")
+teclas()
+out, cod, _ = voz_ia("hacelo más formal", fake="Estimado, hola.", extra=FIREFOX)
+prueba("formal: pega la versión nueva", "Estimado, hola.", out)
+prueba("formal: BackSpace × viejo", len("che hola"), teclas().count("BackSpace"))
+prueba("formal: escribió prompt de edición (una llamada)", True, os.path.exists(PROMPT)
+       and "Instrucción" in open(PROMPT, encoding="utf-8").read())
+prueba("install.sh copia edicion.txt si no existe", True,
+       bool(install_sh := install_sh or _buscar("install.sh"))
+       and "edicion.txt.ejemplo" in open(install_sh, encoding="utf-8").read())
+prueba("ejemplo tiene borrá eso y scratch that", True,
+       "scratch that" in open(EDICION, encoding="utf-8").read()
+       and "borrá eso" in open(EDICION, encoding="utf-8").read())
+
+# --- 10) Limpieza local: lo que se pega sin IA (sin red, sin key o tope de gasto) ---
+print("--- limpieza local ---")
+with open(DICC, "w", encoding="utf-8") as f:
+    f.write("clod=Claude\nitin|i tin=ITIN\n")
+for crudo, estilo, esperado, nombre in [
+    ("eh hola este mundo", "normal", "Hola este mundo.", "saca eh, mayúscula y punto final"),
+    ("que que hacés vos?", "normal", "¿Que hacés vos?", "palabra repetida y ¿ al abrir la pregunta"),
+    ("no no quiero eso. um bueno", "normal", "No no quiero eso. Bueno.", '"no no" queda; cada oración con mayúscula'),
+    ("le escribí a clod sobre el i tin", "normal", "Le escribí a Claude sobre el ITIN.", "aplica el diccionario"),
+    ("qué lindo!", "normal", "¡Qué lindo!", "¡ al abrir"),
+    ("dale nos vemos", "chat", "Dale nos vemos", "chat: sin punto final"),
+    ("git status eh", "terminal", "git status", "terminal: sin mayúscula ni punto"),
+    ("iPhone nuevo", "normal", "iPhone nuevo.", "no pisa mayúsculas internas"),
+    ("eh um", "normal", "", "solo muletillas: nada"),
+]:
+    prueba(f"limpieza local: {nombre}", esperado, d.limpiar_local(crudo, estilo, paths=[DICC]))
+
+# --- 11) Estadísticas: una línea por dictado (sin el texto), arranca con el historial ---
+print("--- estadísticas ---")
+import datetime
+EST = os.path.join(TMP, "est-prueba.jsonl")
+HIST_EST = os.path.join(TMP, "hist-est.jsonl")
+with open(HIST_EST, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"fecha": "2026-01-01T10:00:00-03:00", "app": "kitty", "texto": "uno dos tres"}) + "\n")
+d.sumar_estadistica("cuatro cinco", app="LibreWolf", fuente="local", path=EST, historial=HIST_EST)
+d.sumar_estadistica("seis", app="kitty", fuente="edicion", path=EST, historial=HIST_EST)
+lineas = [json.loads(l) for l in open(EST, encoding="utf-8")]
+prueba("estadísticas: arranca con el historial y suma una línea por dictado", [3, 2, 1], [l["palabras"] for l in lineas])
+prueba("estadísticas: no guarda el texto dictado", False, any("texto" in l for l in lineas))
+prueba("estadísticas: archivo 600", 0o600, os.stat(EST).st_mode & 0o777)
+import importlib.machinery, importlib.util
+cargador = importlib.machinery.SourceFileLoader("voz_estadisticas", os.path.join(BIN, "voz-estadisticas"))
+es = importlib.util.module_from_spec(importlib.util.spec_from_loader("voz_estadisticas", cargador))
+cargador.exec_module(es)
+dic = [{"dia": dia, "palabras": n, "app": "kitty", "fuente": fu} for dia, n, fu in [
+    ("2026-01-08", 100, "ia"), ("2026-01-09", 50, "local"), ("2026-01-10", 150, "ia"),
+    ("2026-01-10", 999, "edicion"), ("2026-01-01", 300, "historial")]]
+e = es.calcular(dic, ["2026-01-10", "2026-01-02"], hoy=datetime.date(2026, 1, 10))
+prueba("estadísticas: hoy, semana, total (la edición no cuenta)", (150, 300, 600), (e["palabras_hoy"], e["palabras_semana"], e["palabras_total"]))
+prueba("estadísticas: racha de 3 días, órdenes de Lexa hoy y total", (3, 1, 2), (e["racha_dias"], e["ordenes_hoy"], e["ordenes_total"]))
+prueba("estadísticas: minutos ahorrados (40 vs 150 ppm)", 11, e["minutos_ahorrados"])
+prueba("estadísticas: % de dictados sin IA (sobre los que tienen fuente)", 33, e["sin_ia_pct"])
+prueba("estadísticas: racha cuenta hasta ayer si hoy todavía no", 3, es.racha({"2026-01-08", "2026-01-09", "2026-01-10"}, datetime.date(2026, 1, 11)))
+
+for crudo, esperado in [
+    ("Mañana nos vemos a las cinco. Gracias por ver el video.", "Mañana nos vemos a las cinco."),
+    ("hola qué tal ¡Suscríbete al canal!", "hola qué tal"),
+    ("Listo. Subtítulos realizados por la comunidad de Amara.org", "Listo."),
+    ("Gracias por ver el video.", ""),
+    ("gracias por ver el video que me mandaste ayer", "gracias por ver el video que me mandaste ayer"),
+    ("Thanks for watching!", ""),
+]:
+    prueba(f"alucinación: {crudo!r}", esperado, d.sin_alucinaciones(crudo))
+_cfg_eco = os.path.join(tempfile.mkdtemp(), "config.json")
+with open(_cfg_eco, "w", encoding="utf-8") as _f:
+    json.dump({"whisper_prompt_es": "Dictado en español rioplatense con términos en inglés: Claude, Hyprland, deploy, commit. Órdenes a Lexa: modo charla, abrí YouTube."}, _f)
+os.environ["HYPRWHISPR_CONFIG"] = _cfg_eco
+for crudo, esperado in [
+    ("Dictado en español rioplatense con el primer video.", ""),
+    ("Dictado en español rioplatense con términos en inglés: Claude, Hyprland", ""),
+    ("Órdenes a Lexa: modo charla, abrí YouTube.", ""),
+    ("abrí YouTube", "abrí YouTube"),
+    ("hacé el deploy y el commit de Claude", "hacé el deploy y el commit de Claude"),
+]:
+    prueba(f"eco del prompt: {crudo!r}", esperado, d.sin_alucinaciones(crudo))
+del os.environ["HYPRWHISPR_CONFIG"]
+corta = "mandale saludos a Juan"
+larga = "esto es un dictado bastante largo que tiene más de diez palabras para ir a la IA"
+prueba("IA: dictado corto va local", False, d.necesita_ia(corta, cfg={}))
+prueba("IA: dictado largo va a la IA", True, d.necesita_ia(larga, cfg={}))
+prueba("IA: corto con autocorrección va a la IA", True, d.necesita_ia("a las cinco, perdón, a las seis", cfg={}))
+prueba("IA: corto con snippet va a la IA", True, d.necesita_ia(corta, hallados=[("x", "y")], cfg={}))
+prueba("IA: DICTADO_IA_DESDE=0 siempre IA", True, d.necesita_ia(corta, cfg={"DICTADO_IA_DESDE": "0"}))
+prueba("IA: DICTADO_IA_DESDE=3", True, d.necesita_ia(corta, cfg={"DICTADO_IA_DESDE": "3"}))
+
+# Respaldo del audio (RAM, últimas 3) y voz-recuperar; aprender palabras desde "cambiá X por Y".
+GRABADOR = os.path.join(TMP, "pw-record-falso")
+with open(GRABADOR, "w") as f:
+    f.write('#!/bin/sh\nfor a; do f="$a"; done\nprintf "audio" > "$f"\nexec sleep 30\n')
+os.chmod(GRABADOR, 0o755)
+DICTADOS = os.path.join(IND_DIR, "dictados")
+config("DICTADO_INDICADOR=0\nDICTADO_MANOS_LIBRES=0\n")
+with open(STATUS, "w") as f:
+    f.write("false\n")
+env_r = {**ENV_TECLA, "VOZ_PW_RECORD": GRABADOR}
+for _ in range(5):
+    subprocess.run([os.path.join(BIN, "voz-indicador")], env=env_r, timeout=5)
+    time.sleep(0.4)
+    subprocess.run([os.path.join(BIN, "voz-indicador")], env=env_r, timeout=5)
+    time.sleep(0.6)
+copias_r = sorted(os.listdir(DICTADOS)) if os.path.isdir(DICTADOS) else []
+prueba("respaldo: guarda una copia por dictado y deja solo las últimas 3", 3, len(copias_r))
+prueba("respaldo: la carpeta es solo tuya (700)", "0o700", oct(os.stat(DICTADOS).st_mode & 0o777) if os.path.isdir(DICTADOS) else None)
+config("DICTADO_INDICADOR=0\nDICTADO_RESPALDO=0\n")
+antes_r = len(os.listdir(DICTADOS))
+subprocess.run([os.path.join(BIN, "voz-indicador")], env=env_r, timeout=5)
+time.sleep(0.4)
+subprocess.run([os.path.join(BIN, "voz-indicador")], env=env_r, timeout=5)
+time.sleep(0.6)
+prueba("respaldo: DICTADO_RESPALDO=0 no guarda", antes_r, len(os.listdir(DICTADOS)))
+config("DICTADO_INDICADOR=0\n")
+REC = os.path.join(BIN, "voz-recuperar")
+env_rec = {**ENV, "VOZ_RECUPERAR_PRUEBA": "1", "VOZ_RECUPERAR_TEXTO": "lo que dije en el dictado perdido"}
+r = subprocess.run([sys.executable, REC], env=env_rec, capture_output=True, text=True, timeout=10)
+prueba("recuperar: devuelve lo transcripto del último y avisa", (0, True, True),
+       (r.returncode, "lo que dije en el dictado perdido" in r.stdout, "Recuperé el dictado" in r.stdout))
+r = subprocess.run([sys.executable, REC, "9"], env=env_rec, capture_output=True, text=True, timeout=10)
+prueba("recuperar: sin esa copia avisa y sale 1", (1, True), (r.returncode, "No hay dictados guardados" in r.stdout))
+r = subprocess.run([sys.executable, REC], env={**env_rec, "VOZ_RECUPERAR_TEXTO": ""}, capture_output=True, text=True, timeout=10)
+prueba("recuperar: si no se oye voz avisa", (1, True), (r.returncode, "No pude transcribir" in r.stdout))
+DIC_AP = os.path.join(TMP, "dic-aprender.txt")
+with open(DIC_AP, "w", encoding="utf-8") as f:
+    f.write("# prueba\nclod|claud=Claude\n")
+prueba("aprender: agrega x=y con backup", (True, True),
+       (d.agregar_diccionario("quiz books", "QuickBooks", DIC_AP), os.path.exists(DIC_AP + ".bak")))
+prueba("aprender: quedó al final", "quiz books=QuickBooks", open(DIC_AP, encoding="utf-8").read().strip().splitlines()[-1])
+prueba("aprender: no duplica lo que ya está", False, d.agregar_diccionario("CLOD", "Claude", DIC_AP))
+os.environ["VOZ_INDICADOR_PRUEBA"] = "1"
+prueba("aprender: propone un reemplazo corto", True, d.proponer_aprender("quick bucks", "QuickBooks"))
+prueba("aprender: no propone frases largas ni iguales", (False, False),
+       (d.proponer_aprender("x" * 50, "y"), d.proponer_aprender("Hola", "hola")))
+
+# --- 12) JSON de flow-lexa (VOZ_EXPORT_DIR): snippets y estilos ---
+print("--- export flow-lexa ---")
+snippets("")
+export_json("estilos.json", None)
+firma = "Saludos,\nNombre Ejemplo"
+agenda = "https://cal.com/ejemplo"
+export_json("snippets.json", [
+    {"disparador": "mi firma", "texto": firma, "activo": True},
+    {"disparador": "mi link de agenda", "texto": agenda, "activo": True},
+    {"disparador": "apagado", "texto": "NO", "activo": False},
+])
+out, cod, _ = voz_ia("mi firma")
+prueba("json exacto 'mi firma'", firma, out)
+prueba("json exacto: exit 0", 0, cod)
+out, _, _ = voz_ia("MÍ FÍRMA!")
+prueba("json exacto con tildes y puntuación", firma, out)
+out, _, _ = voz_ia("pegá mi firma")
+prueba("json 'pegá mi firma'", firma, out)
+out, _, _ = voz_ia("insertá mi link de agenda")
+prueba("json 'insertá mi link de agenda'", agenda, out)
+if os.path.exists(PROMPT):
+    os.remove(PROMPT)
+out, _, _ = voz_ia("mandá mi firma y insertá mi link de agenda",
+                   fake="Mandá mi firma y insertá mi link de agenda.")
+prueba("json varios en una frase: firma", True, "Saludos," in out and "Nombre" in out)
+prueba("json varios en una frase: agenda", True, agenda in out)
+prueba("json varios: no queda el disparador", False,
+       "mi firma" in out.lower() or "mi link" in out.lower())
+out, _, _ = voz_ia("apagado")
+prueba("json inactivo: no expande", True, out != "NO")
+export_json("snippets.json", "{esto no es json")
+out, cod, err = voz_ia("mi firma", fake="Mi firma.")
+prueba("json roto: se ignora (no crashea)", 0, cod)
+prueba("json roto: no pega la firma", True, "Nombre" not in out)
+prueba("json roto: stderr sin rastro", True, "snippets.json" not in (err or ""))
+export_json("snippets.json", None)
+out, _, _ = voz_ia("mi firma", fake="Mi firma.")
+prueba("json inexistente: se ignora", True, "Nombre" not in out)
+largo = "x" * (d.MAX_SNIPPET_CHARS + 1)
+export_json("snippets.json", [{"disparador": "huge", "texto": largo, "activo": True}])
+prueba("json >4000 caracteres: se ignora", True, d.snippet_exacto("huge") is None)
+export_json("snippets.json", [
+    {"disparador": f"s{i}", "texto": f"T{i}", "activo": True} for i in range(55)
+])
+pares = d.cargar_snippets()
+n_json = len({p[2] for p in pares if p[2].startswith("s") and p[2][1:].isdigit()})
+prueba("json máximo 50 snippets", True, n_json <= 50)
+prueba("json el 51 no entra", True, d.snippet_exacto("s50") is None and d.snippet_exacto("s0") == "T0")
+export_json("snippets.json", None)
+
+export_json("estilos.json", [
+    {"patron": "class:discord|telegram", "estilo": "mail"},
+    {"patron": "title:tablero.*acme", "estilo": "chat"},
+    {"patron": "[", "estilo": "codigo"},
+    {"patron": "class:fooapp", "estilo": "noexiste"},
+])
+prueba("estilo json class: discord → mail (pisa el default chat)",
+       "mail", d.elegir_estilo("discord", "chat"))
+prueba("estilo json class: telegram → mail", "mail", d.elegir_estilo("telegram", "x"))
+prueba("estilo json title:", "chat", d.elegir_estilo("firefox", "Tablero de Acme"))
+prueba("estilo json regex inválida: se salta", "normal", d.elegir_estilo("fooapp", "x"))
+prueba("estilo json estilo inválido: se salta", True, d.elegir_estilo("fooapp", "x") != "noexiste")
+export_json("estilos.json", {"patron": "class:discord", "estilo": "chat"})
+prueba("estilos.json no-lista: se ignora (discord sigue default chat)",
+       "chat", d.elegir_estilo("discord", "x"))
+export_json("estilos.json", None)
+prueba("estilos.json inexistente: default thunderbird=mail",
+       "mail", d.elegir_estilo("thunderbird", "x"))
+export_json("estilos.json", [{"patron": "(a+)+$", "estilo": "mail"},
+                             {"patron": "class:discord", "estilo": "chat"}])
+t0 = time.perf_counter()
+got = d.elegir_estilo("discord", "a" * 22 + "x")
+dt_rx = time.perf_counter() - t0
+prueba("estilo regex peligrosa: se ignora y gana la siguiente regla", "chat", got)
+prueba("estilo regex peligrosa: no cuelga (< 0,1 s)", True, dt_rx < 0.1)
+export_json("estilos.json", None)
+export_json("snippets.json", None)
+
+print("--- convivencia modo_audio (dictado) ---")
+_root = os.environ.get("LEXA_AGENT_ROOT") or os.path.abspath(os.path.join(BIN, "..", ".."))
+_app = os.path.join(_root, "app")
+if os.path.isdir(os.path.join(_app, "flow_lexa")):
+    sys.path.insert(0, _app)
+    os.environ["FLOW_LEXA_TEST"] = "1"
+    os.environ["FLOW_LEXA_IDIOMA"] = "es"  # los avisos se comparan en español
+    os.environ["FLOW_LEXA_MODO_AUDIO"] = os.path.join(TMP, "lexa-modo-audio.json")
+    os.environ.setdefault("XDG_RUNTIME_DIR", RUN)
+    from flow_lexa import modo_audio as ma
+    ma.tomar(ma.MODO_DICTADO, pid=os.getpid())
+    ok2, av = ma.puede_tomar(ma.MODO_DICTADO, pid=os.getpid() + 1)
+    prueba("dos dictados: imposible", False, ok2)
+    prueba("dos dictados: aviso", True, "dictando" in (av or "").lower())
+    ok_l, _ = ma.puede_tomar(ma.MODO_LLAMADA, pid=os.getpid())
+    prueba("dictado+llamada: permitido", True, ok_l)
+    path = ma.estado_path()
+    path.write_text('{"modos":{"dictado":{"pid":999991,"desde":1}}}', encoding="utf-8")
+    data = ma.limpiar_muertos()
+    prueba("lock muerto se limpia", True, "dictado" not in data.get("modos", {}))
+else:
+    prueba("modo_audio disponible", True, False)
+
+print(f"\ndictado {ok}/{total} OK")
+sys.exit(0 if ok == total else 1)

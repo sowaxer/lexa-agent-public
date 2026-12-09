@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Órdenes básicas del sistema, 0 tokens. Usan lo que haya instalado y si falta, lo dicen.
+
+  voz-sistema captura [region]      guarda una captura en ~/Pictures/Screenshots y la copia al portapapeles (grim)
+  voz-sistema brillo subir|bajar    brillo de la pantalla +/-10% (brightnessctl)
+
+Pruebas: VOZ_SISTEMA_PRUEBA=1 no ejecuta ni habla, imprime el comando que habría corrido.
+"""
+import datetime
+import os
+import shutil
+import subprocess
+import sys
+
+PRUEBA = os.environ.get("VOZ_SISTEMA_PRUEBA") == "1"
+BIN = os.path.dirname(os.path.realpath(__file__))
+
+
+def decir(msg):
+    print(msg)
+    if PRUEBA:
+        return
+    hablar = shutil.which("voz-hablar") or os.path.join(BIN, "voz-hablar")
+    try:
+        subprocess.Popen([hablar, msg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def correr(cmd):
+    if PRUEBA:
+        print("corro:", " ".join(cmd))
+        return 0
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode
+
+
+def captura(region):
+    if not shutil.which("grim"):
+        decir("No tengo grim instalado para sacar capturas.")
+        return 1
+    carpeta = os.path.expanduser("~/Pictures/Screenshots")
+    archivo = os.path.join(carpeta, datetime.datetime.now().strftime("captura-%Y%m%d-%H%M%S.png"))
+    geom = []
+    if region:
+        if not shutil.which("slurp"):
+            decir("No tengo slurp para elegir una zona.")
+            return 1
+        if PRUEBA:
+            geom = ["-g", "<zona>"]
+        else:
+            r = subprocess.run(["slurp"], capture_output=True, text=True)
+            if r.returncode != 0 or not r.stdout.strip():
+                return 1  # canceló la selección
+            geom = ["-g", r.stdout.strip()]
+    if not PRUEBA:
+        os.makedirs(carpeta, exist_ok=True)
+    if correr(["grim"] + geom + [archivo]) != 0:
+        decir("No pude sacar la captura.")
+        return 1
+    if shutil.which("wl-copy"):
+        if PRUEBA:
+            print("corro: wl-copy <", archivo)
+        else:
+            with open(archivo, "rb") as f:
+                subprocess.run(["wl-copy", "--type", "image/png"], stdin=f, stderr=subprocess.DEVNULL)
+    decir("Listo, saqué la captura.")
+    return 0
+
+
+def brillo(sentido):
+    if not shutil.which("brightnessctl"):
+        decir("No tengo brightnessctl instalado para cambiar el brillo.")
+        return 1
+    return correr(["brightnessctl", "set", "10%+" if sentido == "subir" else "10%-"])
+
+
+def main(argv):
+    if argv[:1] == ["captura"]:
+        return captura(argv[1:2] == ["region"])
+    if argv[:1] == ["brillo"] and argv[1:2] in (["subir"], ["bajar"]):
+        return brillo(argv[1])
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

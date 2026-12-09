@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# Clima nivel 0 (sin LLM): Open-Meteo + geocoding. 0 tokens.
+# Uso: voz-clima ["Denver" | "clima en Denver" | "va a llover mañana"]
+# LEXA_CIUDAD (sin default: si falta pide la ciudad), LEXA_CLIMA_UNIDAD=C|F (default C salvo locale en_US). Habla con voz-hablar.
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import unquote_plus
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_path  # noqa: F401
+
+
+def _servicio() -> Path | None:
+    import voz_repo
+    return voz_repo.dir_servicio("lexa_bot/clima.py")
+
+
+def _clima_mod():
+    s = _servicio()
+    if s is None:
+        raise RuntimeError("No encuentro service/lexa_bot/clima.py (LEXA_AGENT_ROOT).")
+    sp = str(s)
+    if sp not in sys.path:
+        sys.path.insert(0, sp)
+    from lexa_bot import clima  # type: ignore
+    return clima
+
+
+def hablar(texto: str) -> None:
+    if os.environ.get("VOZ_CLIMA_PRUEBA") == "1" or os.environ.get("VOZ_HABLA_PRUEBA") == "1":
+        print(f"[hablaría] {texto}")
+        return
+    if os.path.exists(os.environ.get("VOZ_MODO_CLASE") or os.path.expanduser("~/.cache/voz/modo-clase")):
+        return
+    exe = os.environ.get("VOZ_HABLAR") or os.path.expanduser("~/.local/bin/voz-hablar")
+    try:
+        subprocess.Popen([exe, texto], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ datos para la barra (--json)
+# Misma fuente que el servicio (Open-Meteo + geocoding). Solo se usa con --json y solo si el servicio no trae "horas".
+GEO = "https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=es&format=json"
+PRONO = ("https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&timezone=auto&forecast_days=2"
+         "&current=temperature_2m,apparent_temperature,weather_code"
+         "&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min{unidad}")
+WMO = {0: "Despejado", 1: "Mayormente despejado", 2: "Parcialmente nublado", 3: "Nublado", 45: "Niebla", 48: "Niebla",
+       51: "Llovizna", 53: "Llovizna", 55: "Llovizna", 56: "Llovizna helada", 57: "Llovizna helada", 61: "Lluvia débil",
+       63: "Lluvia", 65: "Lluvia fuerte", 66: "Lluvia helada", 67: "Lluvia helada", 71: "Nieve", 73: "Nieve", 75: "Nieve",
+       77: "Nieve", 80: "Chaparrones", 81: "Chaparrones", 82: "Chaparrones fuertes", 85: "Nevadas", 86: "Nevadas",
+       95: "Tormenta", 96: "Tormenta con granizo", 99: "Tormenta con granizo"}
+
+
+def _http_json(url: str, timeout: float = 6.0):
+    """GET → JSON (None si falla). Se reemplaza en las pruebas."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _ciudad_def() -> str:
+    try:
+        return _clima_mod().ciudad_default()
+    except Exception:
+        return os.environ.get("LEXA_CIUDAD", "")
+
+
+def _ciudad(texto: str) -> str:
+    t = (texto or "").strip()
+    low = t.lower()
+    for pre in ("clima en ", "el clima en ", "tiempo en "):
+        if low.startswith(pre):
+            return t[len(pre):].strip()
+    return t if t and len(t.split()) <= 3 and not any(w in low for w in ("llover", "llueve", "mañana", "hoy", "clima")) \
+        else _ciudad_def()
+
+
+def datos_extendidos(pron: dict, horas: int = 6) -> dict | None:
+    """Respuesta de Open-Meteo → {temp, sensacion, cond, max, min, lluvia, horas: [{h, temp, lluvia}], aviso}.
+    Las horas arrancan en la hora actual del lugar (las de 'hourly' vienen en hora local con timezone=auto)."""
+    try:
+        cur, hr, dl = pron["current"], pron["hourly"], pron["daily"]
+        ahora = str(cur["time"])[:13]                                   # 'AAAA-MM-DDTHH'
+        i0 = next(i for i, t in enumerate(hr["time"]) if str(t)[:13] >= ahora)
+        fila = []
+        for i in range(i0, min(i0 + horas, len(hr["time"]))):
+            fila.append({"h": str(hr["time"][i])[11:13], "temp": int(round(hr["temperature_2m"][i])),
+                         "lluvia": int(hr["precipitation_probability"][i] or 0)})
+        d = {"temp": int(round(cur["temperature_2m"])), "sensacion": int(round(cur.get("apparent_temperature", cur["temperature_2m"]))),
+             "cond": WMO.get(int(cur.get("weather_code", -1)), ""), "max": int(round(dl["temperature_2m_max"][0])),
+             "min": int(round(dl["temperature_2m_min"][0])), "lluvia": max((h["lluvia"] for h in fila), default=0), "horas": fila}
+    except (KeyError, IndexError, TypeError, ValueError, StopIteration):
+        return None
+    moja = next((h for h in fila if h["lluvia"] >= 50), None)
+    d["aviso"] = f"Lluvia probable a las {int(moja['h'])}." if moja else ("Sin lluvia en las próximas horas." if fila else "")
+    return d
+
+
+def _unidad() -> str:
+    try:
+        return _clima_mod().unidad_temp()
+    except Exception:
+        return "fahrenheit" if os.environ.get("LEXA_CLIMA_UNIDAD", "C").upper() == "F" else "celsius"
+
+
+def consultar_extendido(texto: str) -> dict | None:
+    from urllib.parse import quote
+    ciudad = _ciudad(texto)
+    if not ciudad:          # sin ciudad configurada no se inventa una
+        return None
+    geo = _http_json(GEO.format(q=quote(ciudad)))
+    try:
+        lugar = geo["results"][0]
+    except (TypeError, KeyError, IndexError):
+        return None
+    unidad = "&temperature_unit=fahrenheit" if _unidad() == "fahrenheit" else ""
+    pron = _http_json(PRONO.format(lat=lugar["latitude"], lon=lugar["longitude"], unidad=unidad))
+    return datos_extendidos(pron) if isinstance(pron, dict) else None
+
+
+def main() -> int:
+    como_json = "--json" in sys.argv[1:]
+    args = [unquote_plus(a) for a in sys.argv[1:] if a != "--json"]
+    texto = " ".join(args).strip()
+    try:
+        clima = _clima_mod()
+        mi = clima.extraer_mi_ciudad(texto) if hasattr(clima, "extraer_mi_ciudad") else ""
+        if mi:
+            clima.guardar_ciudad(mi)
+            frase = (f"Done, your city is {mi}." if texto.lower().lstrip().startswith(("my city", "i live"))
+                     else f"Listo, tu ciudad es {mi}.")
+        else:
+            frase = clima.consultar_frase(texto)
+    except Exception as e:
+        msg = f"No pude consultar el clima: {e}"
+        print(msg, file=sys.stderr)
+        if not como_json:
+            hablar(msg)
+        return 1
+    if como_json:       # solo lee: no habla. "frase" es la misma del modo texto; "datos" si el servicio los da
+        d = {"frase": frase, "ciudad": _ciudad_def(), "unidad": "F" if _unidad() == "fahrenheit" else "C"}
+        try:
+            datos = clima.consultar_datos(texto) if hasattr(clima, "consultar_datos") else None
+            if isinstance(datos, dict):
+                d["datos"] = datos
+        except Exception:
+            pass
+        if not (d.get("datos") or {}).get("horas"):        # la barra necesita temp, máx/mín y 6 horas con % de lluvia
+            try:
+                ext = consultar_extendido(texto)
+            except Exception:
+                ext = None
+            if ext:
+                d["datos"] = dict(ext, **{k: v for k, v in (d.get("datos") or {}).items() if v is not None})
+        print(json.dumps(d, ensure_ascii=False))
+        return 0
+    print(frase)
+    hablar(frase)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

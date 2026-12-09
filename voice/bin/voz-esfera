@@ -1,0 +1,1975 @@
+#!/usr/bin/env python3
+"""Esfera residente de Lexa: burbuja de vidrio blanca sobre Hyprland (gtk4-layer-shell).
+
+Capa OVERLAY, namespace lexa-esfera, ~64 px, sin foco de teclado.
+Estado en $XDG_RUNTIME_DIR/voz/esfera.estado; posición en ~/.config/voz/esfera.pos.
+  voz-esfera                 abre (un solo proceso)
+  voz-esfera --cerrar        cierra la instancia
+  voz-esfera --alternar      abre o cierra (el atajo de teclado)
+  voz-esfera --estado ESTADO escribe el archivo de estado
+  voz-esfera --prueba        JSON (sin ventana) para tests
+"""
+from __future__ import annotations
+
+import gc
+import json
+import math
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    from voz_formato import bloques_visibles
+except ImportError:  # sin el módulo: todo el texto como un párrafo
+    def bloques_visibles(texto):
+        return [("p", texto)] if (texto or "").strip() else []
+
+TAM = 64
+MARGEN_DIBUJO = 18  # sombra + ondas fuera del círculo
+ANCHO = 168   # tarjeta glass (+20 %)
+ALTO = 192
+LADO = ANCHO   # compat (--prueba)
+ESFERA_R = 35.0   # radio de la esfera dentro de la tarjeta
+MARGEN_PANTALLA = 24
+DRAG_UMBRAL = 4
+ISLA_EXTRA = 340   # lo que crece la tarjeta para escribir el aviso
+ISLA_ABRIR, ISLA_CERRAR = 0.32, 0.24   # segundos de la animación
+ISLA_FUENTE = "Figtree 16"
+ISLA_ALTO_MAX = 620   # un texto largo la hace crecer hasta acá
+ISLA_BOTON_ALTO = 40
+NS = "lexa-esfera"
+APP_ID = "ar.lexa.esfera"
+ESTADOS = ("reposo", "escuchando", "pensando", "hablando", "dictando", "listo")
+ESTADOS_BASE = ESTADOS[:5]   # los 5 de siempre; "listo" = terminó algo y nadie lo vio (halo lavanda)
+# Píldora (por defecto arriba al centro): chica y algo transparente en reposo; crece a la tarjeta al escuchar/pensar/hablar.
+PILDORA_W, PILDORA_W_ETIQ, PILDORA_H = 96, 140, 30
+PILDORA_Y = 14                 # margen arriba dentro de la ventana (el halo respira ahí)
+PILDORA_VENTANA_H = 58         # alto de la ventana en reposo; el ancho es el de la tarjeta (ANCHO)
+MARGEN_ARRIBA_PANTALLA = 8
+ESTADOS_TARJETA = ("pensando", "hablando", "dictando")   # + escuchando de charla (la orden de F12 queda en la píldora)
+CRECER_S, ACHICAR_S, RETENER_S = 0.30, 0.55, 1.1
+HECHO_S = 1.4                  # "hecho" de F12, breve
+LISTO_S, LISTO_ENTRA_S, LISTO_APAGA_S, LISTO_HOVER_S = 8.0, 0.4, 2.0, 1.0
+CLIC_DEFAULT = "voz --f12"
+SOMBRA = (0x14 / 255, 0x14 / 255, 0x1A / 255)  # casi negro neutro
+# Paleta: negro/gris + lavanda. #CDBEFA sobre fondo oscuro (el de la píldora); #2A2145 es el mismo lavanda para fondo claro.
+LAVANDA_OSCURO = (0xCD / 255, 0xBE / 255, 0xFA / 255)
+LAVANDA_CLARO = (0x2A / 255, 0x21 / 255, 0x45 / 255)
+GRIS = (0x8A / 255, 0x8A / 255, 0x92 / 255)
+
+CSS = """
+window.lexa-esfera {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}
+"""
+
+
+# --- rutas -------------------------------------------------------------------
+
+def runtime_voz_dir():
+    run = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/voz/run")
+    return os.path.join(run, "voz")
+
+
+def path_aviso():
+    return os.path.join(runtime_voz_dir(), "esfera.aviso")
+
+
+def path_pid():
+    return os.path.join(runtime_voz_dir(), "esfera.pid")
+
+
+def path_pid_aviso():
+    return os.path.join(runtime_voz_dir(), "esfera-aviso.pid")
+
+
+def path_estado():
+    return os.path.join(runtime_voz_dir(), "esfera.estado")
+
+
+def config_voz_dir():
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "voz")
+
+
+def path_pos():
+    return os.path.join(config_voz_dir(), "esfera.pos")
+
+
+def asegurar_runtime():
+    d = runtime_voz_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+# --- posición ----------------------------------------------------------------
+
+def parsear_posicion(xs, ys):
+    try:
+        if xs is None or ys is None or str(xs).strip() == "" or str(ys).strip() == "":
+            return None
+        return int(xs), int(ys)
+    except (TypeError, ValueError):
+        return None
+
+
+def parsear_posicion_xy(s):
+    s = str(s or "").strip()
+    if "," not in s:
+        return None
+    a, b = s.split(",", 1)
+    return parsear_posicion(a, b)
+
+
+def clamp_posicion(x, y, mon_w, mon_h, pill_w, pill_h):
+    try:
+        x, y = int(round(float(x))), int(round(float(y)))
+        mon_w, mon_h = int(mon_w), int(mon_h)
+        pill_w, pill_h = int(pill_w), int(pill_h)
+    except (TypeError, ValueError):
+        return 0, 0
+    max_x = max(0, mon_w - pill_w)
+    max_y = max(0, mon_h - pill_h)
+    return max(0, min(x, max_x)), max(0, min(y, max_y))
+
+
+def leer_posicion():
+    try:
+        with open(path_pos(), encoding="utf-8") as f:
+            return parsear_posicion_xy(f.read())
+    except OSError:
+        return None
+
+
+def guardar_posicion(x, y):
+    path = path_pos()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{int(x)},{int(y)}\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return int(x), int(y)
+
+
+def posicion_default(mon_w, mon_h, w, h):
+    """Arriba al centro del monitor (píldora), a MARGEN_ARRIBA_PANTALLA del borde de arriba."""
+    try:
+        mon_w, mon_h, w, h = int(mon_w), int(mon_h), int(w), int(h)
+    except (TypeError, ValueError):
+        return MARGEN_PANTALLA, MARGEN_ARRIBA_PANTALLA
+    return max(0, (mon_w - w) // 2), MARGEN_ARRIBA_PANTALLA
+
+
+def es_arrastre(dx, dy, umbral=DRAG_UMBRAL):
+    try:
+        dx, dy, umbral = float(dx), float(dy), float(umbral)
+    except (TypeError, ValueError):
+        return False
+    return math.hypot(dx, dy) >= umbral
+
+
+# --- estado / pid ------------------------------------------------------------
+
+def normalizar_estado(s):
+    e = str(s or "").strip().lower()
+    return e if e in ESTADOS else "reposo"
+
+
+def leer_estado_archivo(path=None):
+    path = path or path_estado()
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+        if not raw:
+            return "reposo"
+        return normalizar_estado(raw.split()[0])
+    except OSError:
+        return "reposo"
+
+
+def escribir_estado(estado):
+    e = normalizar_estado(estado)
+    asegurar_runtime()
+    path = path_estado()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(e + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return e
+
+
+def leer_pid(path=None):
+    path = path or path_pid()
+    try:
+        with open(path, encoding="utf-8") as f:
+            t = f.read().strip()
+        pid = int(t)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def es_voz_esfera(pid):
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            raw = f.read()
+        if not raw:
+            return False
+        cmd = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+        return "voz-esfera" in cmd
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _vivo(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _unlink(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def guardar_pid():
+    asegurar_runtime()
+    path = path_pid()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()) + "\n")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def borrar_pid_si_mio():
+    path = path_pid()
+    if leer_pid(path) == os.getpid():
+        _unlink(path)
+
+
+def ya_hay_esfera():
+    pid = leer_pid()
+    if pid is None:
+        _unlink(path_pid())
+        return False
+    if pid == os.getpid():
+        return False
+    if es_voz_esfera(pid) and _vivo(pid):
+        return True
+    _unlink(path_pid())
+    return False
+
+
+def cerrar_esfera():
+    path = path_pid()
+    pid = leer_pid(path)
+    if pid is None:
+        _unlink(path)
+        return 0
+    if pid == os.getpid():
+        return 0
+    if es_voz_esfera(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not _vivo(pid):
+                break
+            time.sleep(0.05)
+    _unlink(path)
+    return 0
+
+
+def cortar_isla_suelta():
+    """Al prender la burbuja, la que abrió un aviso se va: los que esperan respuesta vuelven a preguntar."""
+    pid = leer_pid(path_pid_aviso())
+    if pid and pid != os.getpid() and es_voz_esfera(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def registrar_fallos():
+    """Si la burbuja se muere de golpe (GTK, Wayland, memoria), que quede escrito por qué en esfera.err."""
+    import atexit
+    import faulthandler
+    try:
+        asegurar_runtime()
+        f = open(os.path.join(os.path.dirname(path_pid()), "esfera.err"), "a", buffering=1, encoding="utf-8")
+        os.dup2(f.fileno(), 2)
+        faulthandler.enable(f)
+        sello = lambda que: f.write(f"{time.strftime('%F %T')} pid={os.getpid()} {que}\n")
+        sello(f"abre {sys.argv[1:]}")
+        atexit.register(sello, "cierra normal")
+        registrar_fallos.archivo = f  # que no lo cierre el recolector
+    except OSError:
+        pass
+
+
+def lanzar_oido():
+    """voz-escucha vive lo mismo que la burbuja: si no está instalado, la burbuja igual se ve."""
+    ruta = os.path.join(os.path.dirname(os.path.realpath(__file__)), "voz-escucha")
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    env["VOZ_ESFERA_PID"] = str(os.getpid())
+    try:
+        return subprocess.Popen([ruta], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, env=env)
+    except OSError:
+        return None
+
+
+def cortar_oido(oido):
+    if oido is None:
+        return
+    oido.terminate()   # sin esperarlo: la ventana se cierra ya; voz-escucha termina solo
+
+
+# --- hypr / gdk helpers ------------------------------------------------------
+
+def _cursor_socket():
+    """Pregunta directo al socket de Hyprland: unas 100 veces más rápido que lanzar hyprctl."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        return None
+    ruta = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "hypr", sig, ".socket.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.05)
+            s.connect(ruta)
+            s.sendall(b"j/cursorpos")
+            datos = json.loads(s.recv(256))
+        return float(datos["x"]), float(datos["y"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _cursor_hyprctl():
+    try:
+        r = subprocess.run(
+            ["hyprctl", "cursorpos"],
+            capture_output=True, text=True, timeout=0.15, check=False,
+        )
+        s = (r.stdout or "").strip().replace(" ", "")
+        if r.returncode == 0 and "," in s:
+            a, b = s.split(",", 1)
+            return float(a), float(b)
+    except Exception:
+        pass
+    return None
+
+
+def cursor_global():
+    return _cursor_socket() or _cursor_hyprctl()
+
+
+def monitor_tam_gdk(Gdk, win=None):
+    display = Gdk.Display.get_default()
+    if display is None:
+        return 1920, 1080
+    mon = None
+    try:
+        if win is not None:
+            surf = win.get_surface()
+            if surf is not None:
+                mon = display.get_monitor_at_surface(surf)
+    except Exception:
+        mon = None
+    if mon is None:
+        try:
+            mons = display.get_monitors()
+            if mons.get_n_items() > 0:
+                mon = mons.get_item(0)
+        except Exception:
+            mon = None
+    if mon is None:
+        return 1920, 1080
+    geo = mon.get_geometry()
+    return int(geo.width), int(geo.height)
+
+
+def aplicar_posicion_libre(Gtk4LayerShell, Edge, win, x, y):
+    Gtk4LayerShell.set_anchor(win, Edge.TOP, True)
+    Gtk4LayerShell.set_anchor(win, Edge.LEFT, True)
+    Gtk4LayerShell.set_anchor(win, Edge.BOTTOM, False)
+    Gtk4LayerShell.set_anchor(win, Edge.RIGHT, False)
+    Gtk4LayerShell.set_margin(win, Edge.TOP, max(0, int(y)))
+    Gtk4LayerShell.set_margin(win, Edge.LEFT, max(0, int(x)))
+    Gtk4LayerShell.set_margin(win, Edge.BOTTOM, 0)
+    Gtk4LayerShell.set_margin(win, Edge.RIGHT, 0)
+
+
+def set_cursor(widget, nombre):
+    try:
+        widget.set_cursor_from_name(nombre)
+    except Exception:
+        pass
+
+
+def clic_comando():
+    return (os.environ.get("VOZ_ESFERA_CLIC") or CLIC_DEFAULT).strip() or CLIC_DEFAULT
+
+
+def ejecutar_clic():
+    try:
+        # Sin shell: VOZ_ESFERA_CLIC puede traer argumentos ("voz --f12") pero no metacaracteres de shell.
+        cmd = shlex.split(clic_comando()) or shlex.split(CLIC_DEFAULT)
+    except ValueError:
+        cmd = shlex.split(CLIC_DEFAULT)
+    try:
+        subprocess.Popen(
+            cmd, shell=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+# --- dibujo ------------------------------------------------------------------
+
+_CACHE = {"surf": None, "pad": 0, "r": 0}
+
+
+def _hacer_cache_esfera(cairo, r):
+    """Renderiza una vez el cuerpo estático (radial + borde + sombra)."""
+    pad = 4
+    lado = int(math.ceil(r * 2 + pad * 2 + 4))
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, lado, lado)
+    cr = cairo.Context(surf)
+    cx = cy = lado / 2.0
+    sr, sg, sb = SOMBRA
+    # sombra suave (dos capas) para que flote
+    for dy, rr, al in ((2.2, 1.04, 0.07), (1.2, 1.015, 0.10)):
+        cr.arc(cx, cy + dy, r * rr, 0, 2 * math.pi)
+        cr.set_source_rgba(sr, sg, sb, al)
+        cr.fill()
+    # cuerpo: vidrio esmerilado casi blanco, más translúcido hacia el borde
+    bx, by = cx - r * 0.22, cy - r * 0.30
+    pat = cairo.RadialGradient(bx, by, r * 0.02, cx, cy, r)
+    pat.add_color_stop_rgba(0.00, 1.00, 1.00, 1.00, 0.99)
+    pat.add_color_stop_rgba(0.55, 0.99, 0.99, 1.00, 0.93)
+    pat.add_color_stop_rgba(0.86, 0.94, 0.96, 1.00, 0.78)
+    pat.add_color_stop_rgba(1.00, 0.88, 0.92, 0.99, 0.62)
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.set_source(pat)
+    cr.fill()
+    # sombra interior leve abajo (volumen), tinte azul marino muy tenue
+    low = cairo.LinearGradient(cx, cy + r * 0.35, cx, cy + r)
+    low.add_color_stop_rgba(0.0, sr, sg, sb, 0.0)
+    low.add_color_stop_rgba(1.0, sr, sg, sb, 0.10)
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.set_source(low)
+    cr.fill()
+    # borde de luz: más fuerte arriba, tenue abajo
+    rim = cairo.LinearGradient(cx, cy - r, cx, cy + r)
+    rim.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.95)
+    rim.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.35)
+    cr.arc(cx, cy, r - 0.6, 0, 2 * math.pi)
+    cr.set_source(rim)
+    cr.set_line_width(1.3)
+    cr.stroke()
+    _CACHE["surf"] = surf
+    _CACHE["pad"] = pad
+    _CACHE["r"] = r
+    _CACHE["lado"] = lado
+    return surf
+
+
+def cache_esfera(cairo, r=None):
+    r = float(r if r is not None else TAM / 2.0)
+    if cairo is None:
+        return None
+    if _CACHE["surf"] is None or abs(_CACHE["r"] - r) > 0.01:
+        return _hacer_cache_esfera(cairo, r)
+    return _CACHE["surf"]
+
+
+def pintar_esfera_blanca(cr, cx, cy, r, cairo, t, alpha=1.0, brillo_phase=0.0):
+    """Blit del cache + reflejo/destello animados (barato por frame)."""
+    if cairo is None:
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgba(0.96, 0.97, 0.99, 0.88 * alpha)
+        cr.fill()
+        return
+
+    surf = cache_esfera(cairo, TAM / 2.0)
+    base_r = _CACHE["r"]
+    lado = _CACHE["lado"]
+    scale = r / base_r if base_r else 1.0
+    cr.save()
+    cr.translate(cx, cy)
+    cr.scale(scale, scale)
+    cr.set_source_surface(surf, -lado / 2.0, -lado / 2.0)
+    cr.paint_with_alpha(alpha)
+    cr.restore()
+
+    # brillo perlado: tinte pastel que recorre la esfera lentamente (recortado al círculo)
+    cr.save()
+    cr.arc(cx, cy, r - 0.5, 0, 2 * math.pi)
+    cr.clip()
+    px = cx + r * 0.55 * math.cos(t * 0.45 + brillo_phase)
+    py = cy + r * 0.45 * math.sin(t * 0.37 + brillo_phase)
+    perla = cairo.RadialGradient(px, py, 0, px, py, r * 0.95)
+    perla.add_color_stop_rgba(0.0, 0.72, 0.78, 0.90, 0.22 * alpha)
+    perla.add_color_stop_rgba(0.5, 0.72, 0.78, 0.90, 0.07 * alpha)
+    perla.add_color_stop_rgba(1.0, 1.00, 1.00, 1.00, 0.0)
+    cr.set_source(perla)
+    cr.paint()
+    cr.restore()
+
+    # reflejo superior que se desplaza
+    rx = cx - r * (0.14 + 0.08 * math.sin(brillo_phase))
+    ry = cy - r * (0.40 + 0.04 * math.cos(brillo_phase * 0.9))
+    cr.save()
+    cr.translate(rx, ry)
+    cr.scale(1.0, 0.42)
+    cr.arc(0, 0, r * 0.42, 0, 2 * math.pi)
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.70 * alpha)
+    cr.fill()
+    cr.restore()
+
+    flash = 0.30 + 0.22 * math.sin(t * 1.5 + brillo_phase)
+    fx = cx + r * (0.20 + 0.06 * math.sin(brillo_phase * 1.2))
+    fy = cy - r * (0.16 + 0.04 * math.cos(brillo_phase))
+    cr.arc(fx, fy, max(1.2, r * 0.06), 0, 2 * math.pi)
+    cr.set_source_rgba(1.0, 1.0, 1.0, flash * alpha)
+    cr.fill()
+
+
+def dibujar_esfera_estado(cr, cx, cy, r0, cairo, t, estado):
+    sr, sg, sb = SOMBRA
+    alpha = 1.0
+    brillo = t * 0.45
+
+    if estado == "dictando":
+        alpha = 0.42
+        breath = 0.5 + 0.5 * math.sin(t * 0.9)
+        r = r0 * (0.97 + 0.03 * breath)
+        pintar_esfera_blanca(cr, cx, cy, r, cairo, t, alpha=alpha, brillo_phase=brillo)
+        return
+
+    if estado == "reposo":
+        breath = 0.5 + 0.5 * math.sin(t * 1.05)
+        r = r0 * (0.96 + 0.04 * breath)
+        pintar_esfera_blanca(cr, cx, cy, r, cairo, t, alpha=alpha, brillo_phase=brillo)
+        return
+
+    if estado == "escuchando":
+        pulse = 0.5 + 0.5 * math.sin(t * 3.2)
+        r = r0 * (0.94 + 0.10 * pulse)
+        for i in range(2):
+            ph = (math.sin(t * 3.0 + i * math.pi) + 1) / 2
+            rr = r0 + 6 + i * 10 + ph * 6
+            cr.set_line_width(1.2)
+            cr.set_source_rgba(sr, sg, sb, (0.06 + 0.12 * ph) * alpha)
+            cr.arc(cx, cy, rr, 0, 2 * math.pi)
+            cr.stroke()
+        pintar_esfera_blanca(cr, cx, cy, r, cairo, t, alpha=alpha, brillo_phase=brillo)
+        return
+
+    if estado == "pensando":
+        pintar_esfera_blanca(cr, cx, cy, r0, cairo, t, alpha=alpha, brillo_phase=brillo)
+        ang = t * 2.8
+        cr.set_line_width(2.0)
+        cr.set_source_rgba(sr, sg, sb, 0.35 * alpha)
+        cr.arc(cx, cy, r0 + 10, ang, ang + 1.2)
+        cr.stroke()
+        cr.set_line_width(1.5)
+        cr.set_source_rgba(sr, sg, sb, 0.20 * alpha)
+        cr.arc(cx, cy, r0 + 16, -ang * 0.75, -ang * 0.75 + 0.85)
+        cr.stroke()
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(sr, sg, sb, 0.08 * alpha)
+        cr.arc(cx, cy, r0 + 10, 0, 2 * math.pi)
+        cr.stroke()
+        return
+
+    # hablando: ondas suaves
+    for k in range(3):
+        ph = (t * 0.75 + k / 3.0) % 1.0
+        rr = r0 + 5 + ph * 22
+        cr.set_line_width(1.5 * (1.0 - ph * 0.5))
+        cr.set_source_rgba(sr, sg, sb, (1.0 - ph) * 0.22 * alpha)
+        cr.arc(cx, cy, rr, 0, 2 * math.pi)
+        cr.stroke()
+    breath = 0.5 + 0.5 * math.sin(t * 1.6)
+    r = r0 * (0.97 + 0.03 * breath)
+    pintar_esfera_blanca(cr, cx, cy, r, cairo, t, alpha=alpha, brillo_phase=brillo)
+
+
+def _rect_redondo(cr, x, y, w, h, r):
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+# --- nube de partículas neón ---------------------------------------------------
+# Se dibuja en un buffer numpy (mezcla aditiva + resplandor) y se pasa entero a cairo:
+# miles de puntos con luz real cuestan mucho menos que miles de llamadas a cairo.
+
+def precargar_layer_shell():
+    if "libgtk4-layer-shell" in os.environ.get("LD_PRELOAD", "") or os.environ.get("VOZ_ESFERA_PRECARGA") == "1":
+        return
+    lib = next((os.path.realpath(p) for p in (  # Arch / Fedora y openSUSE / Debian y Ubuntu
+        "/usr/lib/libgtk4-layer-shell.so.0", "/usr/lib64/libgtk4-layer-shell.so.0",
+        f"/usr/lib/{os.uname().machine}-linux-gnu/libgtk4-layer-shell.so.0") if os.path.isfile(p)), "")
+    if not os.path.isfile(lib):
+        return
+    env = dict(
+        os.environ,
+        VOZ_ESFERA_PRECARGA="1",
+        LD_PRELOAD=" ".join(x for x in (lib, os.environ.get("LD_PRELOAD", "")) if x),
+    )
+    try:
+        os.execve(sys.executable, [sys.executable, os.path.realpath(__file__), *sys.argv[1:]], env)
+    except OSError:
+        pass
+
+
+# Antes de cargar numpy: reiniciar con la biblioteca precargada después de importarlo costaba el doble al abrir.
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--alternar"]:
+        if ya_hay_esfera():
+            sys.exit(cerrar_esfera())
+        sys.argv = sys.argv[:1]
+    if (not sys.argv[1:] and not ya_hay_esfera()) or sys.argv[1:] == ["--aviso"]:
+        precargar_layer_shell()
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+PALETAS = {  # color A, color B: lavanda en todos los estados; cambia el movimiento
+    "reposo":     dict(i=.85, giro=.34, esc=1.00, amp=.03, wv=1.5, el=.55, voz=0),
+    "escuchando": dict(i=1.0, giro=.12, esc=.86,  amp=.06, wv=2.0, el=.75, voz=1),
+    "pensando":   dict(i=.92, giro=1.8, esc=.95,  amp=.22, wv=3.6, el=.90, voz=0),
+    "hablando":   dict(i=1.3, giro=.40, esc=1.12, amp=.14, wv=2.8, el=1.25, voz=1),
+    "dictando":   dict(i=.22, giro=.05, esc=.70,  amp=0,   wv=.4,  el=.10, voz=0),
+    "listo":      dict(i=.85, giro=.34, esc=1.00, amp=.03, wv=1.5, el=.55, voz=0),   # como reposo
+}
+LAV_A = (205 / 255, 190 / 255, 250 / 255)
+LAV_B = (0x8A / 255, 0x7B / 255, 0xC8 / 255)   # lavanda apagada, nada chillón
+# Cuadros por segundo: quieta no hace falta más, y cada cuadro le cuesta a la CPU, a Hyprland y a quien transmite la pantalla.
+CUADROS = {"reposo": 20, "listo": 20}
+CUADROS_ACTIVA = 30
+ATAQUE_S = 0.05    # el nivel sube rápido con la voz...
+SOLTAR_S = 0.28    # ...y baja despacio, como un vúmetro
+MARGEN_X = 16      # la figura nunca se acerca más que esto a los bordes de la tarjeta
+MARGEN_ARRIBA = 14
+MARGEN_ABAJO = 34  # abajo está el nombre "Lexa Agent"
+_CARD = {"texto": None, "dot": (0.0, 0.0), "tam": None}
+PAD = 12
+
+
+class Audio:
+    """Nivel real de la voz: tu micrófono (archivo de hyprwhspr) o lo que suena mientras Lexa habla."""
+    activo = False   # solo lo prende la ventana real (los tests no abren parec)
+    proc = None
+    nivel_salida = 0.0
+
+    @classmethod
+    def _hilo(cls, proc):
+        while proc.poll() is None:
+            data = proc.stdout.read(400)   # 25 ms a 8 kHz
+            if not data:
+                break
+            m = np.frombuffer(data[: len(data) // 2 * 2], dtype="<i2")
+            rms = float(np.sqrt(np.mean((m / 32768.0) ** 2))) if m.size else 0.0
+            cls.nivel_salida = min(1.0, rms * 5.0)
+        cls.nivel_salida = 0.0
+
+    @classmethod
+    def salida(cls, prender):
+        if prender and cls.proc is None:
+            try:
+                cls.proc = subprocess.Popen(
+                    ["parec", "-d", "@DEFAULT_MONITOR@", "--format=s16le", "--rate=8000",
+                     "--channels=1", "--latency-msec=30"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                threading.Thread(target=cls._hilo, args=(cls.proc,), daemon=True).start()
+            except OSError:
+                cls.proc = None
+        elif not prender and cls.proc is not None:
+            cls.proc.terminate()
+            cls.proc = None
+            cls.nivel_salida = 0.0
+
+    @classmethod
+    def nivel(cls, estado):
+        if not cls.activo:
+            return 0.0
+        cls.salida(estado == "hablando")
+        if estado == "hablando":
+            return cls.nivel_salida
+        if estado == "escuchando":
+            try:
+                with open(path_nivel_mic(), encoding="utf-8") as f:
+                    return min(1.0, math.sqrt(max(0.0, float(f.read().strip() or 0))))
+            except (OSError, ValueError):
+                return 0.0
+        return 0.0
+
+
+def path_nivel_mic():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "hyprwhspr", "audio_level")
+
+
+def estado_actual(estado_path=None):
+    """Mira qué está pasando de verdad: grabación y voz de Lexa mandan; si no, el archivo de estado."""
+    grabando = False
+    try:
+        with open(os.path.expanduser("~/.config/hyprwhspr/recording_status"), encoding="utf-8") as f:
+            if f.read().strip() == "true":
+                # el archivo de estado ya quedó trabado alguna vez: exige nivel de audio reciente
+                grabando = time.time() - os.path.getmtime(path_nivel_mic()) < 1.5
+    except OSError:
+        pass
+    if grabando:
+        orden = os.path.exists(os.path.join(runtime_voz_dir(), "dictado.orden"))
+        return "escuchando" if orden else "dictando"
+    pid = leer_pid(os.path.expanduser("~/.cache/voz/hablar.pid"))
+    if pid and _vivo(pid):
+        return "hablando"
+    return leer_estado_archivo(estado_path)
+
+
+class Nube:
+    """Tres capas: velo oscuro (fijo), resplandor (baja resolución, cairo lo escala) y puntos nítidos (suma)."""
+    ESC = 4   # el resplandor se calcula a 1/4: es lo que hace barato el neón
+
+    def __init__(self, w, h, cairo):
+        self.w, self.h = w, h
+        self.S, self.M = 24, 460   # hilos y muestras por hilo: lo que define el gasto de CPU
+        a = np.linspace(0, 2 * np.pi, self.M, endpoint=False, dtype=np.float32)
+        self.a = np.tile(a, self.S)
+        self.of = np.repeat(np.arange(self.S, dtype=np.float32) / self.S * 2 * np.pi, self.M)
+        self.u = np.repeat(np.arange(self.S, dtype=np.float32) / (self.S - 1), self.M)
+        self.colA = np.array(LAV_A, dtype=np.float32)
+        self.colB = np.array(LAV_B, dtype=np.float32)
+        self.R = min(w * 0.31, h * 0.27)
+        self.cx, self.cy = w / 2.0, h * 0.41
+        E = self.ESC
+        self.lw, self.lh = w // E + 1, h // E + 1
+        yy, xx = np.mgrid[0:self.lh, 0:self.lw]
+        d = np.hypot(xx * E - self.cx, yy * E - self.cy) / self.R
+        self.nitido = np.zeros((h, w, 4), dtype=np.uint8)
+        self.suave = np.zeros((self.lh, self.lw, 4), dtype=np.uint8)
+        # panel de vidrio negro fijo: el texto blanco y el Nudo se leen sobre cualquier fondo
+        self.s_velo = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        c = cairo.Context(self.s_velo)
+        m, rad = 3.0, 26.0
+        _rect_redondo(c, m, m, w - 2 * m, h - 2 * m, rad)
+        g = cairo.LinearGradient(0, m, 0, h - m)
+        g.add_color_stop_rgba(0.0, 0.10, 0.10, 0.13, 0.78)
+        g.add_color_stop_rgba(1.0, 0.03, 0.03, 0.05, 0.84)
+        c.set_source(g)
+        c.fill_preserve()
+        borde = cairo.LinearGradient(0, m, 0, h - m)
+        borde.add_color_stop_rgba(0.0, 1, 1, 1, 0.30)
+        borde.add_color_stop_rgba(1.0, 1, 1, 1, 0.08)
+        c.set_source(borde)
+        c.set_line_width(1.0)
+        c.stroke()
+        self.fase = self.giro = self.nivel = 0.0
+        self.ult = None
+        self.esc, self.amp, self.el, self.wv, self.vgiro, self.inten = 1.0, .03, .55, 1.5, .34, .85
+        self.torsion = 0.0
+        self.mp = self.mh = self.me = 0.0   # peso de pensando, hablando, escuchando (se funden)
+
+    def _avanzar(self, t, estado, nivel):
+        dt = 0.033 if self.ult is None else min(0.1, max(0.0, t - self.ult))
+        self.ult = t
+        s = PALETAS.get(estado, PALETAS["reposo"])
+        tau = ATAQUE_S if nivel > self.nivel else (0.12 if estado == "escuchando" else SOLTAR_S)
+        self.nivel += (nivel - self.nivel) * (1 - math.exp(-dt / tau))
+        k = 1 - math.exp(-dt / 0.4)   # todo se funde, nunca salta
+        self.inten += (s["i"] - self.inten) * k
+        self.vgiro += (s["giro"] - self.vgiro) * k
+        self.amp += (s["amp"] - self.amp) * k
+        self.el += (s["el"] - self.el) * k
+        self.wv += (s["wv"] - self.wv) * k
+        self.mp += ((estado == "pensando") - self.mp) * k
+        self.mh += ((estado == "hablando") - self.mh) * k
+        self.me += ((estado == "escuchando") - self.me) * k
+        resp = (.035 * math.sin(t * 1.1) if estado == "reposo" else .04 * math.sin(t * 3.4) if estado == "pensando"
+                else .1 * self.nivel if estado == "hablando" else .05 * self.nivel if estado == "escuchando" else 0)
+        self.esc += ((s["esc"] + resp) - self.esc) * (1 - math.exp(-dt / .18))
+        self.fase += dt * self.wv * (1 + 2 * self.nivel)
+        self.giro += dt * self.vgiro
+        self.torsion += dt * 2.4 * self.mp
+
+    def calcular(self, t, estado, nivel):
+        self._avanzar(t, estado, nivel)
+        f, el = self.fase, self.el
+        v = min(1.0, self.nivel + self.amp)
+        a, of = self.a, self.of
+        # cada lazo se estira por su cuenta; escuchando vibra fino, hablando empuja hacia afuera
+        q = .86 + .38 * (1 + el * .62 * np.sin(f * 1.5 + 2 * a) + v * .55 * np.sin(4 * a - f * 3.6)) * np.cos(3 * a + f * .12)
+        q = q + self.me * v * .17 * np.sin(22 * a - f * 15) + self.mh * v * (.16 + .22 * np.sin(9 * a - f * 7))
+        w = .23 + .085 * v + el * .025 * math.sin(f * 2.1)
+        tw = of + 3 * a + self.torsion
+        rr = w * (1 + .3 * np.sin(5 * a + f * 1.6) * (.3 + v))
+        c2, s2, ct = np.cos(2 * a), np.sin(2 * a), np.cos(tw)
+        K = .68 * self.R * self.esc
+        px = (q * c2 + rr * ct * c2) * K
+        py = (q * s2 + rr * ct * s2) * K
+        pz = (.38 * np.sin(3 * a) + rr * np.sin(tw)) * K
+        cy, sy = math.cos(self.giro), math.sin(self.giro)
+        incl = .35 * math.sin(self.giro * .37)
+        cx, sx = math.cos(incl), math.sin(incl)
+        x = px * cy + pz * sy
+        z = -px * sy + pz * cy
+        y = py * cx - z * sx
+        z = py * sx + z * cx
+        P3 = 3 * self.R
+        persp = P3 / (P3 - z)
+        x, y = x * persp, y * persp
+        # la figura entera se estira y comprime sobre un eje que gira
+        ang = f * .42
+        ex, ey = math.cos(ang), math.sin(ang)
+        es = el * .17 * math.sin(f * 1.25) + v * .2
+        pr = x * ex + y * ey
+        dx = x + pr * ex * es - x * es * .45
+        dy = y + pr * ey * es - y * es * .45
+        # se mueve todo lo que quiera, pero entera dentro de la tarjeta: si no entra, se achica
+        ancho = max(float(np.abs(dx).max()), 1.0)
+        arriba, abajo = max(float(-dy.min()), 1.0), max(float(dy.max()), 1.0)
+        cabe = min(1.0, (self.w / 2.0 - MARGEN_X) / ancho, (self.cy - MARGEN_ARRIBA) / arriba,
+                   (self.h - MARGEN_ABAJO - self.cy) / abajo)
+        self.cabe = min(cabe, getattr(self, "cabe", 1.0) + .02)   # achica al instante, vuelve suave
+        X = self.cx + dx * self.cabe
+        Y = self.cy + dy * self.cabe
+        prof = np.clip(z / max(self.R, 1.0) * .5 + .5, 0, 1)
+        peso = (.4 + .6 * prof) * self.inten * (1 + (.8 * self.mh + .45 * self.me) * self.nivel) * .36
+        if self.mp > .01:   # pensando: dos luces corren por el nudo
+            d = np.abs(((a - f * .75 + np.pi) % (2 * np.pi)) - np.pi)
+            d = np.minimum(d, np.pi - d)
+            peso = peso * (1 + self.mp * 2.6 * (d < .38))
+        col = self.colA[None, :] * (1 - self.u[:, None]) + self.colB[None, :] * self.u[:, None]
+
+        w_, h = self.w, self.h
+        ok = (X >= 0) & (X < w_ - 1) & (Y >= 0) & (Y < h - 1)
+        X, Y, peso, col = X[ok], Y[ok], peso[ok], col[ok]
+        ix, iy = X.astype(np.int32), Y.astype(np.int32)
+        fx, fy = X - ix, Y - iy
+        idx = iy * w_ + ix
+        idxs = np.concatenate((idx, idx + 1, idx + w_, idx + w_ + 1))
+        esq = np.concatenate(((1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy)) * np.tile(peso, 4)
+        cols = np.tile(col, (4, 1))
+        lw, lh, E = self.lw, self.lh, self.ESC
+        ilow = (iy // E) * lw + ix // E
+        for c, dst in ((0, 2), (1, 1), (2, 0)):   # cairo guarda BGRA
+            luz = np.bincount(idxs, esq * cols[:, c], minlength=w_ * h)
+            self.nitido[..., dst] = np.minimum(luz * 300.0, 255.0).reshape(h, w_)
+        self.nitido[..., 3] = self.nitido[..., :3].max(axis=2)
+        low = np.stack([np.bincount(ilow, peso * col[:, c], minlength=lw * lh) for c in range(3)],
+                       axis=1).reshape(lh, lw, 3).astype(np.float32)
+        for _ in range(2):
+            low = _difuminar(low)
+        low = 1 - np.exp(-low * .10)
+        self.suave[..., 0] = low[..., 2] * 255
+        self.suave[..., 1] = low[..., 1] * 255
+        self.suave[..., 2] = low[..., 0] * 255
+        self.suave[..., 3] = low.max(axis=2) * 255
+
+    def componer(self, cr, cairo, velo=True):
+        if velo:
+            cr.set_source_surface(self.s_velo, 0, 0)
+            cr.paint()
+        # superficies nuevas sobre el mismo buffer: cairo no deja avisar cambios en una ya usada como fuente
+        s_suave = cairo.ImageSurface.create_for_data(self.suave, cairo.FORMAT_ARGB32, self.lw, self.lh, self.lw * 4)
+        s_nitido = cairo.ImageSurface.create_for_data(self.nitido, cairo.FORMAT_ARGB32, self.w, self.h, self.w * 4)
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_ADD)
+        cr.save()
+        cr.scale(self.ESC, self.ESC)
+        cr.set_source_surface(s_suave, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+        cr.paint()
+        cr.restore()
+        cr.set_source_surface(s_nitido, 0, 0)
+        cr.paint()
+        cr.restore()
+
+
+def _difuminar(a):
+    a = (np.roll(a, 1, 0) + 2 * a + np.roll(a, -1, 0)) * 0.25
+    return (np.roll(a, 1, 1) + 2 * a + np.roll(a, -1, 1)) * 0.25
+
+
+def _hacer_texto(cairo, w, h):
+    """"Lexa" en negrita + "Agent" liviano, con un punto de estado delante."""
+    sr, sg, sb = SOMBRA
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surf)
+    fam, track = "Figtree", 0.5
+    cr.set_font_size(15)
+
+    def fuente(bold):
+        cr.select_font_face(fam, cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+
+    def ancho(txt, bold):
+        fuente(bold)
+        return sum(cr.text_extents(c).x_advance + track for c in txt) - track
+
+    w1, w2, gap, dot_d, dot_gap = ancho("Lexa", True), ancho("Agent", False), 4.5, 5.0, 7.0
+    x = w / 2.0 - (dot_d + dot_gap + w1 + gap + w2) / 2.0
+    ty = h - 24.0
+    _CARD["dot"] = (x + dot_d / 2.0, ty - 5.2)
+    x += dot_d + dot_gap
+
+    def escribir(txt, bold, x, color, dx, dy):
+        fuente(bold)
+        cr.set_source_rgba(*color)
+        for c in txt:
+            cr.move_to(x + dx, ty + dy)
+            cr.show_text(c)
+            x += cr.text_extents(c).x_advance + track
+        return x
+
+    for dx, dy, col in ((0.5, 0.9, (sr * 0.4, sg * 0.4, sb * 0.4, 0.75)), (0.0, 0.0, None)):
+        xx = escribir("Lexa", True, x, col or (1.0, 1.0, 1.0, 1.0), dx, dy) + gap
+        escribir("Agent", False, xx, col or (1.0, 1.0, 1.0, 0.78), dx, dy)
+    return surf
+
+
+_NUBE = {"obj": None}
+LEXA = {"viva": True}
+
+
+def lexa_viva():
+    """Lexa escucha a través de hyprwhspr: si ese servicio no corre, Lexa está caída."""
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "hyprwhspr"], timeout=2)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _suave(p):
+    return 1.0 - (1.0 - max(0.0, min(1.0, p))) ** 3
+
+
+def hacer_texto_isla(cairo, titulo, texto, con_botones=False):
+    """El aviso ya escrito, en una superficie: se arma una vez por aviso. 'Lexa' de título no se repite.
+    Devuelve (superficie, alto de la isla): un texto largo la hace crecer hasta ISLA_ALTO_MAX."""
+    import gi
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+    from xml.sax.saxutils import escape
+    reserva = ISLA_BOTON_ALTO + 14 if con_botones else 0
+    ancho, alto = ISLA_EXTRA - 28, ISLA_ALTO_MAX - 28 - reserva
+    cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+    lay = PangoCairo.create_layout(cr)
+    lay.set_font_description(Pango.FontDescription.from_string(ISLA_FUENTE))
+    lay.set_width(ancho * Pango.SCALE)
+    lay.set_height(alto * Pango.SCALE)
+    lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+    lay.set_ellipsize(Pango.EllipsizeMode.END)
+    lay.set_spacing(3 * Pango.SCALE)
+    titulo, texto = (titulo or "").strip(), (texto or "").strip()
+    if titulo.lower() == "lexa" and texto:
+        titulo = ""
+    cuerpo = []
+    for tipo, bloque in (bloques_visibles(texto) if texto else []):
+        if tipo == "tabla":
+            cuerpo.append(f'<span font_family="monospace" size="small">{escape(bloque)}</span>')
+        else:
+            cuerpo.append(escape(bloque))
+    # entre párrafos un espacio visible mayor que el salto de renglón
+    sep = '\n<span size="7000"> </span>\n'
+    partes = ([f"<b>{escape(titulo)}</b>"] if titulo else []) + ([sep.join(cuerpo)] if cuerpo else [])
+    lay.set_markup("\n".join(partes), -1)
+    _w, h_txt = lay.get_pixel_size()
+    alto = max(ALTO - 28 - reserva, h_txt)
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, ancho, alto)
+    cr = cairo.Context(surf)
+    cr.move_to(0, max(0, (alto - h_txt) / 2.0))
+    cr.set_source_rgba(1, 1, 1, 0.96)
+    PangoCairo.show_layout(cr, lay)
+    surf.flush()
+    return surf, alto + 28 + reserva
+
+
+def rects_botones(w, h, isla):
+    """[(x, y, ancho, alto)] de cada botón en la ventana; el último es el principal."""
+    n = len(isla.get("botones") or [])
+    if not n:
+        return []
+    x0 = 20 if isla["izq"] else ANCHO
+    total = ISLA_EXTRA - 28
+    ancho = (total - 10 * (n - 1)) / n
+    y = h - 14 - ISLA_BOTON_ALTO
+    return [(x0 + i * (ancho + 10), y, ancho, ISLA_BOTON_ALTO) for i in range(n)]
+
+
+def dibujar_botones(cr, w, h, cairo, isla, alfa):
+    import gi
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+    rects = rects_botones(w, h, isla)
+    for i, (r, nombre) in enumerate(zip(rects, isla["botones"])):
+        principal = i == len(rects) - 1
+        _rect_redondo(cr, r[0], r[1], r[2], r[3], r[3] / 2.0)
+        if principal:
+            cr.set_source_rgba(0xCD / 255, 0xBE / 255, 0xFA / 255, alfa)
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.12 * alfa)
+        cr.fill()
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(Pango.FontDescription.from_string("Figtree 14"))
+        lay.set_text(nombre, -1)
+        lw, lh = lay.get_pixel_size()
+        cr.move_to(r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0)
+        if principal:
+            cr.set_source_rgba(0.06, 0.05, 0.09, alfa)
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.92 * alfa)
+        PangoCairo.show_layout(cr, lay)
+
+
+def dibujar_isla(cr, w, h, cairo, isla):
+    """La tarjeta estirada: en reposo mantiene su vidrio; al abrirse se vuelve opaca."""
+    e = _suave(isla["prog"])
+    m = 3.0
+    ancho = ANCHO - 2 * m + (w - ANCHO) * e
+    x = w - m - ancho if isla["izq"] else m
+    _rect_redondo(cr, x, m, ancho, h - 2 * m, 26.0)
+    g = cairo.LinearGradient(0, m, 0, h - m)
+    g.add_color_stop_rgba(0.0, 0.10, 0.10, 0.13, 0.78 + 0.19 * e)
+    g.add_color_stop_rgba(1.0, 0.03, 0.03, 0.05, 0.84 + 0.14 * e)
+    cr.set_source(g)
+    cr.fill_preserve()
+    borde = cairo.LinearGradient(0, m, 0, h - m)
+    borde.add_color_stop_rgba(0.0, 1, 1, 1, 0.30)
+    borde.add_color_stop_rgba(1.0, 1, 1, 1, 0.08)
+    cr.set_source(borde)
+    cr.set_line_width(1.0)
+    cr.stroke_preserve()
+    alfa = max(0.0, (e - 0.55) / 0.45)
+    if alfa > 0 and isla.get("sup") is not None:
+        cr.save()
+        cr.clip()
+        cr.set_source_surface(isla["sup"], 20 if isla["izq"] else ANCHO, 14)
+        cr.paint_with_alpha(alfa)
+        cr.restore()
+    cr.new_path()
+    if alfa > 0 and isla.get("botones"):
+        dibujar_botones(cr, w, h, cairo, isla, alfa)
+
+
+def estado_visible(estado):
+    """Lo que se dibuja: "listo" (halo) se ve como reposo; cualquier otra cosa desconocida también."""
+    e = normalizar_estado(estado)
+    return "reposo" if e == "listo" else e
+
+
+def charla_estado():
+    """"on" (oído abierto), "pausa" (charla viva pero pausada: existe charla.pausa) o "off"."""
+    pid = leer_pid(os.path.join(runtime_voz_dir(), "modo-charla.pid"))
+    if not pid or not _vivo(pid):
+        return "off"
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if b"voz-modo-charla" not in f.read():
+                return "off"
+    except OSError:
+        return "off"
+    return "pausa" if os.path.exists(os.path.join(runtime_voz_dir(), "charla.pausa")) else "on"
+
+
+def es_orden():
+    """Escuchando una orden de F12 (no es charla ni dictado): vive en la píldora, sin hablar."""
+    return os.path.exists(os.path.join(runtime_voz_dir(), "dictado.orden"))
+
+
+def modo_tarjeta(estado, orden, isla_abierta=False):
+    """True si la píldora debe crecer a la tarjeta: escuchar (charla), pensar, hablar o dictar, o una isla abierta.
+    La orden de F12 (escuchando + orden) se queda en la píldora con su etiqueta."""
+    e = normalizar_estado(estado)
+    if isla_abierta:
+        return True
+    if orden and e in ("escuchando", "pensando"):   # F12: se queda en la píldora
+        return False
+    return e in ESTADOS_TARJETA or e == "escuchando"
+
+
+def halo_listo(desde, ahora, hover_desde=None):
+    """Intensidad 0..1 del halo "listo sin ver": entra en LISTO_ENTRA_S, dura LISTO_S (se apaga despacio los últimos
+    LISTO_APAGA_S) y, si pasan el mouse por encima, se apaga en LISTO_HOVER_S. desde=None: sin halo."""
+    if desde is None:
+        return 0.0
+    t = ahora - desde
+    if t < 0:
+        return 0.0
+    v = min(1.0, t / LISTO_ENTRA_S)
+    v = min(v, max(0.0, (LISTO_S - t) / LISTO_APAGA_S))
+    if hover_desde is not None:
+        v = min(v, max(0.0, 1.0 - (ahora - max(hover_desde, desde)) / LISTO_HOVER_S))
+    return max(0.0, min(1.0, v))
+
+
+def _lerp(a, b, k):
+    return a + (b - a) * k
+
+
+def _luz(cr, x, y, w, h, r, color, alfa, capas=4, paso=2.5):
+    """Halo suave alrededor de un rectángulo redondo: trazos cada vez más anchos y tenues."""
+    if alfa <= 0.003:
+        return
+    for k in range(capas, 0, -1):
+        cr.set_line_width(1.0 + paso * k)
+        cr.set_source_rgba(*color, alfa * 0.5 / k)
+        _rect_redondo(cr, x, y, w, h, r)
+        cr.stroke()
+    cr.set_line_width(1.2)
+    cr.set_source_rgba(*color, min(1.0, alfa * 1.4))
+    _rect_redondo(cr, x, y, w, h, r)
+    cr.stroke()
+
+
+def rect_pildora(w, lab=0.0):
+    """(x, y, ancho, alto) de la píldora dentro de la ventana."""
+    pw = _lerp(PILDORA_W, PILDORA_W_ETIQ, max(0.0, min(1.0, lab)))
+    return (w - pw) / 2.0, float(PILDORA_Y), pw, float(PILDORA_H)
+
+
+def dibujar_pildora(cr, w, h, cairo, t, estado, vis):
+    """Píldora chica, algo transparente pero siempre visible. Etiqueta ("escuchando", "hecho") con vis["lab"]."""
+    charla, lab = vis.get("charla", "off"), vis.get("lab", 0.0)
+    pausa = charla == "pausa"
+    x, y, pw, ph = rect_pildora(w, lab)
+    r = ph / 2.0
+    alfa = (0.62 + 0.30 * lab) * (0.8 if pausa else 1.0)
+    _rect_redondo(cr, x, y, pw, ph, r)
+    g = cairo.LinearGradient(0, y, 0, y + ph)
+    if pausa:
+        g.add_color_stop_rgba(0.0, 0.17, 0.17, 0.18, alfa)
+        g.add_color_stop_rgba(1.0, 0.11, 0.11, 0.12, alfa)
+    else:
+        g.add_color_stop_rgba(0.0, 0.11, 0.11, 0.14, alfa)
+        g.add_color_stop_rgba(1.0, 0.04, 0.04, 0.06, alfa)
+    cr.set_source(g)
+    cr.fill_preserve()
+    cr.set_source_rgba(*(GRIS if pausa else (1, 1, 1)), 0.18 if not pausa else 0.30)
+    cr.set_line_width(1.0)
+    cr.stroke()
+    ink = GRIS if (pausa or not LEXA["viva"]) else LAVANDA_OSCURO
+    cy = y + ph / 2.0
+    resp = 0.5 + 0.5 * math.sin(t * 1.6)
+    hecho = vis.get("etiqueta") == "hecho"
+    ix = x + 17
+    if pausa:                                        # dos barritas: en pausa
+        cr.set_source_rgba(*GRIS, 0.8)
+        for dx in (-2.6, 1.6):
+            cr.rectangle(ix + dx, cy - 4, 1.9, 8)
+        cr.fill()
+    elif hecho and lab > 0.05:                        # tilde
+        cr.set_source_rgba(*ink, min(1.0, lab))
+        cr.set_line_width(2.0)
+        cr.move_to(ix - 4, cy + 0.5)
+        cr.line_to(ix - 1, cy + 3.5)
+        cr.line_to(ix + 5, cy - 3.5)
+        cr.stroke()
+    else:
+        nivel = Audio.nivel("escuchando") * lab if lab > 0.05 else 0.0
+        cr.arc(ix, cy, 3.3 + 3.0 * nivel, 0, 2 * math.pi)
+        cr.set_source_rgba(*ink, (0.55 + 0.35 * resp) * (0.6 + 0.4 * (1 - lab) + 0.4 * lab))
+        cr.fill()
+
+    def texto(txt, a, bold):
+        cr.select_font_face("Figtree", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(13)
+        ext = cr.text_extents(txt)
+        cr.move_to(x + 32 + (pw - 32 - 14 - ext.x_advance) / 2.0, cy + 4.6)
+        cr.set_source_rgba(*(GRIS if pausa else (1, 1, 1)), a)
+        cr.show_text(txt)
+    if lab < 0.98:
+        texto("Lexa", (0.55 if pausa else 0.85) * (1 - lab), True)
+    if lab > 0.02 and vis.get("etiqueta"):
+        texto(vis["etiqueta"], 0.95 * lab, False)
+
+
+def dibujar_anillos(cr, rect, t, vis):
+    """Oído abierto (charla encendida): anillo tenue permanente. Listo sin ver: halo lavanda suave. Charla en pausa: nada."""
+    x, y, w, h = rect
+    r = min(h / 2.0, 26.0)
+    if vis.get("charla") == "on":
+        _luz(cr, x - 3, y - 3, w + 6, h + 6, r + 3, LAVANDA_OSCURO, 0.28 + 0.10 * math.sin(t * 1.3), capas=2, paso=2.0)
+    halo = vis.get("halo", 0.0)
+    if halo > 0.003:
+        _luz(cr, x - 4, y - 4, w + 8, h + 8, r + 4, LAVANDA_OSCURO, 0.55 * halo * (0.85 + 0.15 * math.sin(t * 2.0)),
+             capas=5, paso=2.2)
+
+
+VIS_NINGUNA = {"cre": 1.0, "lab": 0.0, "etiqueta": None, "charla": "off", "halo": 0.0}
+
+
+def dibujar_frame(cr, w, h, cairo, t, estado, isla=None, vis=None):
+    """Nudo de hilos lavanda que reacciona a la voz, con "Lexa Agent" debajo. Con aviso, la tarjeta se expande.
+    vis (píldora): cre 0..1 (0 = píldora, 1 = tarjeta completa, lo de siempre), lab, etiqueta, charla, halo."""
+    estado = estado_visible(estado)
+    vis = {**VIS_NINGUNA, **(vis or {})}
+    if cairo is None or np is None:
+        dibujar_esfera_estado(cr, w / 2.0, h * 0.43, ESFERA_R, cairo, t, estado)
+        return
+    abierta = bool(isla) and isla["prog"] > 0 and w > ANCHO
+    cre = 1.0 if abierta else max(0.0, min(1.0, vis["cre"]))
+    if abierta:
+        dibujar_isla(cr, w, h, cairo, isla)
+        cr.translate(w - ANCHO if isla["izq"] else 0, h - ALTO if isla.get("arriba") else 0)  # el Nudo no se mueve
+    elif cre <= 0.0:
+        dibujar_pildora(cr, w, h, cairo, t, estado, vis)
+        dibujar_anillos(cr, rect_pildora(w, vis["lab"]), t, vis)
+        return
+    elif cre < 1.0:   # crece de la píldora a la tarjeta: la tarjeta se ve a través de un rectángulo que se abre
+        k = _suave(cre)
+        px, py, pw, ph = rect_pildora(w, vis["lab"])
+        rx, ry, rw, rh = _lerp(px, 3.0, k), _lerp(py, 3.0, k), _lerp(pw, ANCHO - 6.0, k), _lerp(ph, ALTO - 6.0, k)
+        cr.save()
+        _rect_redondo(cr, rx, ry, rw, rh, min(rh / 2.0, 26.0))
+        cr.clip()
+        cr.push_group()
+        _dibujar_tarjeta(cr, cairo, t, estado, abierta)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(k)
+        cr.restore()
+        if k < 1.0:
+            cr.save()
+            cr.push_group()
+            dibujar_pildora(cr, w, h, cairo, t, estado, vis)
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(1.0 - k)
+            cr.restore()
+        dibujar_anillos(cr, (rx, ry, rw, rh), t, vis)
+        return
+    _dibujar_tarjeta(cr, cairo, t, estado, abierta)
+    if not abierta:
+        dibujar_anillos(cr, (3.0, 3.0, ANCHO - 6.0, ALTO - 6.0), t, vis)
+
+
+def _dibujar_tarjeta(cr, cairo, t, estado, abierta):
+    w, h = ANCHO, ALTO
+    n = _NUBE["obj"]
+    if n is None or n.w != w or n.h != h:
+        n = _NUBE["obj"] = Nube(w, h, cairo)
+        _CARD["texto"] = _hacer_texto(cairo, w, h)
+    n.calcular(t, estado, Audio.nivel(estado))
+    n.componer(cr, cairo, velo=not abierta)
+    tenue = 0.55 if estado == "dictando" else 1.0
+    cr.set_source_surface(_CARD["texto"], 0, 0)
+    cr.paint_with_alpha(tenue)
+    dx, dy = _CARD["dot"]
+    resp = 0.5 + 0.5 * math.sin(t * 1.6)
+    cr.arc(dx, dy, 2.5, 0, 2 * math.pi)
+    m = 1.0 if LEXA["viva"] else 0.0
+    caida, viva = GRIS, LAVANDA_OSCURO   # lavanda = Lexa funciona; gris = caída (no hay servicio de voz)
+    cr.set_source_rgba(*(caida[i] + (viva[i] - caida[i]) * m for i in range(3)), 0.65 + 0.35 * resp)
+    cr.fill()
+
+
+# --- gtk ---------------------------------------------------------------------
+
+def cargar_gtk():
+    # dibujamos todo nosotros: el renderizador cairo gasta la mitad de CPU que el de GPU para esto
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk, Gdk, GLib, Gio, Gtk4LayerShell
+    if not Gtk4LayerShell.is_supported():
+        raise RuntimeError("layer-shell no soportado")
+    try:
+        import cairo
+    except ImportError:
+        cairo = None
+    return Gtk, Gdk, GLib, Gio, Gtk4LayerShell, cairo
+
+
+def aplicar_css(Gtk, Gdk):
+    display = Gdk.Display.get_default()
+    if display is None:
+        raise RuntimeError("sin display")
+    provider = Gtk.CssProvider()
+    try:
+        provider.load_from_string(CSS)
+    except AttributeError:
+        provider.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+
+class AppState:
+    app = None
+    codigo = 0
+
+
+def mostrar(suelta=False):
+    """suelta=True: abierta por un aviso, sin oído: se cierra sola cuando no queda nada que mostrar."""
+    Gtk, Gdk, GLib, Gio, Gtk4LayerShell, cairo = cargar_gtk()
+    aplicar_css(Gtk, Gdk)
+
+    st = {"estado": leer_estado_archivo(), "t0": time.monotonic()}
+    Edge = Gtk4LayerShell.Edge
+
+    app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+    AppState.app = app
+
+    def activate(_app):
+        win = Gtk.Window()
+        win.set_application(app)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_title("Lexa Esfera")
+        win.remove_css_class("background")
+        win.add_css_class("lexa-esfera")
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, NS)
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+
+        da = Gtk.DrawingArea()
+        da.set_content_width(ANCHO)
+        da.set_content_height(PILDORA_VENTANA_H)
+        da.set_size_request(ANCHO, PILDORA_VENTANA_H)
+        da.set_hexpand(False)
+        da.set_vexpand(False)
+
+        Audio.activo = True
+
+        def on_draw(_area, cr, w, h):
+            t = time.monotonic() - st["t0"]
+            dibujar_frame(cr, w, h, cairo, t, st["estado"], isla, vis)
+            medir["dib"] = medir.get("dib", 0) + 1
+
+        da.set_draw_func(on_draw)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_valign(Gtk.Align.CENTER)
+        outer.append(da)
+        win.set_child(outer)
+        win.set_default_size(ANCHO, PILDORA_VENTANA_H)
+
+        pos = {"x": 0, "y": 0, "sx": 0, "sy": 0, "c0": None, "arrastre": False, "apretado": False, "dx": 0.0, "dy": 0.0}
+
+        def med():
+            mw, mh = monitor_tam_gdk(Gdk, win)
+            return mw, mh, ANCHO, ALTO
+
+        # pos es siempre la del Nudo; si la isla crece a la izquierda, la ventana arranca antes.
+        isla = {"prog": 0.0, "izq": False, "sup": None, "hasta": 0.0, "id": "", "ancho": ANCHO, "mtime": None,
+                "alto": PILDORA_VENTANA_H, "arriba": False, "botones": None, "resp": None, "t_ini": time.monotonic()}
+        cola = []
+        # píldora: cre 0 = chica (reposo), 1 = tarjeta; lab = etiqueta ("escuchando"/"hecho"); halo = "listo sin ver"
+        vis = {"cre": 0.0, "lab": 0.0, "etiqueta": None, "charla": "off", "halo": 0.0}
+        pil = {"hover": False, "hover_desde": None, "listo": None, "fin": False, "retener": 0.0, "hecho_hasta": 0.0,
+               "fue_orden": False, "prev": "reposo", "ult": time.monotonic(), "charla_t": 0.0, "quiere": False}
+
+        def ventana_x(nx):
+            return nx - (isla["ancho"] - ANCHO) if isla["izq"] else nx
+
+        def ventana_y(ny):
+            return ny - (isla["alto"] - ALTO) if isla["arriba"] else ny
+
+        def aplicar_xy(nx, ny, guardar=False):
+            mw, mh, ww, hh = med()
+            nx, ny = clamp_posicion(nx, ny, mw, mh, ww, hh)
+            pos["x"], pos["y"] = nx, ny
+            aplicar_posicion_libre(Gtk4LayerShell, Edge, win, ventana_x(nx), ventana_y(ny))
+            if guardar:
+                guardar_posicion(nx, ny)
+            return nx, ny
+
+        mw0, mh0 = monitor_tam_gdk(Gdk, None)
+        saved = leer_posicion()
+        if saved is None:
+            x0, y0 = posicion_default(mw0, mh0, ANCHO, ALTO)
+        else:
+            x0, y0 = clamp_posicion(saved[0], saved[1], mw0, mh0, ANCHO, ALTO)
+        pos["x"], pos["y"] = x0, y0
+        aplicar_posicion_libre(Gtk4LayerShell, Edge, win, x0, y0)
+        set_cursor(outer, "grab")
+
+        # arrastre
+        # El movimiento se aplica una vez por cuadro en al_cuadro: un solo cambio de posición por refresco de pantalla.
+        def al_drag_begin(_g, _x, _y):
+            pos["sx"], pos["sy"] = pos["x"], pos["y"]
+            pos["c0"] = cursor_global()
+            pos["arrastre"] = False
+            pos["dx"] = pos["dy"] = 0.0
+            pos["apretado"] = True
+            set_cursor(outer, "grabbing")
+
+        def al_drag_update(_g, dx, dy):
+            pos["dx"], pos["dy"] = dx, dy
+
+        def mover_con_cursor():
+            cur = cursor_global() if pos["c0"] is not None else None
+            if cur is not None:
+                dx, dy = cur[0] - pos["c0"][0], cur[1] - pos["c0"][1]
+            else:
+                dx, dy = pos["dx"], pos["dy"]
+            if not pos["arrastre"] and not es_arrastre(dx, dy):
+                return
+            pos["arrastre"] = True
+            nx, ny = int(round(pos["sx"] + dx)), int(round(pos["sy"] + dy))
+            if (nx, ny) != (pos["x"], pos["y"]):
+                aplicar_xy(nx, ny)
+
+        def al_drag_end(_g, _dx, _dy):
+            pos["apretado"] = False
+            set_cursor(outer, "grab")
+            if pos["arrastre"]:
+                mover_con_cursor()
+                aplicar_xy(pos["x"], pos["y"], guardar=True)
+
+        drag = Gtk.GestureDrag()
+        drag.set_button(1)
+        drag.connect("drag-begin", al_drag_begin)
+        drag.connect("drag-update", al_drag_update)
+        drag.connect("drag-end", al_drag_end)
+        outer.add_controller(drag)
+
+        # clic corto (sin arrastre)
+        def al_click(_g, n_press, _x, _y):
+            if n_press != 1:
+                return
+            if pos["arrastre"]:
+                return
+            if isla["ancho"] > ANCHO:
+                for r, valor in zip(rects_botones(isla["ancho"], isla["alto"], isla), ("no", "si")[-len(isla["botones"] or []):]):
+                    if r[0] <= _x <= r[0] + r[2] and r[1] <= _y <= r[1] + r[3]:
+                        responder(valor)
+                        return
+                y_nudo = _y - (isla["alto"] - ALTO if isla["arriba"] else 0)
+                nudo = (_x >= isla["ancho"] - ANCHO if isla["izq"] else _x <= ANCHO) and 0 <= y_nudo <= ALTO
+                if not nudo:  # tocar el texto cierra el aviso; una pregunta espera su botón
+                    if not isla["botones"]:
+                        isla["hasta"] = 0.0
+                    return
+            ejecutar_clic()
+
+        click = Gtk.GestureClick()
+        click.set_button(1)
+        click.connect("released", al_click)
+        outer.add_controller(click)
+
+        # mouse encima: apaga el halo de "listo"
+        def al_enter(*_a):
+            pil["hover"] = True
+            pil["hover_desde"] = time.monotonic()
+
+        def al_leave(*_a):
+            pil["hover"] = False
+
+        mov = Gtk.EventControllerMotion()
+        mov.connect("enter", al_enter)
+        mov.connect("leave", al_leave)
+        outer.add_controller(mov)
+
+        # menú clic derecho
+        pop = Gtk.PopoverMenu()
+        menu = Gio.Menu()
+        menu.append("Cerrar esfera", "app.cerrar")
+        pop.set_menu_model(menu)
+        pop.set_parent(outer)
+
+        def al_cerrar_accion(_a, _p):
+            AppState.codigo = 0
+            app.quit()
+
+        accion = Gio.SimpleAction.new("cerrar", None)
+        accion.connect("activate", al_cerrar_accion)
+        app.add_action(accion)
+
+        def al_right(_g, n_press, x, y):
+            if n_press != 1:
+                return
+            rect = Gdk.Rectangle()
+            rect.x = int(x)
+            rect.y = int(y)
+            rect.width = 1
+            rect.height = 1
+            pop.set_pointing_to(rect)
+            pop.popup()
+
+        right = Gtk.GestureClick()
+        right.set_button(3)
+        right.connect("pressed", al_right)
+        outer.add_controller(right)
+
+        def al_map(_w):
+            aplicar_xy(pos["x"], pos["y"])
+
+        win.connect("map", al_map)
+
+        def al_close(*_a):
+            AppState.codigo = 0
+            return False
+
+        win.connect("close-request", al_close)
+
+        # Reloj de cuadros de GTK en vez de un temporizador: dibuja sincronizado con la pantalla y se frena solo si no se ve.
+        medir = {"n": 0, "t": 0.0, "peor": 0.0, "ult": 0.0, "activo": os.environ.get("VOZ_ESFERA_MEDIR") == "1"}
+
+        def al_cuadro(_w, reloj):
+            if pos["apretado"]:
+                mover_con_cursor()
+            animar_isla()
+            actualizar_pildora()
+            ahora_d = time.monotonic()
+            fluido = pos["apretado"] or 0.0 < isla.get("prog", 0.0) < 1.0 or 0.0 < vis["cre"] < 1.0 \
+                or 0.0 < vis["lab"] < 1.0
+            if fluido or ahora_d - st.get("dibujado", 0.0) >= 1.0 / CUADROS.get(st["estado"], CUADROS_ACTIVA) - 0.004:
+                st["dibujado"] = ahora_d
+                da.queue_draw()
+            if medir["activo"]:
+                ahora = reloj.get_frame_time() / 1e6
+                if medir["ult"]:
+                    medir["peor"] = max(medir["peor"], ahora - medir["ult"])
+                medir["ult"] = ahora
+                medir["n"] += 1
+                if ahora - medir["t"] >= 5:
+                    if medir["t"]:
+                        with open(os.path.join(runtime_voz_dir(), "esfera-fps.log"), "a", encoding="utf-8") as f:
+                            f.write(f"{medir['n'] / (ahora - medir['t']):.1f} fps, {medir.get('dib', 0) / (ahora - medir['t']):.1f} dibujados, "
+                                    f"peor cuadro {medir['peor'] * 1000:.0f} ms\n")
+                    medir.update(n=0, t=ahora, peor=0.0, dib=0)
+            return True
+
+        def ancho_isla(ancho, alto=ALTO):
+            if ancho == isla["ancho"] and alto == isla["alto"]:
+                return
+            isla["ancho"], isla["alto"] = ancho, alto
+            _mw, mh, _ww, _hh = med()
+            isla["arriba"] = pos["y"] + alto > mh - MARGEN_PANTALLA
+            da.set_content_width(ancho)
+            da.set_content_height(alto)
+            da.set_size_request(ancho, alto)
+            win.set_default_size(ancho, alto)
+            aplicar_posicion_libre(Gtk4LayerShell, Edge, win, ventana_x(pos["x"]), ventana_y(pos["y"]))
+
+        def escribir_resp(ruta, valor):
+            if not ruta:
+                return
+            try:
+                with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+                    f.write(valor)
+                os.replace(ruta + ".tmp", ruta)
+            except OSError:
+                pass
+
+        def responder(valor):
+            ruta, isla["resp"], isla["botones"] = isla["resp"], None, None
+            escribir_resp(ruta, valor)
+            isla["hasta"] = 0.0
+
+        def mostrar_aviso(d):
+            botones = [str(b) for b in (d.get("botones") or [])][:2] or None
+            isla["sup"], alto = hacer_texto_isla(cairo, d.get("titulo"), d.get("texto"), bool(botones))
+            isla["id"] = str(d.get("id") or "aviso")
+            isla["botones"], isla["resp"] = botones, d.get("resp")
+            seg = float(d.get("segundos") or 0)
+            if botones and seg <= 0:
+                isla["hasta"] = float("inf")  # una pregunta sin tope queda hasta que la contesten
+            else:
+                isla["hasta"] = time.monotonic() + max(1.0, seg or 4.0)
+            if isla["ancho"] == ANCHO:
+                mw, _mh, _ww, _hh = med()
+                isla["izq"] = pos["x"] + ANCHO / 2.0 > mw / 2.0
+            ancho_isla(ANCHO + ISLA_EXTRA, alto)
+
+        def animar_isla():
+            ahora = time.monotonic()
+            dt = ahora - isla.get("ult", ahora)
+            isla["ult"] = ahora
+            if isla["botones"] and ahora >= isla["hasta"]:  # se venció la pregunta: cuenta como el botón de no
+                responder("no")
+            if ahora >= isla["hasta"] and cola:
+                mostrar_aviso(cola.pop(0))
+            if ahora < isla["hasta"]:
+                isla["prog"] = min(1.0, isla["prog"] + dt / ISLA_ABRIR)
+            elif isla["prog"] > 0:
+                isla["prog"] = max(0.0, isla["prog"] - dt / ISLA_CERRAR)
+                if isla["prog"] == 0:
+                    ancho_isla(ANCHO, ALTO if vis["cre"] > 0 else PILDORA_VENTANA_H)
+                    isla["izq"] = False
+                    aplicar_xy(pos["x"], pos["y"])
+                    if suelta:
+                        app.quit()
+            elif suelta and isla["prog"] == 0 and ahora - isla["t_ini"] > 4:  # la abrieron para un aviso que no llegó
+                app.quit()
+
+        def actualizar_pildora():
+            """Crece a tarjeta al escuchar/pensar/hablar y se achica sola; etiqueta de F12; halo de "listo"."""
+            ahora = time.monotonic()
+            dt = min(0.2, max(0.0, ahora - pil["ult"]))
+            pil["ult"] = ahora
+            est = st["estado"]
+            e = normalizar_estado(est)
+            if ahora - pil["charla_t"] > 1.0:
+                pil["charla_t"] = ahora
+                vis["charla"] = charla_estado()
+            charla = vis["charla"]
+            orden = e == "escuchando" and es_orden()
+            if orden:
+                pil["fue_orden"] = True
+            prev = pil["prev"]
+            if e != prev:
+                if e in ("reposo", "listo") and pil["fue_orden"] and prev in ("escuchando", "pensando"):
+                    pil["hecho_hasta"] = ahora + HECHO_S                        # F12: terminó la orden, sin hablar
+                    pil["fue_orden"] = False
+                elif prev in ("pensando", "hablando") and e == "reposo" and charla == "off":
+                    pil["fin"] = True                                           # terminó algo: queda el halo si nadie lo ve
+                if e == "hablando":
+                    pil["fue_orden"] = False
+                if e == "listo":
+                    pil["listo"] = ahora
+                    pil["hover_desde"] = ahora if pil["hover"] else None
+                pil["prev"] = e
+            # etiqueta de la píldora
+            orden_f12 = orden or (e == "pensando" and pil["fue_orden"])
+            if orden_f12:
+                vis["etiqueta"], quiere_lab = ("escuchando" if orden else "pensando"), 1.0
+            elif ahora < pil["hecho_hasta"]:
+                vis["etiqueta"], quiere_lab = "hecho", 1.0
+            else:
+                quiere_lab = 0.0
+            vis["lab"] += (quiere_lab - vis["lab"]) * min(1.0, dt / 0.12)
+            if vis["lab"] < 0.01:
+                vis["lab"] = 0.0
+            # tarjeta
+            quiere = modo_tarjeta(e, orden_f12, bool(isla["prog"] > 0 or ahora < isla["hasta"]))
+            if quiere:
+                pil["retener"] = ahora + RETENER_S
+            quiere = quiere or ahora < pil["retener"]
+            if quiere and vis["cre"] == 0.0 and isla["ancho"] == ANCHO:
+                ancho_isla(ANCHO, ALTO)    # la ventana crece antes de dibujar
+            if quiere:
+                vis["cre"] = min(1.0, vis["cre"] + dt / CRECER_S)
+            else:
+                vis["cre"] = max(0.0, vis["cre"] - dt / ACHICAR_S)
+                if vis["cre"] == 0.0 and isla["ancho"] == ANCHO and isla["alto"] != PILDORA_VENTANA_H and isla["prog"] == 0:
+                    ancho_isla(ANCHO, PILDORA_VENTANA_H)
+            # "listo sin ver"
+            if pil["fin"] and vis["cre"] == 0.0 and not orden_f12 and ahora >= pil["hecho_hasta"]:
+                pil["fin"] = False
+                if not pil["hover"]:
+                    pil["listo"], pil["hover_desde"] = ahora, None
+            if pil["listo"] is not None:
+                if pil["hover"] and pil["hover_desde"] is None:
+                    pil["hover_desde"] = ahora
+                vis["halo"] = halo_listo(pil["listo"], ahora, pil["hover_desde"])
+                if vis["halo"] <= 0.0 and ahora - pil["listo"] > LISTO_ENTRA_S + 0.2:
+                    pil["listo"] = None
+                    if leer_estado_archivo(estado_path) == "listo":
+                        try:
+                            escribir_estado("reposo")
+                        except OSError:
+                            pass
+            else:
+                vis["halo"] = 0.0
+
+        def revisar_aviso():
+            ruta = path_aviso()
+            try:
+                mt = os.stat(ruta).st_mtime_ns
+            except OSError:
+                return
+            if mt == isla["mtime"]:
+                return
+            isla["mtime"] = mt
+            try:
+                with open(ruta, encoding="utf-8") as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                return
+            if d.get("cerrar"):
+                if d["cerrar"] == isla["id"]:
+                    if isla["botones"]:
+                        responder("no")
+                    isla["hasta"] = 0.0
+                return
+            if cairo is None or np is None:
+                return
+            if d.get("resp"):
+                if d["resp"] == isla["resp"] or any(c.get("resp") == d["resp"] for c in cola):
+                    return  # el que pregunta repitió su pedido: ya está
+                escribir_resp(d["resp"] + ".visto", "1")
+            if isla["botones"]:  # no se pisa una pregunta abierta: sigue cuando la contesten
+                cola.append(d)
+                return
+            mostrar_aviso(d)
+
+        if not suelta:
+            _unlink(path_aviso())
+        da.add_tick_callback(al_cuadro)
+        gc.collect()
+        gc.freeze()   # lo que ya está cargado no se vuelve a revisar: menos pausas del recolector en plena animación
+
+        # vigilante de estado (FileMonitor + polling barato)
+        estado_path = path_estado()
+        asegurar_runtime()
+
+        def refrescar_estado(*_a):
+            prev = st["estado"]
+            st["estado"] = estado_actual(estado_path)
+            revisar_aviso()
+            if st["estado"] != prev:
+                da.queue_draw()
+            return True
+
+        try:
+            gfile = Gio.File.new_for_path(estado_path)
+            if not os.path.exists(estado_path):
+                try:
+                    with open(estado_path, "w", encoding="utf-8") as f:
+                        f.write("reposo\n")
+                except OSError:
+                    pass
+            monitor = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+            # directo: refrescar_estado devuelve True, y con idle_add se repetiría sin fin (99 % de CPU)
+            monitor.connect("changed", lambda *_: refrescar_estado())
+            # evitar GC del monitor
+            st["monitor"] = monitor
+        except Exception:
+            pass
+
+        GLib.timeout_add(150, refrescar_estado)
+
+        def revisar_lexa():
+            # systemctl en un hilo aparte: en el principal frena la animación cada 5 s
+            threading.Thread(target=lambda: LEXA.__setitem__("viva", lexa_viva()), daemon=True).start()
+            return True
+
+        revisar_lexa()
+        GLib.timeout_add_seconds(5, revisar_lexa)
+
+        def al_sigterm(_signum, _frame):
+            GLib.idle_add(app.quit)  # una pregunta abierta la vuelve a mandar voz-tarjeta si nadie la contestó
+
+        signal.signal(signal.SIGTERM, al_sigterm)
+        signal.signal(signal.SIGINT, al_sigterm)
+
+        win.present()
+
+    app.connect("activate", activate)
+    app.run(None)
+    AppState.app = None
+    return AppState.codigo
+
+
+# --- CLI ---------------------------------------------------------------------
+
+def json_prueba():
+    pos = leer_posicion()
+    out = {
+        "tamano": TAM,
+        "lado": LADO,
+        "estados": list(ESTADOS),
+        "posicion": list(pos) if pos else None,
+        "pos_path": path_pos(),
+        "estado_path": path_estado(),
+        "pid_path": path_pid(),
+        "namespace": NS,
+        "clic": clic_comando(),
+        "margen_pantalla": MARGEN_PANTALLA,
+    }
+    return json.dumps(out, ensure_ascii=False)
+
+
+def uso():
+    print(
+        "uso: voz-esfera | voz-esfera --cerrar | voz-esfera --estado ESTADO | voz-esfera --prueba | voz-esfera --render-png ESCENA SALIDA.png",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def render_png(argv):
+    """voz-esfera --render-png ESCENA SALIDA.png [--t SEG] [--estado ...]: dibuja la burbuja-isla sin pantalla."""
+    try:
+        import cairo as _cairo
+        import voz_isla as isla
+    except Exception as ex:  # noqa: BLE001
+        print(f"voz-esfera: no puedo importar voz_isla/cairo: {ex}", file=sys.stderr)
+        return 3
+    pos, t, est = [], 2.0, None
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--t", "--estado") and i + 1 < len(argv):
+            if argv[i] == "--t":
+                try:
+                    t = float(argv[i + 1])
+                except ValueError:
+                    return uso()
+            else:
+                est = argv[i + 1].strip().lower()
+            i += 2
+        else:
+            pos.append(argv[i])
+            i += 1
+    if len(pos) != 2:
+        return uso()
+    escena, salida = pos
+    validos = ("oido", "pausada", "apagada", "escuchando", "pensando")
+    if est is not None and est not in validos:
+        print(f"estado inválido: {est} (válidos: {', '.join(validos)})", file=sys.stderr)
+        return 2
+    if est is None:
+        est = escena if escena in ("escuchando", "pensando") else "oido"
+    estado = {
+        "estado": est, "modo": "charla", "nivel_mic": 0.5 + 0.4 * math.sin(t * 7),
+        "parcial": "abrí mi agenda de hoy y decime qué reuniones tengo por la tarde, "
+                   "y si hay alguna que se pise con el almuerzo con Ana avisame para moverla",
+        "palabras": 33, "pasos": ["Leyendo Google Calendar", "Calculando cuánto falta", "Armando la respuesta"], "paso": 1,
+        "datos": {"proximo_evento": "Reunión de equipo · 14:30", "ventana_activa": "Terminal — voz-lexa"},
+    }
+    if escena not in ("reposo", "escuchando", "pensando") and escena in isla.ESCENAS:
+        estado["escena"] = escena
+    sf = _cairo.ImageSurface(_cairo.FORMAT_ARGB32, isla.SW, isla.SH)
+    cr = _cairo.Context(sf)
+    g = _cairo.LinearGradient(0, 0, isla.SW, isla.SH)  # fondo sintético gris oscuro con algo de variación
+    g.add_color_stop_rgb(0, 0.20, 0.22, 0.21)
+    g.add_color_stop_rgb(1, 0.34, 0.33, 0.38)
+    cr.set_source(g)
+    cr.paint()
+    cr.set_source_rgba(0.5, 0.5, 0.55, 0.35)
+    cr.rectangle(0, 300, isla.SW, 40)
+    cr.fill()
+    ctx = isla.Ctx()
+    paso, k = 1 / 60.0, 0
+    while True:  # simula los cuadros desde 0 hasta t, para que el resorte llegue igual que en vivo
+        tt = min(k * paso, t)
+        cuadro = dict(estado, nivel_mic=0.5 + 0.4 * math.sin(tt * 7))
+        cr.save()
+        if tt >= t:
+            # la barra simulada de Noctalia: misma forma, solo la parte de arriba (y<yb)
+            cr.rectangle(0, 0, isla.SW, isla.BARRA["yb"])
+            cr.clip()
+            isla.camino_barra_y_panel(cr, ph=ctx.ph.valor, pw=ctx.pw.valor)
+            cr.set_source_rgba(*isla.VIDRIO)
+            cr.fill_preserve()
+            cr.set_source_rgba(*isla.BORDE)
+            cr.set_line_width(1)
+            cr.stroke()
+            cr.restore()
+            cr.save()
+        isla.render_superficie(cr, cuadro, tt, ctx) if tt >= t else isla.render_superficie(_cairo.Context(_cairo.ImageSurface(_cairo.FORMAT_ARGB32, 1, 1)), cuadro, tt, ctx)
+        cr.restore()
+        if tt >= t:
+            break
+        k += 1
+    sf.write_to_png(salida)
+    print(salida)
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    if not argv:
+        if ya_hay_esfera():
+            return 0
+        try:
+            registrar_fallos()
+            precargar_layer_shell()
+            cortar_isla_suelta()
+            guardar_pid()
+            oido = lanzar_oido()
+            try:
+                return mostrar()
+            finally:
+                cortar_oido(oido)
+                borrar_pid_si_mio()
+        except Exception as e:
+            print(f"voz-esfera: {e}", file=sys.stderr)
+            borrar_pid_si_mio()
+            return 1
+
+    if argv[0] in ("-h", "--help", "help"):
+        return uso()
+
+    if argv[0] == "--aviso":  # burbuja apagada: aparece para un aviso, sin micrófono, y se va
+        if ya_hay_esfera():
+            return 0
+        otro = leer_pid(path_pid_aviso())
+        if otro and otro != os.getpid() and es_voz_esfera(otro):
+            return 0
+        precargar_layer_shell()
+        asegurar_runtime()
+        ruta = path_pid_aviso()
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}\n")
+        try:
+            return mostrar(suelta=True)
+        finally:
+            if leer_pid(ruta) == os.getpid():
+                _unlink(ruta)
+
+    if argv[0] == "--render-png":
+        return render_png(argv[1:])
+
+    if argv[0] == "--prueba":
+        print(json_prueba())
+        return 0
+
+    if argv[0] == "--cerrar":
+        return cerrar_esfera()
+
+    if argv[0] == "--estado":
+        if len(argv) != 2:
+            return uso()
+        e = str(argv[1]).strip().lower()
+        if e not in ESTADOS:
+            print(f"estado inválido: {argv[1]} (válidos: {', '.join(ESTADOS)})", file=sys.stderr)
+            return 2
+        print(escribir_estado(e))
+        return 0
+
+    return uso()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        borrar_pid_si_mio()
+        sys.exit(1)

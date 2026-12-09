@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+# Memoria de Lexa.
+#   voz-memoria            muestra lo guardado
+#   voz-memoria borrar N   borra el dato N
+#   voz-memoria borrar     borra todo
+#   voz-memoria --extraer  aprende de la charla terminada (lo lanza voz-charla)
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import voz_memoria
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--extraer"]:
+        try:
+            voz_memoria.extraer()
+        except Exception as e:  # sin red o sin tope: las frases quedan para la próxima
+            print(f"voz-memoria: {type(e).__name__}", file=sys.stderr)
+            return 1
+        return 0
+    if not args:
+        datos = voz_memoria.leer()
+        for i, d in enumerate(datos, 1):
+            print(f"{i}. {d['texto']} ({d.get('fecha', '')})")
+        if not datos:
+            print("Lexa no guardó nada todavía.")
+        return 0
+    if args[0] == "borrar" and len(args) == 1:
+        voz_memoria.borrar()
+        print("Memoria borrada.")
+        return 0
+    if args[0] == "borrar" and len(args) == 2 and args[1].isdigit():
+        if voz_memoria.borrar(int(args[1])):
+            print("Borrado.")
+            return 0
+        print("No existe ese número.", file=sys.stderr)
+        return 1
+    print("Uso: voz-memoria [borrar [N]] | --extraer", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+# Lexa habla: texto → voz local con Piper (sin internet, sin APIs, 0 tokens).
+# Uso: voz-hablar "texto"  |  echo "texto" | voz-hablar  |  voz-hablar --parar
+# Una voz por oración: Daniela (es_AR) si es español, Jenny (en_GB) si es inglés; si hay duda, español.
+# Lee hasta ~400 caracteres (o VOZ_HABLAR_MAX) cortando en una oración completa. Si ya hay una voz sonando, la corta.
+# Se apaga con VOZ_HABLA=0 en ~/.config/voz/config.txt. VOZ_HABLAR_DEBUG=1 muestra tiempos.
+# voz-hablar --servidor (servicio voz-hablar.service de systemd --user): deja las voces cargadas en RAM y arma el audio
+# para los demás voz-hablar, que así empiezan a sonar sin esperar la carga. Si el servicio no corre, todo sigue como
+# antes (cada voz-hablar carga sus voces). El que suena es siempre el voz-hablar que se llamó: --parar lo corta igual.
+# Interprete: LEXA_PIPER_PYTHON / VOZ_PIPER_PYTHON, o el venv de Piper bajo ~/.local/share/voz/piper.
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+
+
+def _piper_python():
+    for var in ("LEXA_PIPER_PYTHON", "VOZ_PIPER_PYTHON"):
+        p = (os.environ.get(var) or "").strip()
+        if p and os.path.isfile(p):
+            return p
+    cand = os.path.expanduser("~/.local/share/voz/piper/venv/bin/python")
+    return cand if os.path.isfile(cand) else None
+
+
+_pp = _piper_python()
+# Comparar la ruta del venv tal cual (no realpath): en Arch el python del venv
+# es symlink a /usr/bin/python3.* y realpath ocultaba que hay que re-ejecutar
+# para cargar site-packages (piper/onnxruntime).
+if _pp and os.path.abspath(sys.executable) != os.path.abspath(_pp):
+    os.execv(_pp, [_pp] + sys.argv)
+
+INICIO = time.monotonic()
+PIPER = (os.environ.get("LEXA_PIPER_DIR") or os.environ.get("VOZ_PIPER_DIR")
+         or os.path.expanduser("~/.local/share/voz/piper"))
+VOCES = {"es": os.path.join(PIPER, "es_AR-daniela-high.onnx"),
+         "en": os.path.join(PIPER, "en_GB-jenny_dioco-medium.onnx")}
+CONFIG = os.path.expanduser("~/.config/voz/config.txt")
+PIDFILE = os.path.expanduser("~/.cache/voz/hablar.pid")
+# Solo para este usuario (chmod 600) y en RAM: por acá pasa el texto que se lee.
+SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "voz-hablar.sock")
+# Tope por defecto 400; VOZ_HABLAR_MAX (variable de entorno) lo cambia: lo usa voz-leer para textos largos.
+try:
+    MAX_CHARS = max(1, int(os.environ.get("VOZ_HABLAR_MAX", "")))
+except ValueError:
+    MAX_CHARS = 400
+RATE = 22050  # las dos voces usan 22050 Hz: una mezcla suena en un solo flujo
+HILOS = 6      # núcleos para Piper: con todos (16) gasta ~8x más CPU y no arranca más rápido
+REPRODUCTOR = (["pw-play", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16", "--volume", "1.0",
+                "-P", '{ "state.restore-props": false, "media.name": "Voz de Lexa" }', "-"]
+               if shutil.which("pw-play") else
+               ["paplay", "--raw", f"--rate={RATE}", "--channels=1", "--format=s16le"])
+
+# Palabras comunes sin tildes. Ninguna está en las dos listas: "a", "me", "no", "he", "has", "do" son solo español.
+PALABRAS_ES = set("""el la los las un una unos unas de del al a e u ni que y o en es son esta estan esto eso ese esa este
+estos estas esos esas por para con sin no si se lo le les me te nos mi mis tu tus su sus yo vos usted ustedes nosotros
+ella ellos ellas hay muy mas pero como cuando donde cual quien porque aunque mientras segun sino pues entonces luego
+hora horas tiene tienen tengo tener quiero quiere puedo puede pueden podes debe hacer hace hizo ver voy va vamos van
+ser era fue fueron sido soy sos somos estoy estamos ha han he has hemos decir dice dijo
+abrir abri busca buscar cierra abre leer hoy manana ayer noche dia dias mes meses ano anos vez tiempo parte fase
+gracias hola ya tambien ademas sobre entre hasta desde contra durante tras ante bajo cada todo todos toda todas
+otra otro otros otras bien mal aca alla aqui ahora antes despues siempre nunca solo asi tan nada algo mucho poco
+mismo nuevo nueva mejor peor primer primero ultimo ultima uno dos tres listo""".split())
+PALABRAS_EN = set("""the an is are was were be been being am i you your yours she it its we they them their our my
+his her him us this that these those what where when why how who which whose there here and or but if of to in on at
+for with from by about into out up down over under after before because while also only very more most some any all
+each other such many much one two three first last than then so as too still well
+news latest breaking world provides
+does did done have had will would can could should may might must shall get got make made use used using see say said
+go going like please thanks thank tomorrow today tonight yesterday read text page file people work year day way
+appointment meeting open close closes call send search find check want need know think time hours hour
+not yes hello hi good morning evening afternoon night just now new next between through without within
+don't doesn't isn't aren't it's i'm you're that's there's can't won't""".split())
+
+log = (lambda *a: print(f"[{time.monotonic() - INICIO:.2f}s]", *a, file=sys.stderr)) \
+    if os.environ.get("VOZ_HABLAR_DEBUG") == "1" else (lambda *a: None)
+
+
+def habla_activada():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k.strip() == "VOZ_HABLA":
+                    return v.strip() != "0"
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def parar():
+    """Corta la voz que esté sonando (el proceso anterior y su pw-play)."""
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if b"voz-hablar" not in f.read():
+                return  # el pid ya es de otro programa
+        if pid != os.getpid():
+            os.killpg(pid, signal.SIGTERM)
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+
+
+FRASE_TABLA = "Te dejé la tabla en pantalla."
+PAUSA = "<pausa>"        # entre párrafos: una pausa breve (silencio), no una oración
+PAUSA_SEG = 0.45
+MARCA_PARRAFO = "\x0c"   # línea que la charla manda por --flujo entre párrafos
+
+
+def es_fila_tabla(linea):
+    """Línea de tabla markdown: | a | b |, o la raya |---|---|."""
+    l = linea.strip()
+    return l.count("|") >= 2 or (l.startswith("|") and len(l) > 1)
+
+
+def _limpiar_parrafo(texto):
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", texto)            # [texto](url) → texto
+    t = re.sub(r"(https?://|www\.)\S+", " ", t)                     # URLs
+    t = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b", " ", t)              # mails
+    t = re.sub(r"^\s*(#+|>+|[-*+•]|\d+[.)])\s+", "", t, flags=re.M)  # títulos, citas, viñetas
+    t = re.sub(r"[*_`~|<>{}\[\]\\^=#]+", " ", t)                    # restos de markdown
+    t = re.sub(r"\s*\n\s*(?=[A-ZÁÉÍÓÚÑ¿¡])", ". ", t)                # renglones sueltos = oraciones
+    t = re.sub(r"[^\w\s.,;:!?¿¡'\"()%$€/&+-]", " ", t)              # emojis y símbolos raros
+    t = re.sub(r"([.,;:!?])\1+", r"\1", t)
+    t = re.sub(r"\.\s*\.", ".", t)
+    return " ".join(t.split())
+
+
+def limpiar(texto):
+    """Saca markdown, URLs y símbolos raros. Las filas de tabla no se leen: en su lugar una sola frase corta
+    (FRASE_TABLA, una vez por mensaje). Los párrafos quedan separados por una línea en blanco."""
+    parrafos, tabla = [], False
+    for bloque in re.split(r"\n\s*\n", (texto or "").replace("\r", "")):
+        lineas = bloque.split("\n")
+        filas = [l for l in lineas if es_fila_tabla(l)]
+        p = _limpiar_parrafo("\n".join(l for l in lineas if not es_fila_tabla(l)))
+        if p and p[-1] not in ".!?…:;":
+            p += "."
+        if filas and not tabla:
+            tabla = True
+            p = (p + " " + FRASE_TABLA).strip()
+        if p:
+            parrafos.append(p)
+    return "\n\n".join(parrafos)
+
+
+# Un punto que no termina la oración: siglas e iniciales (U.S., U.K., e.g., a.m., J. K.) y títulos (Dr., Sra.) siempre;
+# "etc." y parecidas solo si lo que sigue arranca en minúscula. Los números (3.5) no se cortan: no llevan espacio.
+_SIGLA = re.compile(r"(?:^|[\s(\"'¿¡])(?:[^\W\d_]\.)+$")
+_TITULO = re.compile(r"(?:^|[\s(\"'¿¡])(?:dr|dra|mr|mrs|ms|sr|sra|srta|prof|st|lic|ing)\.$", re.I)
+_ABREV = re.compile(r"(?:^|[\s(\"'¿¡])(?:etc|vs|aprox|inc|ltd|jr|av|tel|pag|pág|ud|uds|no|approx)\.$", re.I)
+
+
+def oraciones(texto):
+    """Lista de oraciones; entre párrafos va PAUSA."""
+    bloques = [b for b in re.split(r"\n\s*\n", texto) if b.strip()]
+    if len(bloques) > 1:
+        salida = []
+        for b in bloques:
+            if salida:
+                salida.append(PAUSA)
+            salida.extend(oraciones(b))
+        return salida
+    salida = []
+    for o in (o.strip() for o in re.split(r"(?<=[.!?…])\s+", texto)):
+        if not o:
+            continue
+        previa = salida[-1] if salida else ""
+        if previa and (_SIGLA.search(previa) or _TITULO.search(previa)
+                       or (_ABREV.search(previa) and (o[0].islower() or o[0].isdigit()))):
+            salida[-1] = previa + " " + o
+        else:
+            salida.append(o)
+    return salida
+
+
+def recortar(partes):
+    """Hasta MAX_CHARS terminando en oración completa; si la primera ya es larga, corta en coma o espacio."""
+    salida, total = [], 0
+    for o in partes:
+        if o == PAUSA:
+            salida.append(o)
+            continue
+        if total + len(o) > MAX_CHARS:
+            break
+        salida.append(o)
+        total += len(o) + 1
+    while salida and salida[-1] == PAUSA:
+        salida.pop()
+    partes = [o for o in partes if o != PAUSA]
+    if not salida and partes:
+        o = partes[0][:MAX_CHARS]
+        corte = max(o.rfind(","), o.rfind(";"))
+        corte = corte if corte > MAX_CHARS // 2 else o.rfind(" ")
+        salida = [o[:corte if corte > 0 else MAX_CHARS].rstrip(" ,;") + "."]
+    return salida
+
+
+def _puntos(texto):
+    """(español, inglés, palabras) de una oración: palabras comunes de cada idioma valen 1; una palabra con tilde o ñ
+    y cada ¿ o ¡ valen 3 para español. Las letras de las siglas (U.S.) no cuentan: la "u" y la "e" son palabras."""
+    texto = re.sub(r"(?<![^\W\d_])(?:[^\W\d_]\.){2,}", " ", texto)
+    palabras = [w.lower() for w in re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", texto)]
+    es = 3 * len(re.findall(r"[¿¡]", texto))
+    en = 0
+    for w in palabras:
+        if re.search(r"[ñáéíóúü]", w):
+            es += 3
+        w = "".join(c for c in unicodedata.normalize("NFKD", w) if not unicodedata.combining(c))
+        es += w in PALABRAS_ES
+        en += w in PALABRAS_EN
+    return es, en, len(palabras)
+
+
+def idiomas(partes):
+    """'en' o 'es' para cada oración (una voz por oración). Una oración de 3 o más palabras decide sola: inglés si gana
+    claro (más puntos y al menos 2), español si gana español. Los pedazos cortos (hasta 2 palabras) y los empates toman
+    el idioma de la oración vecina (la anterior; si no hay, la siguiente), salvo un corto con tilde, ñ, ¿ o ¡.
+    Sin vecina que decida: lo que diga el propio pedazo y, si todo es ambiguo, español."""
+    puntos = [_puntos(o) for o in partes]
+    langs = []
+    for es, en, n in puntos:
+        if n <= 2 and es >= 3 and es > en:
+            langs.append("es")  # corto pero con tilde, ñ, ¿ o ¡: español seguro ("Hay más.")
+        elif n <= 2 or es == en:
+            langs.append(None)
+        elif en > es:
+            langs.append("en" if en >= 2 else None)
+        else:
+            langs.append("es")
+    seguro = list(langs)
+    for i, (es, en, n) in enumerate(puntos):
+        if langs[i] is None:
+            vecina = next((seguro[k] for k in range(i - 1, -1, -1) if seguro[k]), None) \
+                or next((seguro[k] for k in range(i + 1, len(seguro)) if seguro[k]), None)
+            langs[i] = vecina or ("en" if en > es else "es")
+    return langs
+
+
+def idioma(texto):
+    """'en' o 'es' para una oración suelta."""
+    return idiomas([texto])[0]
+
+
+def cargar_piper(fijo=False):
+    """PiperVoice con onnxruntime liviano (HILOS núcleos, sin girar en vacío). Tarda: se importa recién cuando hace falta.
+    fijo=True (el servicio): sin reserva de memoria propia de onnxruntime, para que la RAM no crezca con el uso."""
+    import onnxruntime
+    _opciones = onnxruntime.SessionOptions
+
+    def opciones_livianas():
+        o = _opciones()
+        o.intra_op_num_threads, o.inter_op_num_threads = HILOS, 1
+        o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        if fijo:
+            o.enable_cpu_mem_arena = False
+        return o
+    onnxruntime.SessionOptions = opciones_livianas
+    from piper import PiperVoice
+    return PiperVoice
+
+
+def silencio(seg=PAUSA_SEG):
+    return b"\0\0" * int(RATE * seg)
+
+
+def grupos(partes):
+    """Parte la lista en los párrafos separados por PAUSA."""
+    out, g = [], []
+    for o in partes:
+        if o == PAUSA:
+            if g:
+                out.append(g)
+            g = []
+        else:
+            g.append(o)
+    if g:
+        out.append(g)
+    return out
+
+
+def audio_xai(partes):
+    """Audio de Eve (xAI) para esas oraciones; None = apagada o falló (sigue la voz local)."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import voz_path  # noqa: F401,E402  (suma ~/.local/bin después de este bin/)
+        import voz_xai
+    except ImportError:
+        return None
+    if not voz_xai.activa():
+        return None
+    datos = voz_xai.audio(" ".join(o for o in partes if o != PAUSA), RATE)
+    if datos is None:
+        print("xAI no contestó: uso la voz local.", file=sys.stderr)
+        try:
+            import voz_aviso
+            voz_aviso.aviso("Lexa", "La voz Eve no respondió; uso la local.", segundos=6)
+        except Exception:
+            pass
+    return datos
+
+
+def hablar_por_servicio(partes):
+    """Pide el audio al servicio y lo reproduce acá (un pedido por párrafo, con una pausa breve entre ellos).
+    False = el servicio no está o no mandó nada: cargar acá como antes."""
+    reproductor = None
+    try:
+        for n, grupo in enumerate(grupos(partes)):
+            if n and reproductor is not None:
+                reproductor.stdin.write(silencio())
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.3)
+                s.connect(SOCKET)
+                s.settimeout(20)
+                s.sendall(json.dumps(grupo).encode("utf-8"))
+                s.shutdown(socket.SHUT_WR)
+                while True:
+                    datos = s.recv(65536)
+                    if not datos:
+                        break
+                    if reproductor is None:
+                        reproductor = subprocess.Popen(REPRODUCTOR, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        log("empieza a sonar (servicio)")
+                    reproductor.stdin.write(datos)
+    except OSError:  # no hay servicio, se colgó, o el reproductor se cerró (lo cortaron)
+        if reproductor is None:
+            return False
+        reproductor.stdin = None
+        return True
+    if reproductor is None:
+        return False
+    reproductor.stdin.close()
+    reproductor.wait()
+    return True
+
+
+def hablar_flujo(lineas):
+    """Dice cada línea apenas llega, en un solo sonido. Las voces ya están en el servicio; si no está, junta todo."""
+    reproductor = None
+    pendientes = []
+    try:
+        tabla_dicha = False
+        for linea in lineas:
+            if linea.strip() == MARCA_PARRAFO:   # la charla avisa que acá termina un párrafo
+                if reproductor is not None:
+                    reproductor.stdin.write(silencio())
+                    reproductor.stdin.flush()
+                elif pendientes:
+                    pendientes.append(PAUSA)
+                continue
+            if es_fila_tabla(linea):             # una fila suelta: no se lee; la frase de la tabla, una sola vez
+                if tabla_dicha:
+                    continue
+                tabla_dicha = True
+                linea = FRASE_TABLA
+            elif FRASE_TABLA in linea:
+                tabla_dicha = True
+            partes = [o for o in oraciones(limpiar(linea)) if o != PAUSA]
+            if not partes:
+                continue
+            if pendientes:
+                pendientes.extend(partes)
+                continue
+            eve = audio_xai(partes)
+            if eve is not None:
+                if reproductor is None:
+                    reproductor = subprocess.Popen(REPRODUCTOR, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    if os.environ.get("VOZ_HABLAR_MARCA"):
+                        open(os.environ["VOZ_HABLAR_MARCA"], "w").close()
+                reproductor.stdin.write(eve)
+                reproductor.stdin.flush()
+                continue
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.3)
+                    s.connect(SOCKET)
+                    s.settimeout(20)
+                    s.sendall(json.dumps(partes).encode("utf-8"))
+                    s.shutdown(socket.SHUT_WR)
+                    while True:
+                        datos = s.recv(65536)
+                        if not datos:
+                            break
+                        if reproductor is None:
+                            reproductor = subprocess.Popen(REPRODUCTOR, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                            marca = os.environ.get("VOZ_HABLAR_MARCA")
+                            if marca:  # para medir el primer sonido
+                                open(marca, "w").close()
+                        reproductor.stdin.write(datos)
+                        reproductor.stdin.flush()
+            except ConnectionError:
+                pendientes.extend(partes)
+            except socket.timeout:
+                pendientes.extend(partes)
+            except FileNotFoundError:
+                pendientes.extend(partes)
+        if reproductor:
+            reproductor.stdin.close()
+            reproductor.wait()
+    except BrokenPipeError:  # lo cortaron
+        return
+    if pendientes:
+        PiperVoice = cargar_piper()
+        v = PiperVoice.load(VOCES["es"])
+        rep = subprocess.Popen(REPRODUCTOR, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        for o in pendientes:
+            if o == PAUSA:
+                rep.stdin.write(silencio())
+                continue
+            for chunk in v.synthesize(o):
+                rep.stdin.write(chunk.audio_int16_bytes)
+        rep.stdin.close()
+        rep.wait()
+
+
+def servidor():
+    """Servicio: voces en RAM. Recibe la lista de oraciones (JSON) por el socket y devuelve el audio crudo (s16, RATE)."""
+    import gc
+    import socketserver
+    import threading
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(SOCKET)
+        print("voz-hablar: el servicio ya está corriendo", file=sys.stderr)
+        return 1
+    except OSError:
+        pass
+    try:
+        os.remove(SOCKET)
+    except FileNotFoundError:
+        pass
+    PiperVoice = cargar_piper(fijo=True)
+    cargadas = {}
+    candado = threading.Lock()  # una oración por vez (Piper/espeak no se comparte entre hilos)
+    turno = [0]                 # un pedido nuevo deja sin efecto al anterior (su voz-hablar ya fue cortado)
+
+    def voz(lang, prestadas):
+        """La voz fija o, si no es fija, una cargada solo para este pedido (se suelta al terminar)."""
+        if lang in cargadas:
+            return cargadas[lang]
+        if lang not in prestadas:
+            prestadas[lang] = PiperVoice.load(VOCES[lang])
+        return prestadas[lang]
+    # Voces fijas en RAM. VOZ_HABLAR_VOCES=es deja solo Daniela (~250 MB): Jenny se carga (~0,5 s) cuando hay una
+    # oración en inglés y se suelta al terminar. "es,en" deja las dos (~400 MB).
+    for lang in os.environ.get("VOZ_HABLAR_VOCES", "es").replace(" ", "").split(","):
+        if lang in VOCES:
+            cargadas[lang] = PiperVoice.load(VOCES[lang])
+            for _ in cargadas[lang].synthesize("Hola." if lang == "es" else "Hello."):  # queda en caliente
+                pass
+            log(f"voz {lang} cargada")
+
+    try:
+        import ctypes
+        recortar_memoria = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        recortar_memoria = None
+
+    class Pedido(socketserver.BaseRequestHandler):
+        def handle(self):
+            turno[0] += 1
+            mio = turno[0]
+            prestadas = {}
+            try:
+                self.request.settimeout(5)
+                datos = b""
+                while len(datos) < 1_000_000:
+                    parte = self.request.recv(65536)
+                    if not parte:
+                        break
+                    datos += parte
+                partes = [str(o) for o in json.loads(datos.decode("utf-8"))]
+                for o, lang in zip(partes, idiomas(partes)):
+                    with candado:
+                        if mio != turno[0]:
+                            return
+                        for chunk in voz(lang, prestadas).synthesize(o):
+                            self.request.sendall(chunk.audio_int16_bytes)
+            except (OSError, ValueError, TypeError):  # el voz-hablar que pidió ya no está, o mandó algo raro
+                pass
+            finally:  # devolver al sistema la memoria del pedido (y la voz prestada)
+                prestadas.clear()
+                gc.collect()
+                if recortar_memoria:
+                    recortar_memoria(0)
+
+    class Servidor(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    viejo = os.umask(0o177)
+    try:
+        srv = Servidor(SOCKET, Pedido)
+    finally:
+        os.umask(viejo)
+    signal.signal(signal.SIGTERM, lambda *_: (os.path.exists(SOCKET) and os.remove(SOCKET), os._exit(0)))
+    try:
+        srv.serve_forever()
+    finally:
+        if os.path.exists(SOCKET):
+            os.remove(SOCKET)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--parar"]:
+        parar()
+        return 0
+    if args == ["--servidor"]:
+        return servidor()
+    if args == ["--flujo"]:  # la charla manda cada frase por stdin mientras Claude escribe
+        if not habla_activada():
+            sys.stdin.read()
+            return 0
+        os.setpgid(0, 0)
+        parar()
+        os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+        with open(PIDFILE, "w") as f:
+            f.write(f"{os.getpid()}\n")
+        signal.signal(signal.SIGTERM, lambda *_: (borrar_pid(), os._exit(0)))
+        try:
+            hablar_flujo(iter(sys.stdin.readline, ""))
+        finally:
+            borrar_pid()
+        return 0
+    texto = " ".join(args) if args else sys.stdin.read()
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import voz_path  # noqa: F401,E402  (suma ~/.local/bin después de este bin/)
+    try:
+        import voz_aviso
+        texto = voz_aviso.sin_tecnico(texto)  # un error de programa no se lee en voz alta
+    except ImportError:
+        pass
+    if os.environ.get("VOZ_SIN_VOZ") == "1":  # orden suelta: lo que iba a decir se muestra escrito
+        import voz_aviso
+        texto = " ".join((texto or "").split())
+        if texto:
+            voz_aviso.aviso("Lexa", texto, segundos=min(20, 4 + len(texto) // 15), id="lexa")
+        return 0
+    if not habla_activada():
+        return 0
+    partes = recortar(oraciones(limpiar(texto)))
+    if not partes:
+        return 0
+
+    # Toma el lugar de la voz anterior: un grupo de procesos propio para cortarlo entero (con pw-play).
+    os.setpgid(0, 0)
+    parar()
+    os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+    with open(PIDFILE, "w") as f:
+        f.write(f"{os.getpid()}\n")
+    signal.signal(signal.SIGTERM, lambda *_: (borrar_pid(), os._exit(0)))
+
+    eve = audio_xai(partes)
+    if eve is not None:
+        rep = subprocess.Popen(REPRODUCTOR, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        rep.communicate(eve)
+        borrar_pid()
+        return 0
+
+    # Con el servicio corriendo las voces ya están en RAM: suena enseguida.
+    if os.environ.get("VOZ_HABLAR_SIN_SERVICIO") != "1" and hablar_por_servicio(partes):
+        borrar_pid()
+        return 0
+
+    # Sin servicio: como siempre, cargar acá (tarda ~1,3 s).
+    PiperVoice = cargar_piper()
+    cargadas = {}
+    reproductor = None
+    try:
+        reales = [o for o in partes if o != PAUSA]
+        langs = iter(idiomas(reales))
+        for o in partes:  # una voz por oración; cada voz se carga al hacer falta
+            if o == PAUSA:
+                if reproductor is not None:
+                    reproductor.stdin.write(silencio())
+                continue
+            lang = next(langs)
+            if lang not in cargadas:
+                cargadas[lang] = PiperVoice.load(VOCES[lang])
+                log(f"voz {lang} cargada")
+            for chunk in cargadas[lang].synthesize(o):
+                if reproductor is None:
+                    reproductor = subprocess.Popen(REPRODUCTOR, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    log("empieza a sonar")
+                reproductor.stdin.write(chunk.audio_int16_bytes)
+            log(f"{lang}: {o}")
+        if reproductor:
+            reproductor.stdin.close()
+            reproductor.wait()
+    except BrokenPipeError:  # el reproductor se cerró (lo cortaron)
+        if reproductor:
+            reproductor.stdin = None
+    finally:
+        borrar_pid()
+    return 0
+
+
+def borrar_pid():
+    """Borra hablar.pid solo si todavía es de este proceso (la voz nueva ya pudo escribir el suyo)."""
+    try:
+        with open(PIDFILE) as f:
+            if f.read().strip() == str(os.getpid()):
+                os.remove(PIDFILE)
+    except FileNotFoundError:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

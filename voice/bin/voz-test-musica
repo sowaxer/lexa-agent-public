@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+# Pruebas de la TANDA 4 (música Spotify por playerctl): parser de las líneas de `playerctl --follow` con fixtures,
+# interpolación de la posición, comandos de voz-barra-ctl, carátulas (descarga + caché + degradé), la fuente con un
+# playerctl FALSO (un solo proceso vivo, sin consultas repetidas), el menú Música (layout, zonas, teclado, reductor
+# con IO falso) y la barra/menú dibujados con cairo puro y verificados con pixeles.py. Sin pantalla, sin Spotify, sin red
+# (el único "servidor" es un http.server en 127.0.0.1).
+import argparse
+import http.server
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+BIN = os.environ.get("VOZ_BIN") or os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN)
+TMP = tempfile.mkdtemp(prefix="voz-test-musica-")
+os.environ["TZ"] = "UTC"
+time.tzset()
+os.environ["XDG_RUNTIME_DIR"] = TMP
+os.environ["XDG_CACHE_HOME"] = os.path.join(TMP, "cache")
+os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "state")
+os.environ["LEXA_BARRA_LOG"] = os.path.join(TMP, "barra.log")
+os.environ.pop("LEXA_K", None)
+
+import cairo  # noqa: E402
+from barra import app, caratula, ctl, dibujo, estado as E, medidas as M, menus as MM, panel as P  # noqa: E402
+from barra.fuentes import musica as F  # noqa: E402
+from barra.menus import base, musica as MU  # noqa: E402
+from barra.pruebas import pixeles  # noqa: E402
+
+OK = TOTAL = 0
+
+
+def prueba(nombre, cond):
+    global OK, TOTAL
+    TOTAL += 1
+    OK += bool(cond)
+    print(("✅ " if cond else "❌ ") + nombre)
+
+
+T = "\t"
+L_PLAY = T.join(["Playing", "Nuvole bianche", "Ludovico Einaudi", "https://i.scdn.co/image/ab67616d", "357000000", "0.70", "84500000"])
+L_PAUSA = T.join(["Paused", "Nuvole bianche", "Ludovico Einaudi", "https://i.scdn.co/image/ab67616d", "357000000", "0.70", "90250000"])
+L_OTRO = T.join(["Playing", "Una mattina — Ñandú", "Einaudi, Yann", "", "195000000", "0.5", "0"])
+
+
+class IOFalso:
+    def __init__(self):
+        self.cmds, self.lanzados = [], []
+
+    def run(self, cmd, timeout=4):
+        self.cmds.append(list(cmd))
+        return True
+
+    def lanzar(self, cmd):
+        self.lanzados.append(list(cmd))
+        return True
+
+    def script(self, n):
+        return "/bin/" + n
+
+
+# ================================================================ parser (fixtures de playerctl)
+m = F.parsear_linea(L_PLAY, 100.0)
+prueba("parser: Playing -> presente, sonando, título/artista/art tal cual",
+       m["presente"] and m["sonando"] and m["estado"] == "Playing" and m["titulo"] == "Nuvole bianche"
+       and m["artista"] == "Ludovico Einaudi" and m["art"].startswith("https://i.scdn.co/"))
+prueba("parser: length y position en microsegundos -> segundos; volume 0.70 -> 70", m["dur"] == 357.0 and m["pos"] == 84.5 and m["vol"] == 70 and m["t0"] == 100.0)
+mp = F.parsear_linea(L_PAUSA, 5.0)
+prueba("parser: Paused -> sonando False, estado Paused, pos 90.25", mp["presente"] and not mp["sonando"] and mp["estado"] == "Paused" and mp["pos"] == 90.25)
+mo = F.parsear_linea(L_OTRO, 1.0)
+prueba("parser: tildes/ñ/guion largo, artUrl vacío y volumen .5", mo["titulo"] == "Una mattina — Ñandú" and mo["art"] == "" and mo["vol"] == 50 and mo["pos"] == 0.0)
+prueba("parser: línea vacía / solo espacios -> None (Spotify cerrado)", F.parsear_linea("") is None and F.parsear_linea("   ") is None and F.parsear_linea(None) is None)
+prueba("parser: Stopped o sin título -> None", F.parsear_linea(T.join(["Stopped", "", "", "", "0", "1", "0"])) is None
+       and F.parsear_linea(T.join(["Playing", "", "x", "", "10", "1", "0"])) is None)
+prueba("parser: menos de 5 campos -> None", F.parsear_linea("Playing\tsolo título") is None)
+prueba("parser: campos numéricos basura no rompen (0)", F.parsear_linea(T.join(["Playing", "T", "A", "", "xx", "yy", "zz"]))["dur"] == 0.0)
+prueba("parser: línea de 5 campos (sin volume ni position) -> vol None, pos 0", F.parsear_linea(T.join(["Paused", "T", "A", "", "1000000"]))["vol"] is None)
+prueba("el formato de playerctl lleva los 9 campos en ese orden", F.FORMATO.count("{{") == 9 and F.FORMATO.startswith("{{status}}") and "{{mpris:artUrl}}" in F.FORMATO and "{{position}}" in F.FORMATO and F.FORMATO.endswith("{{xesam:url}}"))
+prueba("--follow: un solo proceso (cualquier reproductor, sin -p) con --follow metadata", F.CMD_FOLLOW[:3] == ["playerctl", "--follow", "metadata"] and "--format" in F.CMD_FOLLOW)
+
+# ================================================================ interpolación del reloj
+prueba("posicion: sonando avanza con el reloj (84.5 + 10)", F.posicion(m, 110.0) == 94.5)
+prueba("posicion: en pausa queda quieta", F.posicion(mp, 999.0) == 90.25)
+prueba("posicion: tope en la duración", F.posicion(m, 100000.0) == 357.0)
+prueba("posicion: sin t0 (fixture) devuelve pos", F.posicion({"sonando": True, "pos": 12, "dur": 100, "t0": None}) == 12)
+prueba("fmt_tiempo: 0:00, 1:24, 59:59, 1:00:05", [F.fmt_tiempo(x) for x in (0, 84.9, 3599, 3605)] == ["0:00", "1:24", "59:59", "1:00:05"])
+
+# ================================================================ comandos
+prueba("comando: play/pause/next", F.comando("play") == ["playerctl", "play"] and F.comando("play", player="spotify") == ["playerctl", "-p", "spotify", "play"] and F.comando("pause")[-1] == "pause" and F.comando("next")[-1] == "next")
+prueba("comando: prev -> previous (playerctl no tiene 'prev')", F.comando("prev") == ["playerctl", "previous"])
+prueba("comando: seek 83.5 -> position 83.5; seek 90 -> position 90", F.comando("seek", 83.5)[-2:] == ["position", "83.5"] and F.comando("seek", 90)[-2:] == ["position", "90"])
+prueba("comando: vol 70 -> volume 0.70 (el volumen interno de Spotify, como voz-media)", F.comando("vol", 70)[-2:] == ["volume", "0.70"] and F.comando("vol", 0)[-1] == "0.00" and F.comando("vol", 100)[-1] == "1.00")
+
+
+def invalido(*a):
+    try:
+        F.comando(*a)
+        return False
+    except ValueError:
+        return True
+
+
+prueba("comando: inválidos (vol 101, vol -1, seek sin valor, seek -3, play 5, subcomando raro)", all(invalido(*a) for a in (("vol", 101), ("vol", -1), ("seek",), ("seek", -3), ("play", 5), ("borrar",))))
+
+# ================================================================ ctl: musica ...
+es = E.Estado()
+
+
+class Acc:
+    cmds = []
+
+    @staticmethod
+    def musica(cmd):
+        Acc.cmds.append(cmd)
+
+
+prueba("ctl musica play/pause/next/prev -> ok y el comando de playerctl", [ctl.procesar(f"musica {s}", es, Acc) for s in ("play", "pause", "next", "prev")] == ["ok"] * 4
+       and [c[-1] for c in Acc.cmds] == ["play", "pause", "next", "previous"])
+prueba("ctl musica seek 83 / vol 40", ctl.procesar("musica seek 83", es, Acc) == "ok" and Acc.cmds[-1][-2:] == ["position", "83"]
+       and ctl.procesar("musica vol 40", es, Acc) == "ok" and Acc.cmds[-1][-2:] == ["volume", "0.40"])
+n_ = len(Acc.cmds)
+errs = [ctl.procesar(x, es, Acc) for x in ("musica", "musica vol", "musica vol 150", "musica vol x", "musica seek -1", "musica saltar", "musica play 3", "musica seek 1 2")]
+prueba("ctl musica: entradas inválidas -> error y no ejecuta nada", all(r.startswith("error") for r in errs) and len(Acc.cmds) == n_)
+prueba("ctl musica sin la app de música -> error claro", ctl.procesar("musica play", es, object()).startswith("error: la música no está"))
+prueba("ctl: 'musica' figura en ORDENES y en el texto de ayuda", "musica" in ctl.ORDENES and "musica" in ctl.procesar("zzz", es, Acc))
+cli = open(os.path.join(BIN, "voz-barra-ctl"), encoding="utf-8").read()
+prueba("voz-barra-ctl documenta musica play|pause|next|prev|seek|vol", "musica play|pause|next|prev|seek" in cli)
+prueba("estado (JSON del socket) trae musica {presente:false} desde el inicio", json.loads(ctl.procesar("estado", es, Acc))["musica"] == {"presente": False})
+
+# ================================================================ carátulas: descarga, caché, degradé
+ENV = {"XDG_CACHE_HOME": os.path.join(TMP, "cache")}
+sf_rojo = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
+c_ = cairo.Context(sf_rojo)
+c_.set_source_rgb(.9, .1, .1)
+c_.paint()
+SRV = os.path.join(TMP, "srv")
+os.makedirs(SRV)
+sf_rojo.write_to_png(os.path.join(SRV, "rojo.png"))
+open(os.path.join(SRV, "grande.bin"), "wb").write(b"x" * (F.MAX_TAPA + 10))
+PEDIDOS = []
+
+
+class H(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *a, **k):
+        super().__init__(*a, directory=SRV, **k)
+
+    def do_GET(self):
+        PEDIDOS.append(self.path)
+        super().do_GET()
+
+    def log_message(self, *a):
+        pass
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+URL = f"http://127.0.0.1:{srv.server_address[1]}/rojo.png"
+ruta = F.bajar_tapa(URL, ENV)
+prueba("caratula: se baja a ~/.cache/lexa/caratulas/<sha1>.jpg", ruta == F.ruta_tapa(URL, ENV) and ruta.endswith(".jpg") and os.path.isfile(ruta)
+       and "/lexa/caratulas/" in ruta and len(os.path.basename(ruta)) == 44)
+n_ped = len(PEDIDOS)
+prueba("caratula: segunda vez sale de la caché (0 pedidos nuevos)", F.bajar_tapa(URL, ENV) == ruta and len(PEDIDOS) == n_ped == 1)
+prueba("caratula: url inválida (ftp, vacía, javascript) -> '' sin pedir nada", all(F.bajar_tapa(u, ENV) == "" for u in ("ftp://x/y.jpg", "", "javascript:1", "/etc/passwd")))
+prueba("caratula: archivo de más de 3 MiB se rechaza y no deja basura", F.bajar_tapa(URL.replace("rojo.png", "grande.bin"), ENV) == ""
+       and not os.path.exists(F.ruta_tapa(URL.replace("rojo.png", "grande.bin"), ENV)) and not [f for f in os.listdir(F.dir_caratulas(ENV)) if f.endswith(".tmp")])
+prueba("caratula: servidor caído / 404 -> '' (sin excepción)", F.bajar_tapa(URL.replace("rojo.png", "no-existe.png"), ENV) == "" and F.bajar_tapa("http://127.0.0.1:1/x.jpg", ENV, timeout=1) == "")
+prueba("caratula: file:// se copia a la caché", F.bajar_tapa("file://" + os.path.join(SRV, "rojo.png"), ENV).endswith(".jpg"))
+prueba("tapa_en_cache: hay -> ruta; no hay -> ''", F.tapa_en_cache(URL, ENV) == ruta and F.tapa_en_cache("https://x/otra", ENV) == "")
+car = os.path.join(TMP, "poda")
+os.makedirs(car)
+for i in range(12):
+    p_ = os.path.join(car, f"{i:02d}.jpg")
+    open(p_, "w").write("x")
+    os.utime(p_, (1000 + i, 1000 + i))
+F.podar(car, 5)
+prueba("podar: deja las 5 más nuevas", sorted(os.listdir(car)) == [f"{i:02d}.jpg" for i in range(7, 12)])
+img = caratula.cargar(ruta, 28)
+prueba("caratula.cargar: PNG (aunque se llame .jpg) -> superficie 28x28 con el rojo", img is not None and img.get_width() == 28
+       and all(abs(a - b) <= 2 for a, b in zip(pixeles.pixel((28, 28, img.get_stride(), bytes(img.get_data())), 14, 14)[:3], (229, 25, 25))))
+prueba("caratula.cargar: ruta inexistente o archivo corrupto -> None", caratula.cargar("/no/existe.jpg", 28) is None
+       and caratula.cargar(os.path.join(SRV, "grande.bin"), 28) is None)
+a1, a2 = caratula.colores_arte("Nuvole bianche"), caratula.colores_arte("Nuvole bianche")
+prueba("degradé: estable por título y distinto entre títulos", a1 == a2 and a1 != caratula.colores_arte("Experience") and all(0 <= c <= 1 for t in a1 for c in t))
+
+# ================================================================ la fuente con callbacks (sin proceso)
+ev = []
+ahora = [50.0]
+bajadas = []
+src = F.Musica(lambda k, v: ev.append((k, v)), bajar=lambda u: (bajadas.append(u), os.path.join(TMP, "falsa.jpg"))[1], reloj=lambda: ahora[0], hilo=False)
+os.makedirs(os.path.dirname(F.ruta_tapa("https://i.scdn.co/image/ab67616d", ENV)), exist_ok=True)
+src.al_linea(L_PLAY)
+k, v = ev[0]
+prueba("fuente: primera línea -> emite ('musica', estado) con sonando True y t0 del reloj", k == "musica" and v["sonando"] and v["t0"] == 50.0 and v["titulo"] == "Nuvole bianche")
+prueba("fuente: la carátula se pide UNA vez y se publica cuando llega (tapa = ruta)", bajadas == ["https://i.scdn.co/image/ab67616d"] and ev[-1][1]["tapa"].endswith("falsa.jpg") and len(ev) == 2)
+ahora[0] = 60.0
+src.al_linea(L_PAUSA)
+prueba("fuente: pausa -> sonando False de inmediato, misma carátula sin volver a bajarla", ev[-1][1]["sonando"] is False and ev[-1][1]["tapa"].endswith("falsa.jpg") and len(bajadas) == 1)
+src.al_linea(L_OTRO)
+prueba("fuente: tema sin carátula -> tapa '' (degradé) y no pide nada", ev[-1][1]["tapa"] == "" and ev[-1][1]["art"] == "" and len(bajadas) == 1 and ev[-1][1]["vol"] == 50)
+src.al_linea("")
+prueba("fuente: línea vacía (Spotify se cerró) -> {'presente': False}", ev[-1] == ("musica", {"presente": False}))
+fallas = []
+src2 = F.Musica(lambda k, v: None, bajar=lambda u: (fallas.append(u), "")[1], hilo=False)
+src2.al_linea(L_PLAY)
+src2.al_linea(L_PAUSA)
+src2.al_linea(L_PLAY)
+prueba("fuente: si la descarga falla no reintenta en cada evento (queda el degradé)", len(fallas) == 1)
+ev3 = []
+ret = {}
+
+
+def bajar_lenta(u):
+    ret["u"] = u
+    return os.path.join(TMP, "vieja.jpg")
+
+
+src3 = F.Musica(lambda k, v: ev3.append(v), bajar=lambda u: "", hilo=False)
+src3.al_linea(L_PLAY)
+src3.actual = dict(F.AUSENTE)
+src3.bajar = bajar_lenta
+src3._bajando.clear()
+src3._pedir_tapa("https://i.scdn.co/image/ab67616d")
+prueba("fuente: una carátula que llega tarde (ya cambió el tema) no pisa el estado", ev3[-1].get("tapa", "") == "" and src3.actual == F.AUSENTE)
+
+# ================================================================ la fuente con un playerctl FALSO (proceso vivo)
+BINF = os.path.join(TMP, "bin")
+os.makedirs(BINF)
+SALIDA = os.path.join(TMP, "falso.log")
+with open(os.path.join(BINF, "playerctl"), "w") as f:
+    f.write(f"""#!/bin/sh
+echo "$@" >> '{SALIDA}'
+case " $* " in
+  *" --follow "*)
+    printf 'Playing\\tNuvole bianche\\tEinaudi\\t\\t357000000\\t0.70\\t84000000\\n'
+    sleep 0.4
+    printf 'Paused\\tNuvole bianche\\tEinaudi\\t\\t357000000\\t0.70\\t88000000\\n'
+    sleep 0.4
+    printf '\\n'
+    exec sleep 30 ;;
+  *) printf 'Playing\\tNuvole bianche\\tEinaudi\\t\\t357000000\\t0.70\\t90000000\\n' ;;
+esac
+""")
+os.chmod(os.path.join(BINF, "playerctl"), 0o755)
+PATH0 = os.environ["PATH"]
+os.environ["PATH"] = BINF + os.pathsep + PATH0
+evp, tev = [], []
+vivo = F.Musica(lambda k, v: (evp.append(v), tev.append(time.monotonic())))
+t0 = time.monotonic()
+vivo.iniciar()
+fin = time.monotonic() + 4
+while time.monotonic() < fin and len(evp) < 3:
+    time.sleep(0.02)
+vivo.parar()
+prueba("proceso vivo: 3 eventos (suena, pausa, cierra) en orden", len(evp) == 3 and evp[0]["sonando"] and evp[1]["sonando"] is False and evp[2] == {"presente": False})
+prueba("proceso vivo: el primer evento llega en < 500 ms y la pausa < 500 ms después de salir de la línea", tev[0] - t0 < 0.5 and 0.3 < tev[1] - tev[0] < 0.9)
+lan = open(SALIDA).read().strip().splitlines()
+prueba("proceso vivo: playerctl se lanzó UNA sola vez (con --follow), sin consultas repetidas", len(lan) == 1 and "--follow" in lan[0])
+log = open(os.environ["LEXA_BARRA_LOG"]).read().splitlines() if os.path.exists(os.environ["LEXA_BARRA_LOG"]) else []
+prueba("proceso vivo: barra.log anota 1 sola línea 'lanza' (≤ 2 en reposo)", len([l for l in log if " lanza " in l]) == 1)
+una = F.leer_una_vez()
+prueba("leer_una_vez: UNA consulta (metadata sin --follow) con la posición exacta", una["pos"] == 90.0 and una["titulo"] == "Nuvole bianche"
+       and len([l for l in open(SALIDA).read().splitlines() if "metadata" in l and "--follow" not in l]) == 1)   # UNA consulta de metadata (más las de elegir el que suena)
+cd = MU.cargar()
+prueba("menú cargar(): datos listos (presente, vol 70, cola vacía: MPRIS no la da)", cd["presente"] and cd["vol"] == 70 and cd["cola"] == [] and cd["_aviso"] == "")
+os.environ["PATH"] = os.path.join(TMP, "vacio")
+prueba("sin playerctl instalado: iniciar() emite ausente y no explota; cargar() -> presente False",
+       (lambda e: (F.Musica(lambda k, v: e.append(v)).iniciar(), e == [{"presente": False}])[1])([]) and MU.cargar() == {"presente": False, "abierto": False, "cola": [], "_aviso": ""})
+os.environ["PATH"] = PATH0
+
+# ================================================================ menú: layout, zonas, teclado, reductor
+fx = MU.fixture()
+mm = MM.modulo("musica").construir(fx)
+prueba("menú: ancho 565 (400 del v4 × K) y alto medido razonable (con cola ≤ 875)", mm.pw == M.MENUS["musica"][0] == 565 and 400 < mm.ph <= M.PH_MAX)
+prueba("menú: zonas prev, pp, next, seek, vol (y ninguna más)", [z["id"] for z in mm.zonas_local] == ["seek", "prev", "pp", "next", "vol"])
+z = {z["id"]: z for z in mm.zonas_local}
+prueba("menú: botones 56/73/56 (spec), play centrado", [round(z[i]["rect"][2]) for i in ("prev", "pp", "next")] == [56, 73, 56]
+       and abs(z["pp"]["rect"][0] + 73 / 2 - (mm.pw / 2)) < 1)
+prueba("menú: la barra de progreso mide 6 px (8 con hover) en una zona clicable de 22", MU.SEEK_H == 6 and MU.SEEK_H_HOVER == 8 and z["seek"]["rect"][3] == 22)
+prueba("menú: seek es un 'desl' con valor = % de progreso (84/357 = 23.5 %)", z["seek"]["tipo"] == "desl" and abs(z["seek"]["valor"] - 100 * 84 / 357) < .01)
+sc = MU.construir(dict(fx, cola=[]))
+prueba("menú: sin cola no se dibuja 'A continuación' (más bajo que con cola)", sc.ph < mm.ph and mm.ph - sc.ph > 150)
+prueba("menú sin música: 'Spotify no está abierto' + botón Abrir (sin controles)", [z_["id"] for z_ in MU.construir({"presente": False}).zonas_local] == ["abrir"])
+io = IOFalso()
+d = MU.reducir(fx, {"id": "pp"}, io)
+prueba("reducir pp: playerctl play-pause, alterna sonando y fija la posición", io.cmds[-1][-1] == "play-pause" and d["sonando"] is False and d["estado"] == "Paused" and d["pos"] >= 84)
+d2 = MU.reducir(d, {"id": "pp"}, io)
+prueba("reducir pp otra vez -> vuelve a sonar", d2["sonando"] is True)
+MU.reducir(fx, {"id": "next"}, io)
+MU.reducir(fx, {"id": "prev"}, io)
+prueba("reducir next/prev: playerctl next / previous", io.cmds[-2][-1] == "next" and io.cmds[-1][-1] == "previous")
+d = MU.reducir(fx, {"id": "seek", "valor": 50}, io)
+prueba("reducir seek 50 %: position 178.5 y pos local actualizada", io.cmds[-1][-2:] == ["position", "178.5"] and d["pos"] == 178.5)
+d = MU.reducir(fx, {"id": "vol", "valor": 130}, io)
+prueba("reducir vol (tope 100): volume 1.00", io.cmds[-1][-2:] == ["volume", "1.00"] and d["vol"] == 100)
+MU.reducir({"presente": False}, {"id": "pp"}, io)
+MU.reducir({"presente": False}, {"id": "abrir"}, io)
+prueba("reducir sin Spotify: pp no hace nada; abrir lanza voz-spotify", io.cmds[-1][-2:] == ["position", "178.5"] or io.cmds[-1][-1] == "1.00"
+       and io.lanzados[-1] == ["/bin/voz-spotify"])
+ui = {}
+acc = mm.tecla(ui, "abajo")
+prueba("teclado: primera flecha enfoca una zona; Enter sobre play -> acción pp", acc is None and ui.get("foco") is not None)
+ui = {"foco": "pp"}
+prueba("teclado: Enter/espacio en play -> pp", mm.tecla(ui, "enter") == {"id": "pp", "tipo": "btn"} and mm.tecla(ui, "espacio") == {"id": "pp", "tipo": "btn"})
+ui = {"foco": "seek"}
+prueba("teclado: flecha der en la barra de progreso = +5 %", mm.tecla(ui, "der")["valor"] == round(100 * 84 / 357) + 5 and mm.tecla(ui, "der")["id"] == "seek")
+ui = {"foco": "prev"}
+prueba("teclado: flechas desde anterior llegan a play y a siguiente", (mm.tecla(ui, "der"), ui["foco"])[1] == "pp" and (mm.tecla(ui, "der"), ui["foco"])[1] == "next")
+zon = mm.zonas(960)
+zs = {z_["id"]: z_ for z_ in zon}
+acc = mm.accion_clic(zs["seek"], zs["seek"]["rect"][0] + zs["seek"]["rect"][2] / 2)
+prueba("clic en la mitad de la barra -> seek 50", acc == {"id": "seek", "tipo": "desl", "valor": 50})
+d_vivo = dict(fx, t0=10.0, pos=100.0, dur=200.0)
+prueba("progreso: sonando avanza con el reloj real (pos + transcurrido) y no pasa de la duración",
+       0 <= MU.pct_progreso(d_vivo, 10.0) - 50 < .01 and abs(MU.pct_progreso(d_vivo, 60.0) - 75) < .01 and MU.pct_progreso(d_vivo, 9999.0) == 100)
+prueba("progreso: duración 0 (desconocida) -> 0 % sin dividir por cero", MU.pct_progreso({"dur": 0, "pos": 5}) == 0)
+nd = MU.datos_de_estado({"presente": True, "sonando": True, "titulo": "X", "vol": None}, {"cola": [{"titulo": "Y"}], "vol": 33})
+prueba("datos_de_estado: conserva la cola y el volumen previo si el evento no trae volumen", nd["cola"] == [{"titulo": "Y"}] and nd["vol"] == 33)
+prueba("menus: 'musica' se abre por el contrato común (modulo/fixture/cargando) y NUEVOS sigue con 9",
+       MM.es_nuevo("musica") and len(MM.NUEVOS) == 9 and MM.fixture("musica")["titulo"] and MM.cargando("musica").pw == 565)
+prueba("medidas: 'musica' es menú de centro (se ancla a 960 aunque el chip esté a un costado)", "musica" in M.MENUS_CENTRO and M.ancla_panel("musica", 400, 565) == 960)
+
+# ================================================================ barra: chip en la fila de Lexa
+est = E.Estado(E.cargar_fixture("estado"))
+sin = dibujo.disposicion(est.copia(), lambda s: 10 * len(s))
+prueba("sin música no hay chip en la disposición", not any(i["id"] == "musica" for i in sin))
+est.poner("musica", dict(fx, tapa=ruta))
+con_ = dibujo.disposicion(est.copia(), lambda s: 10 * len(s))
+chip = next(i for i in con_ if i["id"] == "musica")
+prueba("con música: chip 72x40 (spec v4×K) dentro de la fila de Lexa [599..1322]", (chip["w"], chip["h"]) == (72, 40) and 599 <= chip["x"] and chip["x"] + chip["w"] <= 1322 and chip["menu"] == "musica")
+prueba("chip: es clicable (pieza_en lo encuentra) y abre el menú 'musica'", dibujo.pieza_en(con_, chip["x"] + 36, chip["y"] + 20)["menu"] == "musica")
+prueba("chip: no pisa el botón Charla ni el ticker (queda a la izquierda del botón más ancho)", chip["x"] + chip["w"] < 1322 - 80 and chip["x"] > 599 + 200)
+prueba("eq: sonando late (alturas distintas entre instantes y entre barras); pausado .25 fijo",
+       dibujo.alturas_eq(True, 0.1) != dibujo.alturas_eq(True, 0.4) and len(set(dibujo.alturas_eq(True, 0.7))) == 3 and dibujo.alturas_eq(False, 0.1) == dibujo.alturas_eq(False, 9.9) == [.25] * 3)
+
+
+def render(e, t=1.0, **kw):
+    ruta_ = os.path.join(TMP, f"r{len(os.listdir(TMP))}.png")
+    dibujo.render_png(ruta_, e, t, **kw)
+    return ruta_, pixeles.cargar(ruta_)
+
+
+def caja(r, x0, y0, x1, y1):
+    return [r[i] for i in range(0, 0)] or (x0, y0, x1, y1)
+
+
+def no_vidrio(img, c):
+    """Cuenta píxeles de la caja que NO son el vidrio de prueba (8, 8, 10) ±6."""
+    n = 0
+    for y in range(c[1], c[3]):
+        for x in range(c[0], c[2]):
+            r, g, b, _ = pixeles.pixel(img, x, y)
+            n += max(abs(r - 8), abs(g - 8), abs(b - 10)) > 6
+    return n
+
+
+cx0, cy0 = int(chip["x"]), int(chip["y"])
+tapa_c = (cx0 + 6, cy0 + 6, cx0 + 6 + 28, cy0 + 6 + 28)
+eq_c = (cx0 + 6 + 28 + 10, cy0 + 6, cx0 + 6 + 28 + 10 + 15, cy0 + 34)
+_, im_sin = render(E.Estado(E.cargar_fixture("estado")).copia())
+_, im_on = render(est.copia())
+prueba("PNG chip: la caja de la tapa (28x28) dentro de [599,11,1322,79] tiene ≥ 200 píxeles no-vidrio", 599 <= tapa_c[0] and tapa_c[2] <= 1322 and 11 <= tapa_c[1] and tapa_c[3] <= 79 and no_vidrio(im_on, tapa_c) >= 200)
+caja_bytes = lambda im, c: [pixeles.pixel(im, x, y) for y in range(c[1], c[3]) for x in range(c[0], c[2])]
+prueba("PNG chip: sin música esa misma caja es solo vidrio/texto del ticker (muy distinta de la del chip: ≥ 200 px de diferencia)",
+       sum(1 for a, b in zip(caja_bytes(im_sin, tapa_c), caja_bytes(im_on, tapa_c)) if a != b) >= 200)
+fallos = pixeles.verificar(render(est.copia())[0], [{"nombre": "centro de la tapa con la carátula descargada (rojo)", "xy": [cx0 + 20, cy0 + 20], "rgb": [229, 25, 25], "tol": 12},
+                                                    {"nombre": "las barras del eq son lavanda", "caja": [eq_c[0], eq_c[1], eq_c[2], eq_c[3]], "brillo_min": 150, "cuenta_min": 30}])
+prueba("PNG chip: carátula real (PNG de caché) en el centro y barras lav del eq (pixeles.py)", not fallos)
+paus = dict(est.copia(), musica=dict(est.copia()["musica"], sonando=False))
+_, p1 = render(paus, t=1.0)
+_, p2 = render(paus, t=1.3)
+_, s1 = render(est.copia(), t=1.0)
+_, s2 = render(est.copia(), t=1.3)
+bytes_eq = lambda im: [pixeles.pixel(im, x, y) for y in range(eq_c[1], eq_c[3]) for x in range(eq_c[0], eq_c[2])]
+prueba("PNG eq: en pausa dos capturas separadas 0,3 s son idénticas en la caja del eq", bytes_eq(p1) == bytes_eq(p2))
+prueba("PNG eq: sonando las dos capturas difieren (late)", bytes_eq(s1) != bytes_eq(s2))
+prueba("PNG eq: pausado las barras son más bajas (menos píxeles lav) que sonando", no_vidrio(p1, eq_c) < no_vidrio(s1, eq_c) or no_vidrio(p1, eq_c) < no_vidrio(s2, eq_c))
+_, im_ausente = render(dict(est.copia(), musica={"presente": False}))
+prueba("PNG: Spotify cerrado -> el chip desaparece (las cajas de tapa y eq quedan idénticas a las de la barra sin música)",
+       caja_bytes(im_ausente, tapa_c) == caja_bytes(im_sin, tapa_c) and caja_bytes(im_ausente, eq_c) == caja_bytes(im_sin, eq_c))
+largo = dict(E.cargar_fixture("estado"), ticker=["Un texto larguísimo del ticker que tendría que seguir hasta el botón de charla y pasar bajo el chip de música"])
+_, im_l = render(dict(est.copia(), ticker=largo["ticker"]), t=1.0)
+x_ticker_fin = int(chip["x"]) - 17
+prueba("PNG ticker: con el chip, el texto del ticker termina antes de él (hueco ≤ 3 px de texto entre ticker y chip)", no_vidrio(im_l, (x_ticker_fin + 2, cy0 + 12, cx0, cy0 + 28)) <= 3)
+
+# ================================================================ menú: PNG con pixeles.py
+# el logo de la app que suena sale de los íconos del sistema (varía por máquina): en la prueba, un squircle verde fijo
+from barra import apps_indice as _AI  # noqa: E402
+_logo = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
+_cl = cairo.Context(_logo)
+_cl.set_source_rgb(30 / 255, 215 / 255, 96 / 255)
+_cl.paint()
+_AI.icono_de_app = lambda app_, icono_campo="": _logo
+ns = argparse.Namespace(menu="musica", prueba=True, png=os.path.join(TMP, "menu.png"))
+dm = dict(fx, tapa=ruta, t0=None)
+app.renderizar_menu_png(ns, app.estado_inicial(True), P.Panel(reduce=True), datos=dm)
+img = pixeles.cargar(ns.png)
+mm2 = app.construir_menu("musica", dm, True)
+ox, oy = 960 - mm2.pw / 2, M.YB
+zz = {z_["id"]: z_ for z_ in mm2.zonas_local}
+sx, sy, sw, sh = zz["seek"]["rect"]
+yb_ = int(oy + sy + sh / 2)
+pct = 100 * 84 / 357
+fallos = pixeles.verificar(ns.png, [
+    {"nombre": "carátula 124x124 de la caché (rojo) en el centro", "xy": [int(ox + 23 + 62), int(oy + 20 + 62)], "rgb": [229, 25, 25], "tol": 14},
+    {"nombre": "barra de progreso: tramo recorrido claro", "xy": [int(ox + sx + sw * pct / 100 * .5), yb_], "rgb": [242, 242, 244], "tol": 6},
+    {"nombre": "barra de progreso: tramo pendiente tenue (no claro)", "xy": [int(ox + sx + sw * .8), yb_], "no_rgb": [242, 242, 244], "tol": 40},
+    {"nombre": "play/pausa: disco relleno claro", "xy": [int(ox + zz["pp"]["rect"][0] + 12), int(oy + zz["pp"]["rect"][1] + 36)], "rgb": [242, 242, 244], "tol": 6},
+    {"nombre": "play/pausa: símbolo oscuro en el centro (barra de pausa)", "xy": [int(ox + zz["pp"]["rect"][0] + 36 - 8), int(oy + zz["pp"]["rect"][1] + 36)], "no_rgb": [242, 242, 244], "tol": 30},
+    {"nombre": "texto del título (píxeles claros junto a la carátula)", "caja": [int(ox + 23 + 124 + 17), int(oy + 30), int(ox + 23 + 124 + 17 + 300), int(oy + 70)], "brillo_min": 200, "cuenta_min": 60},
+    {"nombre": "volumen 70 %: relleno glassy (blanco .38 sobre el riel)", "xy": [int(ox + zz["vol"]["rect"][0] + zz["vol"]["rect"][2] * .5), int(oy + zz["vol"]["rect"][1] + 20)], "rgb": [117, 117, 118], "tol": 12},
+    {"nombre": "volumen 70 %: el tramo de 90 % queda sin relleno", "xy": [int(ox + zz["vol"]["rect"][0] + zz["vol"]["rect"][2] * .9), int(oy + zz["vol"]["rect"][1] + 20)], "no_rgb": [117, 117, 118], "tol": 30},
+])
+verdes = sum(1 for y in range(int(oy + 20), int(oy + 144)) for x in range(int(ox + 23 + 124 + 10), int(ox + 23 + 124 + 40))
+             if all(abs(a - b) <= 12 for a, b in zip(pixeles.pixel(img, x, y)[:3], (30, 215, 96))))
+prueba("PNG menú: carátula, progreso recorrido/pendiente, play, título y volumen (pixeles.py)", not fallos)
+prueba("PNG menú: el logo de la app que suena (verde fijo en la prueba) está junto a la carátula (≥ 60 px)", verdes >= 60)
+if fallos:
+    for f in fallos:
+        print("   ", f)
+dx_pp = [pixeles.pixel(img, int(ox + zz["pp"]["rect"][0] + 36 + dx), int(oy + zz["pp"]["rect"][1] + 36))[:3] for dx in (-8, 0, 8)]
+prueba("PNG menú: el símbolo de pausa son dos barras con hueco al medio (oscuro, claro, oscuro)", dx_pp[0][0] < 80 and dx_pp[1][0] > 200 and dx_pp[2][0] < 80)
+dm_p = dict(dm, sonando=False, estado="Paused")
+ns.png = os.path.join(TMP, "menu-p.png")
+app.renderizar_menu_png(ns, app.estado_inicial(True), P.Panel(reduce=True), datos=dm_p)
+im_p = pixeles.cargar(ns.png)
+prueba("PNG menú en pausa: la carátula se achica (.9) -> el borde de la tapa queda vidrio y el ícono pasa a play (centro del disco con triángulo)",
+       pixeles.pixel(im_p, int(ox + 23 + 3), int(oy + 20 + 62))[:3][0] < 40 and pixeles.pixel(img, int(ox + 23 + 3), int(oy + 20 + 62))[0] > 60)
+ns.png = os.path.join(TMP, "menu-n.png")
+app.renderizar_menu_png(ns, app.estado_inicial(True), P.Panel(reduce=True), datos={"presente": False, "cola": [], "_aviso": ""})
+prueba("PNG menú sin Spotify: dibuja el aviso y el botón (hay píxeles claros de texto)", pixeles.verificar(ns.png, [{"nombre": "texto", "caja": [int(960 - 200), int(M.YB + 20), int(960 + 200), int(M.YB + 140)], "brillo_min": 100, "cuenta_min": 40}]) == [])
+ns.png = os.path.join(TMP, "menu-h.png")
+app.renderizar_menu_png(ns, app.estado_inicial(True), P.Panel(reduce=True), ui={"hover": "seek"}, datos=dm)
+im_h = pixeles.cargar(ns.png)
+alto = lambda im: sum(1 for y in range(int(oy + sy), int(oy + sy + sh)) if pixeles.pixel(im, int(ox + sx + 40), y)[0] > 200)
+prueba("PNG menú: con hover la barra de progreso crece de 6 a 8 px", alto(img) in (5, 6, 7) and alto(im_h) >= alto(img) + 1)
+
+# ================================================================ cableado (texto de app.py) e integración
+srcapp = open(os.path.join(BIN, "barra", "app.py"), encoding="utf-8").read()
+prueba("app.py: la fuente de música se arranca con las demás (musica.Musica(cambio))", "musica.Musica(cambio)" in srcapp)
+prueba("app.py: el eq anima a ~20 cuadros/s (7 con reducir movimiento) solo mientras suena y para al pausar", "def anim_musica" in srcapp and "GLib.timeout_add(140 if pn.reduce else 50, anim_musica)" in srcapp and "SOURCE_REMOVE" in srcapp.split("def anim_musica")[1][:400])
+prueba("app.py: el progreso del menú se interpola (sin llamar a playerctl) y el seek se manda al soltar", "def progreso_musica" in srcapp and "correr(" not in srcapp.split("def progreso_musica")[1].split("    def ")[0] and "io_menus" not in srcapp.split("def progreso_musica")[1].split("    def ")[0])
+prueba("app.py: orden del socket `musica` cableada (Acciones.musica) y --musica en la CLI", "def musica(cmd)" in srcapp and app.parsear_cli(["--prueba", "--musica"]).musica)
+fuentes_src = open(os.path.join(BIN, "barra", "fuentes", "musica.py"), encoding="utf-8").read()
+menu_src = open(os.path.join(BIN, "barra", "menus", "musica.py"), encoding="utf-8").read()
+prueba("fuente y menú no importan GTK; el menú no llama a subprocess (todo por IO)", "gi.repository" not in fuentes_src + menu_src and "subprocess" not in menu_src)
+vm = open(os.path.join(BIN, "voz-media"), encoding="utf-8").read() if os.path.exists(os.path.join(BIN, "voz-media")) else ""
+prueba("integración voz-media: reproductor MPRIS (ahora cualquiera), mismo volumen interno (playerctl volume 0.xx): sus órdenes de voz mueven la barra por el --follow",
+       "playerctl" in vm and "spotify" in vm and "volume" in vm and F.PLAYER == "")
+prueba("integración voz-media: la barra no duplica la lógica (no importa ni llama a voz-media; solo escucha a playerctl)", "voz-media" not in fuentes_src + menu_src)
+
+srv.shutdown()
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"musica {OK}/{TOTAL} OK")
+sys.exit(0 if OK == TOTAL else 1)

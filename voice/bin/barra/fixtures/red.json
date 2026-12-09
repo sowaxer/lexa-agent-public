@@ -1,0 +1,8 @@
+{"wifi_on": true,
+ "redes": [
+  {"ssid": "Casa", "senal": 78, "seguridad": true, "en_uso": true},
+  {"ssid": "Casa-5G", "senal": 64, "seguridad": true, "en_uso": false},
+  {"ssid": "UM-Campus", "senal": 52, "seguridad": true, "en_uso": false},
+  {"ssid": "Cafe Wifi", "senal": 31, "seguridad": false, "en_uso": false}
+ ],
+ "vpns": [{"nombre": "Universidad", "activa": true}, {"nombre": "Trabajo", "activa": false}]}
