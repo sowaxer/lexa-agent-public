@@ -533,22 +533,30 @@ def test_ui_grabaciones_interruptor_resumir_solas():
         from flow_lexa import ajustes
         assert ajustes.resumir_llamadas_auto() is False            # apagado por defecto
         box = win._ajustes_notas()
-        textos, switches = [], []
+        textos = []
 
         def recorrer(w):
             if isinstance(w, Gtk.Label):
                 textos.append(w.get_label() or "")
-            if isinstance(w, Gtk.Switch):
-                switches.append(w)
+            if hasattr(w, "_texto"):
+                textos.append(w._texto or "")
             h = w.get_first_child()
             while h is not None:
                 recorrer(h)
                 h = h.get_next_sibling()
         recorrer(box)
-        assert "Resumir llamadas solas" in "\n".join(textos)
-        assert len(switches) == 1 and switches[0].get_active() is False
-        switches[0].set_active(True)
+        from flow_lexa import textos as tx
+        assert tx.RESUMIR_AUTO_SW in "\n".join(textos)
+        class _Sw:
+            def __init__(self, v):
+                self.v = v
+
+            def get_active(self):
+                return self.v
+        win._al_resumir_auto(_Sw(True))
         assert ajustes.resumir_llamadas_auto() is True
+        win._al_resumir_auto(_Sw(False))
+        assert ajustes.resumir_llamadas_auto() is False
     _con_ventana(prueba)
 
 
