@@ -594,7 +594,7 @@ def _aviso_pistas(resumen_txt):
 
 
 def _procesar(sesion):
-    from flow_lexa import calendario, llamadas, resumen, transcribir
+    from flow_lexa import ajustes, calendario, llamadas, resumen, transcribir
     from flow_lexa.util import error_humano
     yo, otra = sesion["yo"], sesion["otra"]
     dur = sesion.get("duracion") or 0
@@ -623,6 +623,14 @@ def _procesar(sesion):
             )
         else:
             segs = transcribir.transcribir_llamada(yo, otra, lid=lid)
+        if not ajustes.resumir_llamadas_auto():
+            # Sin permiso para resumir solo: queda la transcripción, nada sale a la IA.
+            llamadas.actualizar_resumen(lid, transcripcion=segs, estado="")
+            aviso = tx.LLAMADA_LISTA_SIN_RESUMEN
+            if identicas and _hay_audio(yo, otra):
+                aviso = _aviso_pistas("") + " " + aviso
+            _notify("Lexa", aviso)
+            return lid
         llamadas.actualizar_resumen(lid, transcripcion=segs, estado="resumiendo")
         transcribir.escribir_progreso("resumiendo", 0, 0, lid=lid)
         texto = transcribir.como_texto(segs)
@@ -991,7 +999,7 @@ def procesar_incompleta(lid, path=None):
         "duracion": d.get("duracion") or 0,
     }
     # Reusa el id existente: _procesar siempre inserta. Acá transcribimos in-place.
-    from flow_lexa import resumen, transcribir
+    from flow_lexa import ajustes, resumen, transcribir
     yo_p, otra_p = sesion["yo"], sesion["otra"]
     for wav in (yo_p, otra_p):
         if wav and Path(wav).is_file() and wav_incompleto(wav):
@@ -1004,6 +1012,9 @@ def procesar_incompleta(lid, path=None):
             )
         else:
             segs = transcribir.transcribir_llamada(yo_p, otra_p, lid=lid)
+        if not ajustes.resumir_llamadas_auto():
+            llamadas.actualizar_resumen(lid, transcripcion=segs, estado="", path=path)
+            return lid
         llamadas.actualizar_resumen(lid, transcripcion=segs, estado="resumiendo", path=path)
         transcribir.escribir_progreso("resumiendo", 0, 0, lid=lid)
         texto = transcribir.como_texto(segs)

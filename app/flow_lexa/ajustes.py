@@ -32,6 +32,7 @@ DEFAULTS = {
     "gcal_resumen_voz": "0",
     "tareas_calendario_auto": "1",
     "avisar_actualizacion": "1",
+    "resumir_llamadas_auto": "0",
 }
 
 
@@ -197,6 +198,12 @@ def gcal_resumen_hora(path=None):
 def tareas_calendario_auto(path=None):
     """Si es 1, toda tarea con hora va sola al calendario (alerta en el celular)."""
     return str(leer("tareas_calendario_auto", path=path)) != "0"
+
+
+def resumir_llamadas_auto(path=None):
+    """Mandar la transcripción a la IA apenas termina la llamada. Apagado por defecto:
+    la llamada queda transcripta y el resumen se pide con «Resumir con Lexa»."""
+    return _flag("resumir_llamadas_auto", "FLOW_LEXA_RESUMIR_AUTO", "0", path=path)
 
 
 def avisar_actualizacion(path=None):

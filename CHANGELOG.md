@@ -4,6 +4,14 @@ All notable changes are listed here. Format based on [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-09
+
+### Changed
+- Call transcripts are no longer sent to your AI provider when a call ends. The call is saved transcribed and you tap "Summarize with Lexa" to send it. To get the old behaviour, turn on Settings → Recordings → "Summarize calls automatically".
+
+### Fixed
+- `PRIVACY.md` and the Privacy text in Settings now match what Lexa does: the screen thumbnail kept in RAM until you close the card, Groq in talk mode and for "Lexa …" phrases, the daily update check against GitHub, and call recordings not being deleted automatically.
+
 ## [1.7.0] - 2026-12-08
 
 ### Changed

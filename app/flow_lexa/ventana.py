@@ -8267,7 +8267,20 @@ class Ventana(Adw.ApplicationWindow):
         self._entry_llamada_max = max_h
         self._entry_llamada_aviso = aviso_h
         box.append(lcard)
+        rcard = _tarjeta()
+        fila_r, _sw_r = self._fila_sw(
+            tx.RESUMIR_AUTO_SW, tx.RESUMIR_AUTO_DET, ajustes.resumir_llamadas_auto(),
+            self._al_resumir_auto, icono="document-edit-symbolic",
+        )
+        rcard.append(fila_r)
+        box.append(rcard)
         return box
+
+    def _al_resumir_auto(self, sw, *_a):
+        try:
+            ajustes.guardar("resumir_llamadas_auto", "1" if sw.get_active() else "0")
+        except Exception as err:
+            self.aviso(error_humano(err))
 
     def _ajustes_calendario(self):
         # Reusa el bloque largo vía legado filtrado: construye con helper interno

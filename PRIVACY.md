@@ -14,16 +14,17 @@ Lexa Agent is designed to keep personal data on your machine. This page lists wh
 | Headlines ("Today" panel) | news.google.com (RSS) | A plain HTTPS request (your IP, no account, no personal text) | When the panel fetches headlines |
 | Your AI provider (you choose; none is built in) | Google Gemini (suggested, has a free tier), Claude (Anthropic), OpenAI, OpenRouter, an OpenAI-compatible server, or Ollama (runs locally: nothing leaves your machine) | The text described in the rows above, to the one provider you picked | Only after you pick a provider in Settings and add its key (Ollama needs none). With no provider set, nothing is sent |
 | Spoken voice "Eve" (optional) | xAI (`api.x.ai`) | The text to be spoken | Only if you enable the xAI voice with your own key |
-| "Look at the screen" | Your chosen AI provider (vision model) | One screenshot (JPEG, never saved to disk) | Only on request; skipped if a password manager is focused |
-| Call notes and summaries | Your chosen AI provider | The call **transcript text** and your notes (never raw audio) | Only when you ask for a summary |
-| Cloud speech-to-text | Groq (optional) | Audio for Whisper | When hyprwhspr uses the REST backend |
+| "Look at the screen" | Your chosen AI provider (vision model) | One screenshot (JPEG) | Only on request; skipped if a password manager or Chrome is in view. A small thumbnail is kept in `$XDG_RUNTIME_DIR/voz` (RAM, `chmod 600`) while the result card is open and deleted when you close it; nothing is written to your home folder |
+| Call notes and summaries | Your chosen AI provider | The call **transcript text** and your notes (never raw audio) | When you tap "Summarize with Lexa". If you turn on Settings → Recordings → "Summarize calls automatically" (off by default), it is sent as soon as the call ends |
+| Cloud speech-to-text | Groq (optional) | Audio for Whisper | When hyprwhspr uses the REST backend for dictation, and, if you added a Groq key, in talk mode and for phrases starting with "Lexa" while the bubble is open |
 | Calendar | Google Calendar | Event titles/times via OAuth | When you connect Calendar |
+| Update check | GitHub (`raw.githubusercontent.com`) | A plain HTTPS request for the `VERSION` file (your IP, no personal data) | A few seconds after Lexa opens and at most once every 24 hours; on by default, turn it off in Settings → General. Nothing is downloaded until you tap "Update" |
 
 Local scripts handle everyday commands with **0 tokens**. The AI provider you choose is a fallback for phrases the local match does not cover, and for cleanup/summaries you request. Lexa has no built-in provider and never picks one for you.
 
 ## What stays local
 
-- Audio recordings of calls and dictation (unless you enable cloud STT)
+- Audio recordings of calls (both sides, `yo.wav` and `otra.wav`) and dictation (unless you enable cloud STT). Call recordings are not deleted automatically: delete them from the app or with "Borrar mis datos"
 - Contacts, learned phrases, SQLite, notes in your Obsidian folder
 - API keys (AI provider, Groq, xAI) are stored **encrypted in your system keyring** (Secret Service: GNOME Keyring, KWallet, KeePassXC), unlocked with your login, and never in a file. Keys saved in plain text by older versions move to the keyring the first time you open Lexa, and are removed from the file. Non-secret settings (`LEXA_IA_PROVEEDOR`, model, budget) stay in `~/.config/voz/.env` (`chmod 600`). An older `LEXA_ANTHROPIC_KEY` still works as Claude; `ANTHROPIC_API_KEY` is never read.
 - **No keyring** (for example, Linux without a desktop or without gnome-keyring/KWallet): Lexa keeps working and stores the keys **not encrypted** in `~/.config/voz/.env` and `~/.config/xai.env` (`chmod 600`, readable only by your user), and tells you so in the app.

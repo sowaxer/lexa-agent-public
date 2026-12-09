@@ -114,9 +114,10 @@ NOTAS_SUB = ""
 
 # --- Privacidad (Dictado, primer arranque, Ajustes) ---
 PRIVACIDAD = (
-    "El audio del dictado se transcribe en Groq. "
+    "El audio del dictado y de la charla con Lexa se transcribe en Groq si cargaste su clave. "
     "Lexa manda texto al proveedor de IA que elijas (por ejemplo Gemini o Claude). "
-    "La pantalla y los mails solo se leen cuando los pedís."
+    "La pantalla, los mails y las transcripciones de llamadas solo salen cuando los pedís. "
+    "Una vez por día Lexa pregunta a GitHub si hay versión nueva (se apaga en Ajustes › General)."
 )
 
 # --- Menú / pestañas ---
@@ -1009,6 +1010,10 @@ DEL_SISTEMA = 'Del sistema.'
 ESTILOS = 'Estilos'
 MAX_HORAS = 'Máx. horas'
 MAX_HORAS_DET = 'Corta la grabación sola después de este tiempo.'
+RESUMIR_AUTO_SW = 'Resumir llamadas solas'
+RESUMIR_AUTO_DET = ('Al cortar, manda la transcripción a tu proveedor de IA sin preguntar. '
+                    'Apagado: queda la transcripción y vos tocás «Resumir con Lexa».')
+LLAMADA_LISTA_SIN_RESUMEN = 'Transcripción lista. Para el resumen, tocá «Resumir con Lexa».'
 AVISO_PILDORA = 'Aviso píldora'
 AVISO_PILDORA_DET = 'La píldora avisa cuando la grabación llega a este tiempo.'
 PRESU_API = 'Presupuesto mensual de la API'

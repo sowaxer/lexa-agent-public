@@ -174,6 +174,7 @@ def test_sin_ics_queda_titulo_de_prueba():
         p = _entorno(tmp)
         os.environ.pop("FLOW_LEXA_ICS", None)
         os.environ["FLOW_LEXA_MAX_SEG"] = "1"
+        os.environ["FLOW_LEXA_RESUMIR_AUTO"] = "1"   # el título sale del resumen
         from flow_lexa import grabador, llamadas
         assert grabador.cmd_grabar() == 0
         d = llamadas.listar()[0]

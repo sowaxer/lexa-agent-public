@@ -54,6 +54,7 @@ def test_pistas_identicas_detecta_mismo_audio():
 def test_pistas_identicas_aviso_en_resumen_sin_duplicar():
     with tempfile.TemporaryDirectory(prefix="flow-lexa.") as tmp:
         _entorno(tmp)
+        os.environ["FLOW_LEXA_RESUMIR_AUTO"] = "1"
         from flow_lexa import grabador, llamadas, transcribir
         carpeta = Path(tmp) / "ses"
         carpeta.mkdir()
@@ -73,6 +74,35 @@ def test_pistas_identicas_aviso_en_resumen_sin_duplicar():
         quienes = [s["quien"] for s in d["transcripcion"]]
         assert "Otra persona" not in quienes
         assert "Yo" in quienes
+
+
+def test_sin_resumen_auto_no_manda_nada_a_la_ia():
+    """Por defecto la llamada queda transcripta y nada sale a la IA hasta tocar «Resumir con Lexa»."""
+    with tempfile.TemporaryDirectory(prefix="flow-lexa.") as tmp:
+        _entorno(tmp)
+        os.environ.pop("FLOW_LEXA_RESUMIR_AUTO", None)
+        from flow_lexa import grabador, llamadas, resumen, transcribir
+        llamados = []
+        orig = resumen.resumir
+        resumen.resumir = lambda *a, **k: llamados.append(a) or {"ok": True}
+        try:
+            carpeta = Path(tmp) / "ses"
+            carpeta.mkdir()
+            yo = carpeta / "yo.wav"
+            otra = carpeta / "otra.wav"
+            transcribir._wav_tono(yo, 0.4, hz=440)
+            transcribir._wav_tono(otra, 0.4, hz=660)
+            lid = grabador._procesar({
+                "dir": carpeta, "yo": yo, "otra": otra,
+                "inicio_iso": "2026-10-24T10:00:00-04:00", "duracion": 1,
+            })
+        finally:
+            resumen.resumir = orig
+        d = llamadas.obtener(lid)
+        assert llamados == []
+        assert (d["resumen"] or "") == ""
+        assert d["transcripcion"]
+        assert (d.get("estado") or "") == ""
 
 
 def test_transcripcion_vacia_aviso():

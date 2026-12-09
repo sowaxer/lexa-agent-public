@@ -528,6 +528,30 @@ def test_ui_ajustes_tiene_interruptor_boton_y_version():
     _con_ventana(prueba)
 
 
+def test_ui_grabaciones_interruptor_resumir_solas():
+    def prueba(win, GLib, Gtk):
+        from flow_lexa import ajustes
+        assert ajustes.resumir_llamadas_auto() is False            # apagado por defecto
+        box = win._ajustes_notas()
+        textos, switches = [], []
+
+        def recorrer(w):
+            if isinstance(w, Gtk.Label):
+                textos.append(w.get_label() or "")
+            if isinstance(w, Gtk.Switch):
+                switches.append(w)
+            h = w.get_first_child()
+            while h is not None:
+                recorrer(h)
+                h = h.get_next_sibling()
+        recorrer(box)
+        assert "Resumir llamadas solas" in "\n".join(textos)
+        assert len(switches) == 1 and switches[0].get_active() is False
+        switches[0].set_active(True)
+        assert ajustes.resumir_llamadas_auto() is True
+    _con_ventana(prueba)
+
+
 def test_ui_dialogo_progreso_exito_y_error():
     original = actualizar.actualizar
 
