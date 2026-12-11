@@ -1,0 +1,133 @@
+Package: lexa
+Version: 1.6.3
+Architecture: all
+Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Installed-Size: 2096
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.6.3_all.deb
+Size: 1997672
+MD5sum: 4025cf5ae19b70521acf696e9b62cd9e
+SHA1: defa9a559d4dc2380df33683c1155e022c9fb355
+SHA256: a66733999440551c71332cba2aee78fb6ac3eeb96fa069d35e273ae5f471a3d9
+Section: utils
+Priority: optional
+Homepage: https://github.com/sowaxer/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
+Package: lexa
+Version: 1.6.4
+Architecture: all
+Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Installed-Size: 2316
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.6.4_all.deb
+Size: 2205658
+MD5sum: cd8f967f435f75b028e40a8b555eac21
+SHA1: 8060e9e084f87e5ae3f83d6b648dab4263bda90e
+SHA256: 27353f67882663c7c2c7360752eb4f3373bc4b56775ee998770c990a539d876d
+Section: utils
+Priority: optional
+Homepage: https://github.com/sowaxer/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
+Package: lexa
+Version: 1.6.5
+Architecture: all
+Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Installed-Size: 2384
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.6.5_all.deb
+Size: 2240392
+MD5sum: 5df4f833b748eeb61de1c7937d4eb47c
+SHA1: a8392ecb7f8b26573d2a70ca4e957b7d4ad243c6
+SHA256: e6ade2abc42c36238f55eb9670d47213daee1f272c764d1231b1c4db0bb95635
+Section: utils
+Priority: optional
+Homepage: https://github.com/sowaxer/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
+Package: lexa
+Version: 1.6.6
+Architecture: all
+Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Installed-Size: 2368
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.6.6_all.deb
+Size: 2226564
+MD5sum: afb0ab31a5543a884386c4d37ea969ad
+SHA1: f6dbcce30672c4736ec6d31081727232cff16fbf
+SHA256: dd06da23a47bf4456791ff43b39e1d5e025a9ec661a44bc0936561e04db27d2e
+Section: utils
+Priority: optional
+Homepage: https://github.com/sowaxer/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
+Package: lexa
+Version: 1.7.0
+Architecture: all
+Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Installed-Size: 2368
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.7.0_all.deb
+Size: 2226928
+MD5sum: 36b849f512a0aa9e47738deb76740029
+SHA1: c226cb449e59bc44efcd541a62b953f5d542d704
+SHA256: 33c7f01df591249187182e78198c2298d44a5d0f4981401a3b138466a85d1527
+Section: utils
+Priority: optional
+Homepage: https://github.com/sowaxer/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
+Package: lexa
+Version: 1.7.1
+Architecture: all
+Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Installed-Size: 2368
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.7.1_all.deb
+Size: 2227688
+MD5sum: acf984b0c05fddfe5c17a4fcb87aed26
+SHA1: b49fa1bb9225bb3b483452bddbf415b8cbfb2b0a
+SHA256: bff667343cf2ffd0dc11466844ea0bd88aa77f023f2800ceeb559be157508c48
+Section: utils
+Priority: optional
+Homepage: https://github.com/sowaxer/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
+Package: lexa
+Version: 1.7.2
+Architecture: all
+Maintainer: Vurix Research <282371509+vurix-research@users.noreply.github.com>
+Installed-Size: 2368
+Depends: bash, python3, curl | wget
+Filename: ./lexa_1.7.2_all.deb
+Size: 2228288
+MD5sum: 9dbab9c7d8599c33420e16145db2ff95
+SHA1: 7687ca51beff74a959b2ecbdf534c9792651745a
+SHA256: 0ee5731451f78f41e56eb56d627bd5a0da0606c28e1186d04dabbc7e86fc9b56
+Section: utils
+Priority: optional
+Homepage: https://github.com/vurix-research/lexa-agent-public
+Description: Lexa, asistente de voz local y privado
+ Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
+ primera vez prepara todo en la cuenta de la persona. Las versiones nuevas
+ llegan por el actualizador del sistema.
+
