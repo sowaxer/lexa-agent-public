@@ -4,15 +4,15 @@
 # solo sus preguntas, instala Lexa con sus atajos y la abre. Sin terminal y sin preguntas técnicas.
 #
 # Uso: doble clic en "Install Lexa" (el .desktop lo llama), o en una terminal:
-#   curl -fsSL https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa | bash
-#   (sin curl, como en elementary OS: wget -qO- https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa | bash)
+#   curl -fsSL https://raw.githubusercontent.com/vurix-research/lexa-agent-public/main/instalar-lexa | bash
+#   (sin curl, como en elementary OS: wget -qO- https://raw.githubusercontent.com/vurix-research/lexa-agent-public/main/instalar-lexa | bash)
 # Variables para probar sin GitHub: LEXA_FUENTE_TAR (tar.gz de Lexa), LEXA_HW_INSTALL (instalador de hyprwhspr),
 # LEXA_SIN_DICTADO=1 (no instala hyprwhspr), LEXA_SIN_ABRIR=1 (no abre Lexa al final).
 set -u
 # Language: English unless the system (or LEXA_IDIOMA) is Spanish. L "español" "English" prints the right one.
 case "${LEXA_IDIOMA:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in es*|ES*) EN=0 ;; *) EN=1 ;; esac
 L() { if [ "$EN" -eq 1 ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
-FUENTE_TAR="${LEXA_FUENTE_TAR:-https://github.com/sowaxer/lexa-agent-public/archive/refs/heads/main.tar.gz}"
+FUENTE_TAR="${LEXA_FUENTE_TAR:-https://github.com/vurix-research/lexa-agent-public/archive/refs/heads/main.tar.gz}"
 HW_INSTALL="${LEXA_HW_INSTALL:-https://hyprwhspr.com/install.sh}"
 # yay-bin del AUR fijado a un commit revisado (solo se usa en Arch sin yay ni paru en los repos)
 YAY_BIN_COMMIT="a2812a593d4017a657bbedf98761db78072b5e4c"
@@ -47,7 +47,7 @@ if [ "$UI" = texto ] && ! [ -t 1 ] && [ -z "${LEXA_EN_TERMINAL:-}" ] && [ -n "${
   yo="${BASH_SOURCE[0]:-}"
   if ! [ -f "$yo" ]; then
     yo="$DATA/instalar-lexa"
-    curl -fsSL "${LEXA_URL_INSTALADOR:-https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/instalar-lexa}" \
+    curl -fsSL "${LEXA_URL_INSTALADOR:-https://raw.githubusercontent.com/vurix-research/lexa-agent-public/main/instalar-lexa}" \
       -o "$yo" 2>>"$LOG" || yo=""
   fi
   if [ -n "$yo" ]; then

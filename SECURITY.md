@@ -17,7 +17,7 @@ Include what you found, how to reproduce it and which version or commit you test
 
 | What | From | Integrity |
 |---|---|---|
-| Lexa .deb / .rpm / pacman | GitHub Releases + `sowaxer.github.io/lexa-agent-public` repos | GPG-signed repos (key `62B776C648B78D4FD892C2A25B6505C18F40D566`) |
+| Lexa .deb / .rpm / pacman | GitHub Releases + `vurix-research.github.io/lexa-agent-public` repos | GPG-signed repos (key `62B776C648B78D4FD892C2A25B6505C18F40D566`) |
 | hyprwhspr (dictation engine) | its official installer `hyprwhspr.com/install.sh` (Arch: AUR package) | HTTPS; the installer verifies the `SHA256SUMS` of its GitHub release |
 | yay (Arch only, when no yay/paru in repos) | AUR `yay-bin` | pinned commit |
 | ydotool 1.0.4, gtk4-layer-shell 1.3.0 (only where the distro lacks them) | GitHub release tarballs | pinned SHA-256 |

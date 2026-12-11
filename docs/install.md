@@ -1,11 +1,11 @@
 # Installing Lexa
 
-Most people should use the `.deb`, `.rpm` or one-line installer from the [README](../README.md#install). This page is for installing from source, choosing what gets installed, and removing Lexa.
+Most people should use the `.deb`, `.rpm` or one-line installer from the [README](../README.md#installation). This page is for installing from source, choosing what gets installed, and removing Lexa.
 
 ## From source
 
 ```bash
-git clone https://github.com/sowaxer/lexa-agent-public && cd lexa-agent-public
+git clone https://github.com/vurix-research/lexa-agent-public && cd lexa-agent-public
 ./install.sh --dry-run   # see everything it would do; writes nothing
 ./install.sh             # system packages (sudo; pacman/apt/dnf/zypper) + dictation + voice agent + app
 lexa doctor              # check that everything is in place

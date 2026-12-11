@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Lexa: instalación de un solo comando para cualquier Linux.
-#   curl -fsSL https://github.com/sowaxer/lexa-agent-public/releases/latest/download/instalar.sh | bash
+#   curl -fsSL https://github.com/vurix-research/lexa-agent-public/releases/latest/download/instalar.sh | bash
 # Debian/Ubuntu/Mint… → lexa.deb · Fedora/openSUSE… → lexa.rpm · Arch/Manjaro/Endeavour… → paquete pacman · el resto → install.sh del código.
 # Lexa no trae claves: cada persona pone las suyas (Groq, IA, voz xAI) en la guía inicial.
 set -euo pipefail
 case "${LEXA_IDIOMA:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in es*|ES*) EN=0 ;; *) EN=1 ;; esac
 t() { if [ "$EN" -eq 1 ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
-BASE="https://github.com/sowaxer/lexa-agent-public"
+BASE="https://github.com/vurix-research/lexa-agent-public"
 TMP="$(mktemp -d)"; chmod 755 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -49,7 +49,7 @@ elif command -v pacman >/dev/null 2>&1; then
   t "Instalando Lexa (paquete pacman)…" "Installing Lexa (pacman package)…"
   # pacman -U baja también el .sig y lo comprueba; el paquete deja su repo [lexa] y su clave (se actualiza con pacman -Syu).
   # La clave se confía antes, para que pacman -U acepte la firma del paquete.
-  PAGES="https://sowaxer.github.io/lexa-agent-public"
+  PAGES="https://vurix-research.github.io/lexa-agent-public"
   bajar "$PAGES/lexa-firma.asc" "$TMP/lexa-firma.asc"
   $SUDO pacman-key --add "$TMP/lexa-firma.asc"
   $SUDO pacman-key --lsign-key 62B776C648B78D4FD892C2A25B6505C18F40D566

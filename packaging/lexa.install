@@ -8,10 +8,10 @@ _lexa_repo() {
   fi
   pacman-key --lsign-key "$HUELLA" >/dev/null 2>&1 || true
   if ! grep -q '^\[lexa\]' /etc/pacman.conf 2>/dev/null; then
-    printf '\n[lexa]\nSigLevel = Required DatabaseRequired\nServer = https://sowaxer.github.io/lexa-agent-public/pacman\n' >> /etc/pacman.conf
+    printf '\n[lexa]\nSigLevel = Required DatabaseRequired\nServer = https://vurix-research.github.io/lexa-agent-public/pacman\n' >> /etc/pacman.conf
   fi
-  # 1.6.0: el repo público pasó de lexa-publico a lexa-agent-public
-  sed -i 's#^Server = https://sowaxer\.github\.io/lexa-publico/pacman$#Server = https://sowaxer.github.io/lexa-agent-public/pacman#' /etc/pacman.conf 2>/dev/null || true
+  # 1.6.0: el repo público pasó de lexa-publico a lexa-agent-public; después la cuenta de GitHub pasó a vurix-research
+  sed -i -E 's#^Server = https://[A-Za-z0-9-]+\.github\.io/lexa-(publico|agent-public)/pacman$#Server = https://vurix-research.github.io/lexa-agent-public/pacman#' /etc/pacman.conf 2>/dev/null || true
 }
 
 post_install() { _lexa_repo; echo "Lexa: abrí «Lexa Agent» desde el menú; la primera vez te guía."; }
@@ -19,6 +19,6 @@ post_upgrade() { _lexa_repo; }
 post_remove() {
   # saca el bloque [lexa] (solo ese) de pacman.conf
   if grep -q '^\[lexa\]' /etc/pacman.conf 2>/dev/null; then
-    sed -i -E '/^\[lexa\]$/,/^Server = https:\/\/sowaxer\.github\.io\/lexa-(publico|agent-public)\/pacman$/d' /etc/pacman.conf
+    sed -i -E '/^\[lexa\]$/,/^Server = https:\/\/[A-Za-z0-9-]+\.github\.io\/lexa-(publico|agent-public)\/pacman$/d' /etc/pacman.conf
   fi
 }

@@ -7,7 +7,7 @@ Release:        1
 Summary:        Lexa, asistente de voz local y privado
 License:        MIT
 Vendor:         Vurix Research
-URL:            https://github.com/sowaxer/lexa-agent-public
+URL:            https://github.com/vurix-research/lexa-agent-public
 BuildArch:      noarch
 Requires:       bash
 Requires:       python3

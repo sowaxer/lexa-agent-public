@@ -1,90 +1,70 @@
-<p align="center">
-  <img src="assets/lexa-nudo.png" alt="Lexa Agent" width="128">
-</p>
+# Lexa Agent
 
-<h1 align="center">Lexa Agent</h1>
+A local voice assistant for the Linux desktop: dictation, voice commands and meeting notes.
 
-<p align="center">
-  <b>A voice assistant for the Linux desktop.</b><br>
-  It types what you say, does what you ask and takes notes in your meetings.
-</p>
+[![Release](https://img.shields.io/github/v/release/vurix-research/lexa-agent-public?label=release)](https://github.com/vurix-research/lexa-agent-public/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-black)](LICENSE)
 
-<p align="center">
-  <a href="https://github.com/sowaxer/lexa-agent-public/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/sowaxer/lexa-agent-public?label=release"></a>
-  <a href="https://github.com/sowaxer/lexa-agent-public/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/sowaxer/lexa-agent-public/ci.yml?branch=main&label=CI"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-</p>
+## Demo
 
-<p align="center">
-  <a href="https://lexa-ai-agent.vercel.app">Website</a>
-</p>
-
-![Lexa Agent: home screen](docs/screenshots/home.webp)
-
-Lexa runs on your computer, with your own API keys. There is no account, no server of ours and no telemetry. Everyday commands are handled by local rules and cost nothing; an AI model (the provider you choose) is only called when the local rules don't understand you, or when you ask for a summary.
-
-## What it does
+<!-- assets/demo.webp -->
 
 | | |
 |---|---|
-| **Dictation** | Hold the key, speak, release. Clean text appears where your cursor is, in any app. |
-| **Voice commands** | Press <kbd>F12</kbd> and say it: open an app, search, add a task, check your agenda or the weather. Or just say "Lexa, …". |
-| **Recordings** | Record a call or a class. You get the transcript, a summary, the tasks and the key points. |
-| **Agenda** | Tasks and calendar in one place. Works offline, or synced with an iCal link or Google Calendar. |
+| **Dictation** | Hold the key, speak, release. The text appears where your cursor is, in any app. |
+| **Voice commands** | Press <kbd>F12</kbd> or say "Lexa, ...": open an app, search, add a task, check your agenda or the weather. |
+| **Recordings** | Record a call or a class and get the transcript, a summary, the tasks and the key points. |
+| **Agenda** | Tasks and calendar in one place, offline or synced with an iCal link or Google Calendar. |
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/lexa.webp" alt="Lexa: commands and spending"></td>
-    <td><img src="docs/screenshots/recordings.webp" alt="Recordings: transcript and summary"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/agenda.webp" alt="Agenda: tasks"></td>
-    <td><img src="docs/screenshots/dictation.webp" alt="Dictation history"></td>
-  </tr>
-</table>
+## Installation
 
-<sub>Screenshots use demo data.</sub>
+**Ubuntu, Linux Mint, Debian, Zorin, elementary OS:** download [`lexa.deb`](https://github.com/vurix-research/lexa-agent-public/releases/latest/download/lexa.deb), double-click it and choose **Install**.
 
-## Install
+**Fedora, openSUSE:** download [`lexa.rpm`](https://github.com/vurix-research/lexa-agent-public/releases/latest/download/lexa.rpm) and do the same.
 
-**Ubuntu, Linux Mint, Debian, Zorin, elementary OS:** download [`lexa.deb`](https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.deb), double-click it and choose **Install**.
-
-**Fedora, openSUSE:** the same with [`lexa.rpm`](https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.rpm).
-
-**Any distro, one command** (Arch and Manjaro get a pacman package and the `[lexa]` repository):
+**Arch, Manjaro, EndeavourOS:**
 
 ```bash
-curl -fsSL https://github.com/sowaxer/lexa-agent-public/releases/latest/download/instalar.sh | bash
+curl -fsSL https://github.com/vurix-research/lexa-agent-public/releases/latest/download/instalar.sh | bash
 ```
 
-Then open **Lexa Agent** from your app menu. The first launch sets everything up. Updates arrive through your system's updater, and the app also tells you when a new version is out.
+This installs the pacman package and adds the signed `[lexa]` repository, so updates arrive with `pacman -Syu`.
 
-From source, flags, dependencies and uninstalling: [docs/install.md](docs/install.md).
+Then open **Lexa Agent** from your app menu; the first launch walks you through setup. Installing from source, install flags and uninstalling: [docs/install.md](docs/install.md).
 
-## API keys
+## Why it exists
 
-The app works without any key, and no AI provider is built in: you choose one. Each key you add in **Settings → API keys** turns on one part:
+Voice input on Linux is usually either a cloud service or a set of scripts to wire up by hand. Lexa is one app that types what you say in any program, runs everyday commands by voice and takes notes in your calls, and keeps your data on your computer.
 
-| Key | What it turns on |
-|---|---|
-| *None* | Local agenda and tasks, recordings, settings |
-| An AI provider of your choice. Suggested: [Google Gemini](https://aistudio.google.com/apikey) (easiest, has a free tier), then Claude (simple, high quality). Also OpenAI, OpenRouter, any OpenAI-compatible server, or Ollama (local, free, no key) | <kbd>F12</kbd> commands, talk mode, summaries |
-| [Groq](https://groq.com) (Whisper speech-to-text, not Grok) | Dictation and transcription of recordings |
-| A calendar: iCal link or Google | Agenda synced with your calendar |
+## Privacy
 
-What can leave your computer, and when, is listed in [PRIVACY.md](PRIVACY.md).
+Lexa runs on your computer. There is no account, no server of ours and no telemetry.
 
-## Desktops
+- Everyday commands are matched by local rules and use no AI at all.
+- No AI provider is built in. You choose one (Gemini, Claude, OpenAI, OpenRouter, any OpenAI-compatible server) or run Ollama locally so nothing leaves the machine. It is only called when the local rules do not understand you or when you ask for a summary.
+- Speech-to-text can run on your machine (Whisper or Parakeet through hyprwhspr) or through Groq if you add a key.
+- Recordings, notes and settings stay under your home folder. API keys are stored encrypted in the system keyring.
+
+Every case in which something can leave your computer is listed in [PRIVACY.md](PRIVACY.md).
+
+## Requirements
+
+- A Linux desktop on Wayland or X11.
+- Python 3.11+, GTK 4 and libadwaita. The first launch installs the system packages that are missing.
+- [hyprwhspr](https://github.com/goodroot/hyprwhspr) for dictation and <kbd>F12</kbd>. Without it the app still opens and tells you how to install it.
+- Optional: an API key from the AI provider you choose, a Groq key for cloud speech-to-text, a calendar (iCal link or Google).
 
 | Desktop | Support |
 |---|---|
-| Hyprland | Everything: shortcuts set up for you, workspace commands, the floating bubble |
-| GNOME, KDE Plasma, Cinnamon, XFCE, MATE, Budgie, Sway, COSMIC | Shortcuts set up for you |
+| Hyprland | Full: shortcuts set up for you, workspace commands, the floating bubble |
+| GNOME, KDE Plasma, Cinnamon, Xfce, MATE, Budgie, Sway, COSMIC | Shortcuts set up for you |
 | niri and others | Works; add the shortcuts by hand (`flow-lexa atajos instalar` prints them) |
 
-Packages are built and tested in CI on Arch, Debian/Ubuntu, Fedora and openSUSE. <kbd>F12</kbd> and dictation need [hyprwhspr](https://github.com/goodroot/hyprwhspr) on any desktop; without it the app works and <kbd>F12</kbd> tells you how to install it.
+Packages are built and tested in CI on Arch, Debian/Ubuntu, Fedora and openSUSE.
 
-## The `lexa` command
+## Usage
+
+Open **Lexa Agent**, add your keys in **Settings → API keys**, then hold the dictation key to type by voice or press <kbd>F12</kbd> to give a command.
 
 ```bash
 lexa                 # open the app
@@ -95,25 +75,8 @@ lexa gasto           # AI spending this month
 lexa --help          # everything else
 ```
 
-## How it's built
-
-| Folder | What's inside |
-|---|---|
-| [`app/`](app) | The desktop app (Python, GTK 4, libadwaita): agenda, recordings, dictation history, settings |
-| [`voice/`](voice) | The voice assistant behind <kbd>F12</kbd>: local command rules, AI fallback, spoken replies (Piper) |
-| [`dictation/`](dictation) | Dictation: hyprwhspr integration, text cleanup, the on-screen pill |
-| [`service/`](service) | Shared helpers used by the app: AI spend log and weather |
-| [`packaging/`](packaging) | `.deb`, `.rpm` and pacman packages, and the signed repositories |
-| [`docs/`](docs) | Install guide, development notes, screenshots |
-
-Speech-to-text runs through hyprwhspr (Whisper or Parakeet on your machine, or Groq). Lexa's voice is [Piper](https://github.com/rhasspy/piper). The always-on "Lexa, …" wake word uses [Vosk](https://alphacephei.com/vosk/). Your data lives in SQLite and plain files under your home folder.
-
-## Contributing
-
-Bug reports and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/development.md](docs/development.md) (tests, layout, how a release is made). Security issues: [SECURITY.md](SECURITY.md). Where it's going: [ROADMAP.md](ROADMAP.md). What changed: [CHANGELOG.md](CHANGELOG.md).
+Development, tests and the release process: [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/development.md](docs/development.md). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-[MIT](LICENSE). Lexa is an independent project, not affiliated with any AI provider. **Recording people may require their consent by law**; see [LEGAL.md](LEGAL.md). Third-party software: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-Made by Vurix Research.
+[MIT](LICENSE). Lexa is an independent project, not affiliated with any AI provider. Recording people may require their consent by law; see [LEGAL.md](LEGAL.md). Third-party software: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

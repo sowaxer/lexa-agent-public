@@ -1,7 +1,7 @@
 name: Publish packages
 
 # Builds lexa.deb / lexa.rpm and the pacman package, builds the signed apt, rpm and pacman repositories and
-# publishes them on the gh-pages branch. Runs only in the public repo (sowaxer/lexa-agent-public). Needs the
+# publishes them on the gh-pages branch. Runs only in the public repo (vurix-research/lexa-agent-public). Needs the
 # LEXA_GPG_PRIVADA secret (ASCII-armored private key without passphrase, matching packaging/lexa-firma.asc).
 on:
   push:
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   publicar:
-    if: github.repository == 'sowaxer/lexa-agent-public' && github.ref == 'refs/heads/main'
+    if: github.repository == 'vurix-research/lexa-agent-public' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       HUELLA: 62B776C648B78D4FD892C2A25B6505C18F40D566
@@ -97,10 +97,10 @@ jobs:
           a.b{display:block;margin:.8rem 0;padding:1rem;background:#2b6cb0;color:#fff;text-align:center;border-radius:.6rem;text-decoration:none;font-size:1.2rem}</style></head>
           <body><h1>Install Lexa Agent</h1>
           <p>Pick the button for your computer:</p>
-          <a class="b" href="https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.deb">Ubuntu, Linux Mint, Debian, Zorin, elementary (lexa.deb)</a>
-          <a class="b" href="https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.rpm">Fedora, openSUSE (lexa.rpm)</a>
+          <a class="b" href="https://github.com/vurix-research/lexa-agent-public/releases/latest/download/lexa.deb">Ubuntu, Linux Mint, Debian, Zorin, elementary (lexa.deb)</a>
+          <a class="b" href="https://github.com/vurix-research/lexa-agent-public/releases/latest/download/lexa.rpm">Fedora, openSUSE (lexa.rpm)</a>
           <p>Arch, Manjaro, EndeavourOS: open a terminal and paste this command:</p>
-          <pre>curl -fsSL https://github.com/sowaxer/lexa-agent-public/releases/latest/download/instalar.sh | bash</pre>
+          <pre>curl -fsSL https://github.com/vurix-research/lexa-agent-public/releases/latest/download/instalar.sh | bash</pre>
           <h2>What to do</h2>
           <ol><li>Download the file.</li><li>Double-click it.</li><li>Click «Install» and enter your password.</li>
           <li>Open «Lexa Agent» from the applications menu.</li></ol>
@@ -122,7 +122,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTAS="Double-click lexa.deb (Ubuntu, Mint, Debian) or lexa.rpm (Fedora, openSUSE). Arch, Manjaro, EndeavourOS: curl -fsSL https://github.com/sowaxer/lexa-agent-public/releases/latest/download/instalar.sh | bash. What changed: see CHANGELOG.md."
+          NOTAS="Double-click lexa.deb (Ubuntu, Mint, Debian) or lexa.rpm (Fedora, openSUSE). Arch, Manjaro, EndeavourOS: curl -fsSL https://github.com/vurix-research/lexa-agent-public/releases/latest/download/instalar.sh | bash. What changed: see CHANGELOG.md."
           if gh release view "v${VERSION}" >/dev/null 2>&1; then
             gh release upload "v${VERSION}" salida/lexa.deb salida/lexa.rpm instalar.sh --clobber
             gh release edit "v${VERSION}" --latest --title "Lexa Agent ${VERSION}" --notes "$NOTAS"

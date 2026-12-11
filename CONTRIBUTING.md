@@ -5,7 +5,7 @@ Thanks for helping with Lexa. This file is short on purpose.
 ## Setup
 
 ```bash
-git clone https://github.com/sowaxer/lexa-agent-public && cd lexa-agent-public
+git clone https://github.com/vurix-research/lexa-agent-public && cd lexa-agent-public
 ./install.sh --dry-run                # see what it would do
 ./install.sh --skip-system --lite     # app + dictation only, after installing the system packages (see docs/install.md)
 lexa doctor                           # check the result

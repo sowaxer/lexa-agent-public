@@ -10,7 +10,7 @@ A few minutes later users get the new version through their system updater. If y
 
 ## Good to know
 
-- Fixed links: `https://github.com/sowaxer/lexa-agent-public/releases/latest/download/lexa.deb` and `.../lexa.rpm`.
+- Fixed links: `https://github.com/vurix-research/lexa-agent-public/releases/latest/download/lexa.deb` and `.../lexa.rpm`.
 - The workflow needs the secret `LEXA_GPG_PRIVADA` (a private key without a passphrase, the one matching `lexa-firma.asc`, fingerprint `62B776C648B78D4FD892C2A25B6505C18F40D566`) and GitHub Pages publishing the `gh-pages` branch.
 - To test without building packages: `packaging/test-armar.sh` (or `packaging/armar.sh --solo-arbol /tmp/x`). Building them for real needs `dpkg-deb` and `rpmbuild`: `packaging/armar.sh`.
 - The package's menu entry is called `flow-lexa.desktop`, the same name `install.sh` creates in `~/.local/share/applications`. With Lexa already installed you don't get two "Lexa" icons.

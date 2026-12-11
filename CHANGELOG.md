@@ -65,7 +65,7 @@ All notable changes are listed here. Format based on [Keep a Changelog](https://
 ## [1.6.0] - 2026-12-08
 
 ### Changed
-- The public repository is now `sowaxer/lexa-agent-public` (was `lexa-publico`). Package repositories move to `https://sowaxer.github.io/lexa-agent-public/`; updating to 1.6.0 switches apt, dnf/zypper and pacman to the new address on its own. Old GitHub links keep redirecting.
+- The public repository is now `lexa-agent-public` (was `lexa-publico`). Package repositories move to the new GitHub Pages address; updating to 1.6.0 switches apt, dnf/zypper and pacman to the new address on its own. Old GitHub links keep redirecting.
 - New README in English and Spanish, with current screenshots. Install details and development notes moved to `docs/`.
 - `paquete/` is now `packaging/`.
 

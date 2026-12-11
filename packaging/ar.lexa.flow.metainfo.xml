@@ -6,7 +6,7 @@
   <summary xml:lang="es">Asistente de voz local y privado</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
-  <developer id="io.github.sowaxer">
+  <developer id="io.github.vurix-research">
     <name>Vurix Research</name>
   </developer>
   <description>
@@ -17,8 +17,8 @@
   </description>
   <launchable type="desktop-id">flow-lexa.desktop</launchable>
   <icon type="stock">flow-lexa</icon>
-  <url type="homepage">https://github.com/sowaxer/lexa-agent-public</url>
-  <url type="bugtracker">https://github.com/sowaxer/lexa-agent-public/issues</url>
+  <url type="homepage">https://github.com/vurix-research/lexa-agent-public</url>
+  <url type="bugtracker">https://github.com/vurix-research/lexa-agent-public/issues</url>
   <categories>
     <category>Utility</category>
     <category>AudioVideo</category>

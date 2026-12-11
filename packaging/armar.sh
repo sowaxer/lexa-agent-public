@@ -11,8 +11,8 @@ VERSION="$(head -n1 "$REPO/VERSION" | tr -d '[:space:]')"
 # Mismo nombre que el menú de usuario que crea app/install.sh (~/.local/share/applications/flow-lexa.desktop):
 # así, con Lexa ya instalada, el del usuario tapa al del sistema y no aparecen dos "Lexa".
 ID_DESKTOP="flow-lexa.desktop"
-URL_APT="https://sowaxer.github.io/lexa-agent-public/apt"
-URL_RPM="https://sowaxer.github.io/lexa-agent-public/rpm"
+URL_APT="https://vurix-research.github.io/lexa-agent-public/apt"
+URL_RPM="https://vurix-research.github.io/lexa-agent-public/rpm"
 
 SOLO_ARBOL=""
 if [ "${1:-}" = "--solo-arbol" ]; then
@@ -108,7 +108,7 @@ arbol_deb() {
   arbol_comun "$R"
   poner 644 "$TRABAJO/lexa.gpg" "$R/usr/share/keyrings/lexa.gpg"
   install -d -m 755 "$R/usr/share/doc/lexa"   # licencia legible para App Center / Software (DEP-5)
-  { printf 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: lexa\nSource: https://github.com/sowaxer/lexa-agent-public\n\nFiles: *\nCopyright: 2026 Vurix Research\nLicense: MIT\n'
+  { printf 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: lexa\nSource: https://github.com/vurix-research/lexa-agent-public\n\nFiles: *\nCopyright: 2026 Vurix Research\nLicense: MIT\n'
     sed 's/^$/./; s/^/ /' "$REPO/LICENSE"; } > "$R/usr/share/doc/lexa/copyright"
   chmod 644 "$R/usr/share/doc/lexa/copyright"
   install -d -m 755 "$R/etc/apt/sources.list.d"
@@ -161,12 +161,12 @@ cat > "$DEB/DEBIAN/control" <<D
 Package: lexa
 Version: $VERSION
 Architecture: all
-Maintainer: Vurix Research <282371509+sowaxer@users.noreply.github.com>
+Maintainer: Vurix Research <282371509+vurix-research@users.noreply.github.com>
 Installed-Size: $tam
 Depends: bash, python3, curl | wget
 Section: utils
 Priority: optional
-Homepage: https://github.com/sowaxer/lexa-agent-public
+Homepage: https://github.com/vurix-research/lexa-agent-public
 Description: Lexa, asistente de voz local y privado
  Dictado por voz, notas de llamadas y asistente. Al abrir "Lexa" por
  primera vez prepara todo en la cuenta de la persona. Las versiones nuevas

@@ -26,8 +26,8 @@ from flow_lexa import paths
 
 log = logging.getLogger("lexa.actualizar")
 
-FUENTE_VERSION = "https://raw.githubusercontent.com/sowaxer/lexa-agent-public/main/VERSION"
-FUENTE_TAR = "https://github.com/sowaxer/lexa-agent-public/archive/refs/heads/main.tar.gz"
+FUENTE_VERSION = "https://raw.githubusercontent.com/vurix-research/lexa-agent-public/main/VERSION"
+FUENTE_TAR = "https://github.com/vurix-research/lexa-agent-public/archive/refs/heads/main.tar.gz"
 CADA_SEGUNDOS = 24 * 3600
 MAX_TAR_BYTES = 300 * 1024 * 1024
 MAX_VERSION_BYTES = 256
