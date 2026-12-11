@@ -1,22 +1,22 @@
-# Convivencia: dictado · llamada · Lexa (F12)
+# Sharing the microphone: dictation · call recording · Lexa (F12)
 
-Estado compartido: `$XDG_RUNTIME_DIR/lexa-modo-audio.json` (o `FLOW_LEXA_MODO_AUDIO`).
-Módulo: `flow_lexa.modo_audio`. Locks por PID; si el proceso murió, se limpia solo.
+Shared state: `$XDG_RUNTIME_DIR/lexa-modo-audio.json` (or `FLOW_LEXA_MODO_AUDIO`).
+Module: `flow_lexa.modo_audio`. Locks by PID; if the process died, the lock is cleaned up on its own.
 
-## Reglas
+## Rules
 
-| Situación | Qué pasa |
-|-----------|----------|
-| **Grabando llamada + Copilot** | Ambos OK. PipeWire permite varios lectores. La píldora muestra *Grabando · Dictando · m:ss*. |
-| **Dictando + F12** | Lexa **espera** hasta 3 s a que termine el dictado. Si seguís dictando, avisa (*Estoy dictando…*) y **no arranca**. No corta el dictado (lo más natural). |
-| **Grabando llamada + F12** | Lexa funciona. Los tramos de Lexa se **marcan** (`lexa_marcas` en el estado) para no contarlos como la otra persona en la transcripción. |
-| **Dos dictados o dos grabaciones** | Imposible. Aviso amable, sin pisar la sesión activa. |
-| **Proceso muerto** | `limpiar_muertos()` saca el modo si el PID no responde. |
+| Situation | What happens |
+|-----------|--------------|
+| **Recording a call + Copilot** | Both work. PipeWire allows several readers. The pill shows *Recording · Dictating · m:ss*. |
+| **Dictating + F12** | Lexa **waits** up to 3 s for the dictation to end. If you keep dictating, it says so (*I'm dictating…*) and **does not start**. It never cuts the dictation (the most natural choice). |
+| **Recording a call + F12** | Lexa works. Lexa's own stretches are **marked** (`lexa_marcas` in the state) so the transcript does not count them as the other person. |
+| **Two dictations or two recordings** | Not possible. A friendly notice, without touching the active session. |
+| **Dead process** | `limpiar_muertos()` clears the mode if the PID does not respond. |
 
-## Un solo lugar de verdad
+## One source of truth
 
-`modo_audio.resumen_ui()` alimenta la píldora (`pildora.texto_pildora`) y la app (`lexa.estado`). Misma frase: *Dictando*, *Grabando*, *Lexa escuchando/pensando/hablando*.
+`modo_audio.resumen_ui()` feeds the pill (`pildora.texto_pildora`) and the app (`lexa.estado`). Same wording everywhere: *Dictating*, *Recording*, *Lexa listening/thinking/speaking*.
 
-## Política F12 + dictado
+## F12 + dictation policy
 
-`POLITICA_F12_CON_DICTADO = "esperar"` — elegida frente a “cortar con aviso” porque cortar Copilot a mitad de frase es peor UX; el script `voz` ya esperaba 3 s.
+`POLITICA_F12_CON_DICTADO = "esperar"` (wait). Chosen over "cut with a notice" because cutting Copilot mid-sentence is worse UX; the `voz` script already waited 3 s.

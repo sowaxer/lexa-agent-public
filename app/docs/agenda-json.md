@@ -1,30 +1,30 @@
-# agenda.json — eventos para Lexa
+# agenda.json: events for Lexa
 
-Otra herramienta (un script o un agente de IA) puede escribir este archivo. Lexa lo lee al armar la agenda de **Hoy**. No hace falta internet.
+Another tool (a script or an AI agent) can write this file. Lexa reads it when it builds the **Today** agenda. No internet needed.
 
-## Dónde
+## Where
 
 ```
 ~/.local/share/flow-lexa/agenda.json
 ```
 
-Permisos recomendados: `600`. En tests, `FLOW_LEXA_AGENDA_JSON` pisa la ruta.
+Recommended permissions: `600`. In tests, `FLOW_LEXA_AGENDA_JSON` overrides the path.
 
-## Formato
+## Format
 
-JSON con una lista `eventos`. Cada ítem:
+JSON with an `eventos` list. Each item:
 
-| Campo | Obligatorio | Qué es |
+| Field | Required | What it is |
 |---|---|---|
-| `titulo` | sí | Texto corto |
-| `inicio` | sí | Fecha/hora en **ISO 8601** |
-| `fin` | no | ISO 8601. Si falta: 1 h (o el día siguiente si es todo el día) |
-| `lugar` | no | Oficina, Meet, etc. |
-| `enlace` | no | URL de la reunión |
+| `titulo` | yes | Short title |
+| `inicio` | yes | Date/time in **ISO 8601** |
+| `fin` | no | ISO 8601. If missing: 1 h (or the next day for an all-day event) |
+| `lugar` | no | Office, Meet, etc. |
+| `enlace` | no | Meeting URL |
 
-También se aceptan alias `title`/`start`/`end`/`location`/`url` y un array suelto (sin `{ "eventos": ... }`).
+The aliases `title`/`start`/`end`/`location`/`url` and a bare array (without `{ "eventos": ... }`) are also accepted.
 
-Ejemplo:
+Example:
 
 ```json
 {
@@ -37,7 +37,7 @@ Ejemplo:
       "enlace": "https://meet.google.com/xxx"
     },
     {
-      "titulo": "Viaje",
+      "titulo": "Trip",
       "inicio": "2026-10-24",
       "fin": "2026-10-25",
       "lugar": ""
@@ -46,7 +46,7 @@ Ejemplo:
 }
 ```
 
-- Fecha sola (`YYYY-MM-DD`) = **todo el día**.
-- Si el mismo evento está también en el `.ics` local o en la URL secreta de Google Calendar, Lexa lo muestra **una sola vez** (mismo título y mismo minuto de inicio).
+- A date alone (`YYYY-MM-DD`) = **all day**.
+- If the same event is also in the local `.ics` file or in the Google Calendar secret URL, Lexa shows it **only once** (same title and same start minute).
 
-No pongas claves ni tokens en este archivo. La URL secreta iCal se pega en **Ajustes** y se guarda aparte (`ics.url`, modo 600).
+Do not put keys or tokens in this file. The secret iCal URL is pasted in **Settings** and stored separately (`ics.url`, mode 600).
