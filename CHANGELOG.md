@@ -4,6 +4,12 @@ All notable changes are listed here. Format based on [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-11
+
+### Fixed
+- The project moved to the `vurix-research` GitHub account. Download links, the one-line installer, the update check and the package repositories now use `github.com/vurix-research/lexa-agent-public` and `vurix-research.github.io/lexa-agent-public`. The one-line installer works again on Arch, Manjaro and EndeavourOS (it could not fetch the signing key).
+- Installing this version switches apt, dnf/zypper and pacman to the new package address on its own. If your system updater can no longer reach the old address, install `lexa.deb` or `lexa.rpm` from this release once (Arch: run the one-line installer again).
+
 ## [1.7.1] - 2026-12-09
 
 ### Changed
